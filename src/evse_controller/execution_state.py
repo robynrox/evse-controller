@@ -162,6 +162,24 @@ def override_release_reason(
 #: before trusting a DISCONNECTED reading for the unplug hold.
 UNPLUG_OCPP_SETTLE_SECONDS = 60.0
 
+#: A car is only treated as reconnected after the Wallbox has reported a
+#: connected state continuously for this long.  A flaky state register can
+#: otherwise look like a reconnect every few seconds and start a SoC probe
+#: each time.
+RECONNECT_CONFIRM_SECONDS = 30.0
+
+
+def reconnect_confirmed(
+    candidate_since: Optional[datetime],
+    now: datetime,
+    *,
+    seconds: float = RECONNECT_CONFIRM_SECONDS,
+) -> bool:
+    """Whether a connected state has been stable long enough to trust."""
+    if candidate_since is None:
+        return False
+    return (now - candidate_since).total_seconds() >= seconds
+
 
 def unplug_settle_deadline(
     now: datetime,

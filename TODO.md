@@ -44,6 +44,9 @@
 - [x] UNPLUG after OCPP waits one minute for the Wallbox transition before
       trusting a disconnect reading, then resumes SMART only if the car is
       still absent
+- [x] Reconnect guard: require 30 s of stable connected state before probing,
+      and end an EV Away window at the current slot on a confirmed return
+      (early or last-slot) with a forced replan from the measured SoC
 - [x] Control-loop stall watchdog that dumps every thread's stack after 120 s
       without a tick, plus isolation of the 1 s watchers and session/scheduler
       calls so one failure cannot stop control

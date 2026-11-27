@@ -863,6 +863,22 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         info(f"IOCTGO_AGILEOUT: Learning mode set to {value}")
         return value
 
+    def note_vehicle_returned(self) -> None:
+        """Rebuild the plan for a car that has come back before its window ends.
+
+        The measured reconnect SoC is the new anchor, so the next control pass
+        must discard the old export plan and shadow run rather than spend the
+        remaining away estimate or plan against the pre-trip SoC.
+        """
+        self._shadow_force_replan = True
+        self._last_shadow_slot = -1
+        self._last_shadow_soc = None
+        self._last_plan_slot = -1
+        self._last_plan_soc = -1
+        self._prev_battery_level = -1
+        self._last_dp_action = None
+        info("IOCTGO_AGILEOUT: EV returned; rebuilding the plan")
+
     def _selected_dp_run(self) -> Optional[dict]:
         if self._learning_mode == "control_comp":
             return self._last_component_shadow_run

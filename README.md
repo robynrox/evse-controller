@@ -1006,7 +1006,10 @@ marketing:
   for climate control and other unknowns. Leaving the fields blank keeps the
   old zero-loss behaviour. The measured reconnect SoC is recorded with the
   session's estimate so effective consumption can be learned later; there is
-  no temperature input.
+  no temperature input. A confirmed return inside the window - whether early
+  or in the expected last slot - ends the away window at the start of the
+  current slot, so the remaining plan treats the car as connected and is
+  rebuilt from the measured SoC.
 
 Five further kinds are temporary control sessions rather than price overlays:
 
@@ -1041,9 +1044,13 @@ active when the unplug button was pressed, the controller first waits one
 minute for the Wallbox to finish its OCPP transition before trusting a
 `DISCONNECTED` reading; if the car is still absent after that minute it
 returns to SMART, otherwise it keeps waiting for the unplug. When the car is
-plugged back in, a temporary 3 A SoC probe runs until the reported charge
-level changes (or a 90-second timeout), then control returns to SMART. Every
-other override also names itself in the dashboard state line.
+plugged back in, the controller waits for the connected state to remain
+stable for 30 seconds before treating it as a real reconnect; a flaky
+Wallbox state register can otherwise alternate between connected and
+disconnected every few polls and start a SoC probe each time. Once the
+reconnect is confirmed, a temporary 3 A SoC probe runs until the reported
+charge level changes (or a 90-second timeout), then control returns to SMART.
+Every other override also names itself in the dashboard state line.
 
 ##### Idle OCPP handoff
 

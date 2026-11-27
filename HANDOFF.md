@@ -311,8 +311,11 @@ completed fixes.
   the margin covers climate and other unknowns rather than asking for a
   temperature. Reconnect events record the measured `soc_delta` together with
   the session estimate for later learning, and replay drops the forward
-  estimate once a measured delta is applied. Design and limits are in
-  [`reports/dp/EV_AWAY_ENERGY.md`](reports/dp/EV_AWAY_ENERGY.md).
+  estimate once a measured delta is applied. A confirmed return anywhere in
+  the away window - the likely return in the last slot or an earlier
+  appointment finish - trims the window to the start of the current slot and
+  forces a fresh export plan and DP run from the measured SoC. Design and
+  limits are in [`reports/dp/EV_AWAY_ENERGY.md`](reports/dp/EV_AWAY_ENERGY.md).
 - **Tariffs observe behind temporary overrides.** Dashboard and schedule
   commands no longer call `stop_tariff()`; they arm a `ControlOverride` above
   the tariff. The configured tariff keeps running its decision path, so SoC
@@ -323,7 +326,10 @@ completed fixes.
   button/override, not a session. A one-second transition watcher releases it
   as soon as the cable leaves, records that the car is disconnected, and
   starts a temporary 3 A SoC probe when the car returns; the probe ends when
-  the reported SoC changes or after 90 seconds. If OCPP was active when the
+  the reported SoC changes or after 90 seconds. A reconnect is only trusted
+  after the connected state has remained stable for 30 seconds, so a flapping
+  Wallbox state register cannot start a probe every few polls. If OCPP was
+  active when the
   unplug button was pressed, the watcher first ignores transitional Wallbox
   states for one minute; it resumes SMART only if the car is still
   disconnected when that settle expires, otherwise it keeps waiting for the

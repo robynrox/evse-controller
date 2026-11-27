@@ -8047,3 +8047,26 @@ class TestIdleOcppWindow:
         assert agile_tariff.idle_ocpp_source() == "dp"
         agile_tariff._learning_mode = "control_comp"
         assert agile_tariff.idle_ocpp_source() == "dp"
+
+
+class TestVehicleReturn:
+    def test_returning_ev_forces_a_fresh_export_plan_and_dp_run(
+        self, agile_tariff
+    ):
+        agile_tariff._shadow_force_replan = False
+        agile_tariff._last_shadow_slot = 24
+        agile_tariff._last_shadow_soc = 28
+        agile_tariff._last_plan_slot = 24
+        agile_tariff._last_plan_soc = 28
+        agile_tariff._prev_battery_level = 28
+        agile_tariff._last_dp_action = {"kind": "idle"}
+
+        agile_tariff.note_vehicle_returned()
+
+        assert agile_tariff._shadow_force_replan is True
+        assert agile_tariff._last_shadow_slot == -1
+        assert agile_tariff._last_shadow_soc is None
+        assert agile_tariff._last_plan_slot == -1
+        assert agile_tariff._last_plan_soc == -1
+        assert agile_tariff._prev_battery_level == -1
+        assert agile_tariff._last_dp_action is None

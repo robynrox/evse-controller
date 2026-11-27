@@ -8,6 +8,7 @@ from evse_controller.execution_state import (
     UNPLUG_OCPP_SETTLE_SECONDS,
     describe_override,
     override_release_reason,
+    reconnect_confirmed,
     soc_probe_complete,
     unplug_settle_active,
     unplug_settle_deadline,
@@ -47,6 +48,7 @@ from evse_controller.energy_sessions import (
     OCPP as OCPP_SESSION,
     PAUSE as PAUSE_SESSION,
     SOLAR_ONLY,
+    floor_to_slot,
     session_store,
 )
 from evse_controller.ev_readiness_schedule import ev_readiness_scheduler
@@ -85,6 +87,9 @@ _unplug_settle_until: Optional[datetime] = None
 
 #: Last Wallbox state seen by the 1-second transition watcher.
 _last_evse_state: Optional[EvseState] = None
+#: First stable connected poll after a disconnect.  The reconnect is only
+#: trusted, and a SoC probe only started, once this is old enough.
+_reconnect_candidate_since: Optional[datetime] = None
 #: True after a disconnect until the car is seen again.
 _awaiting_reconnect = False
 #: The 3 A post-reconnect SoC probe, if one is running.
@@ -447,6 +452,37 @@ def _attach_away_estimate(event: dict, disconnect_ts, reconnect_ts) -> None:
         event.update(away)
 
 
+def _note_vehicle_returned(when: datetime) -> None:
+    """End an EV Away window and rebuild the plan after a confirmed return.
+
+    The away window is inclusive, so a return in its last slot is expected.
+    A confirmed return in any slot is treated the same way: the remaining
+    away estimate is dropped from the current slot onward and the measured
+    reconnect SoC becomes the anchor for the next plan.
+    """
+    session = None
+    try:
+        session = session_store.end_away_on_return(when)
+    except Exception as exc:
+        warning(f"CONTROL: could not end the EV Away window: {exc}")
+    if session is not None:
+        ended_at = min(session.end, floor_to_slot(when))
+        info(
+            f"EV AWAY: {session.label} ended at {ended_at:%H:%M} after the "
+            "car returned"
+        )
+    tariff = tariffManager.get_tariff()
+    note = getattr(tariff, "note_vehicle_returned", None)
+    if callable(note):
+        try:
+            note()
+        except Exception as exc:
+            warning(
+                "CONTROL: could not rebuild the plan after the EV returned: "
+                f"{exc}"
+            )
+
+
 def _begin_soc_probe() -> None:
     """Charge briefly at 3 A so a reconnected car reports its new SoC."""
     global _soc_probe_started_at, _soc_probe_start_soc
@@ -490,6 +526,7 @@ def _check_evse_transition() -> None:
     """
     global _last_evse_state, _awaiting_reconnect, _last_valid_vehicle_soc
     global _unplug_settle_until
+    global _reconnect_candidate_since
 
     try:
         state = evseController.getEvseState()
@@ -501,6 +538,18 @@ def _check_evse_transition() -> None:
     previous = _last_evse_state
     _last_evse_state = state
 
+    now = datetime.now()
+    if disconnected:
+        _reconnect_candidate_since = None
+    elif (
+        _reconnect_candidate_since is None
+        and previous in DISCONNECTED_STATES
+    ):
+        # A flaky state register can alternate between connected and
+        # disconnected every few polls.  Start a stability timer instead of
+        # treating the first connected read as a real reconnect.
+        _reconnect_candidate_since = now
+
     was_disconnected = previous in DISCONNECTED_STATES
     if previous is not None and not was_disconnected and not disconnected:
         current_soc = _reported_soc()
@@ -508,8 +557,6 @@ def _check_evse_transition() -> None:
             _last_valid_vehicle_soc = current_soc
     if previous is not None and not was_disconnected and disconnected:
         _record_vehicle_disconnect()
-    elif previous is not None and was_disconnected and not disconnected:
-        _start_vehicle_reconnect()
 
     # A reconnect outside the normal SMART/probe path still needs its event
     # closed, otherwise the backtest cannot apply the measured SoC change.
@@ -523,6 +570,18 @@ def _check_evse_transition() -> None:
             elapsed = SOC_PROBE_TIMEOUT_SECONDS
         if elapsed >= SOC_PROBE_TIMEOUT_SECONDS:
             _finalize_vehicle_reconnect(_reported_soc(), "timeout")
+
+    # Only trust a reconnect once the car has stayed connected for the
+    # stability window.  This is what stops a flapping state register from
+    # starting a SoC probe every few seconds.
+    if (
+        _reconnect_candidate_since is not None
+        and not disconnected
+        and reconnect_confirmed(_reconnect_candidate_since, now)
+    ):
+        _reconnect_candidate_since = None
+        _start_vehicle_reconnect()
+        _awaiting_reconnect = True
 
     if (
         active_override is not None
@@ -585,6 +644,7 @@ def _check_evse_transition() -> None:
                     else "probe"
                 ),
             )
+            _note_vehicle_returned(datetime.now())
             _finish_soc_probe("SoC probe complete")
         return
 
@@ -595,11 +655,6 @@ def _check_evse_transition() -> None:
         _awaiting_reconnect = False
         _begin_soc_probe()
         return
-
-    # Catch a disconnect/reconnect cycle even when the car was never under
-    # the explicit "Remove plug" override.
-    if previous in DISCONNECTED_STATES and not disconnected:
-        _begin_soc_probe()
 
 
 _SESSION_CONTROL_MODES = {

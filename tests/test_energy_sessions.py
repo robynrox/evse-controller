@@ -491,3 +491,53 @@ class TestControlSessions:
         store.set_enabled(session.id, False)
 
         assert store.control_session(at(18, 15)) is None
+
+
+class TestAwayReturn:
+    def test_confirmed_return_ends_the_remaining_away_slots(self, tmp_path):
+        store = SessionStore(tmp_path / "sessions.json")
+        store.add(EnergySession(EV_AWAY, at(13, 30), at(15, 0)))
+
+        returned = store.end_away_on_return(at(14, 10))
+
+        assert returned is not None
+        assert returned.end == at(14, 0)
+        # The 13:30 slot was already away; 14:00 onward is connected again.
+        assert store.away_slots(at(14, 10).date()) == {27}
+
+    def test_return_in_the_last_slot_ends_at_that_slot(self, tmp_path):
+        store = SessionStore(tmp_path / "sessions.json")
+        store.add(EnergySession(EV_AWAY, at(13, 30), at(15, 0)))
+
+        returned = store.end_away_on_return(at(14, 40))
+
+        assert returned is not None
+        assert returned.end == at(14, 30)
+        assert store.away_slots(at(14, 40).date()) == {27, 28}
+
+    def test_return_in_the_first_slot_removes_the_session(self, tmp_path):
+        store = SessionStore(tmp_path / "sessions.json")
+        store.add(EnergySession(EV_AWAY, at(13, 30), at(15, 0)))
+
+        returned = store.end_away_on_return(at(13, 40))
+
+        assert returned is not None
+        assert store.sessions == []
+        assert store.away_slots(at(13, 40).date()) == set()
+
+    def test_return_after_the_window_leaves_it_unchanged(self, tmp_path):
+        store = SessionStore(tmp_path / "sessions.json")
+        session = store.add(
+            EnergySession(EV_AWAY, at(13, 30), at(15, 0))
+        )
+
+        assert store.end_away_on_return(at(15, 10)) is None
+        assert store.sessions == [session]
+        assert session.end == at(15, 0)
+
+    def test_return_only_trims_an_away_window(self, tmp_path):
+        store = SessionStore(tmp_path / "sessions.json")
+        free = store.add(EnergySession(FREE_IMPORT, at(14, 0), at(15, 0)))
+
+        assert store.end_away_on_return(at(14, 10)) is None
+        assert store.sessions == [free]

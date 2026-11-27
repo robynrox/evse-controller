@@ -208,3 +208,14 @@ def test_unplug_settle_covers_the_transition_minute():
     assert unplug_settle_active(deadline, now + timedelta(seconds=59))
     assert not unplug_settle_active(deadline, now + timedelta(seconds=60))
     assert not unplug_settle_active(None, now)
+
+
+def test_reconnect_is_only_confirmed_after_the_stability_window():
+    from evse_controller.execution_state import reconnect_confirmed
+
+    now = datetime(2026, 11, 27, 22, 34, 0)
+    candidate = now
+
+    assert not reconnect_confirmed(candidate, now + timedelta(seconds=29))
+    assert reconnect_confirmed(candidate, now + timedelta(seconds=30))
+    assert not reconnect_confirmed(None, now)

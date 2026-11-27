@@ -134,6 +134,22 @@ A useful later refinement is to learn a personal average from past away
 events (SoC % per mile or per hour) and suggest it as the default, rather than
 asking for miles every time.
 
+## Return handling
+
+The window is inclusive: the likely return is inside the last slot, so the
+session deliberately covers it. A confirmed reconnect anywhere in the window
+- the expected last slot or an earlier finish - is treated the same way. The
+session is trimmed to the start of the current slot, so the remaining plan
+treats the car as connected, and a fresh export plan and DP run are built
+from the measured reconnect SoC. A return in the first slot removes the
+session because nothing remains to plan away.
+
+A reconnect is only confirmed after the Wallbox has reported a connected
+state continuously for 30 seconds. A flaky state register can otherwise
+alternate between connected and disconnected every few polls and start a SoC
+probe each time; the measured SoC is not needed within seconds, so the
+stability window is deliberately longer than the state poll.
+
 ## UI and API
 
 On `/sessions`, when **EV Away** is selected, show:

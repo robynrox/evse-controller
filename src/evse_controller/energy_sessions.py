@@ -469,6 +469,37 @@ class SessionStore:
 
     # -- mutation --------------------------------------------------------
 
+    def end_away_on_return(self, when: datetime) -> EnergySession | None:
+        """End the EV Away window covering *when* at the current slot start.
+
+        The session's window is inclusive, so the likely return in its last
+        slot is covered by design.  Once the car is confirmed back, the
+        remaining away estimate must stop: trimming to the start of the
+        current slot makes that slot (and every later one) plan as connected.
+        A return during the first slot leaves nothing to plan away, so the
+        session is removed.
+        """
+        session = self.away_session_for_interval(
+            when, when + timedelta(seconds=1)
+        )
+        if session is None:
+            session = self.away_session_for_interval(
+                when - timedelta(seconds=1), when
+            )
+        if session is None:
+            return None
+        slot_start = floor_to_slot(when)
+        if slot_start >= session.end:
+            return None
+        with self._lock:
+            if slot_start <= session.start:
+                if session in self.sessions:
+                    self.sessions.remove(session)
+            else:
+                session.end = slot_start
+            self._save()
+        return session
+
     def add(self, session: EnergySession) -> EnergySession:
         with self._lock:
             for existing in self.sessions:
