@@ -367,6 +367,14 @@ def _reported_soc() -> Optional[float]:
         return None
 
 
+def _reconnect_soc_pending() -> bool:
+    """Whether a reconnect is still waiting to establish a usable SoC."""
+    return (
+        _reconnect_candidate_since is not None
+        or _awaiting_reconnect
+    )
+
+
 def _vehicle_slot(now: datetime) -> int:
     return now.hour * 2 + (1 if now.minute >= 30 else 0)
 
@@ -538,8 +546,20 @@ def _begin_soc_probe() -> None:
 
     if active_override is not None:
         return
+    raw_soc = evseController.getRawBatteryChargeLevel()
+    if raw_soc is not None and raw_soc >= VALID_SOC_FLOOR_PERCENT:
+        # The reconnect already has a usable reading.  Do not take the
+        # Wallbox to full current just to see whether the value changes.
+        info(
+            "CONTROL RECONNECT: SoC "
+            f"{raw_soc}% is already valid; returning to smart control"
+        )
+        _finalize_vehicle_reconnect(raw_soc, "reported")
+        _note_vehicle_returned(datetime.now())
+        _finish_soc_probe("SoC already valid at reconnect")
+        return
     _soc_probe_started_at = datetime.now()
-    _soc_probe_start_soc = evseController.getRawBatteryChargeLevel()
+    _soc_probe_start_soc = raw_soc
     _soc_probe_max_raw = _soc_probe_start_soc
     _soc_probe_current = float(config.WALLBOX_MAX_CHARGE_CURRENT)
     _set_override(
@@ -1171,6 +1191,19 @@ def _apply_smart_tariff_control(day_minute: Optional[int] = None) -> None:
     if day_minute is None:
         now = time.localtime()
         day_minute = now.tm_hour * 60 + now.tm_min
+
+    # While a reconnect is waiting for its SoC, the controller owns the
+    # acquisition.  Do not let the tariff's unknown-SoC fallback start a
+    # 3 A charge that is about to be replaced by the probe/tariff decision.
+    if _reconnect_soc_pending():
+        raw_soc = evseController.getRawBatteryChargeLevel()
+        if raw_soc is None or raw_soc < VALID_SOC_FLOOR_PERCENT:
+            debug(
+                "CONTROL: reconnect pending with no valid SoC yet; "
+                "holding off tariff control"
+            )
+            evseController.setControlState(ControlState.DORMANT)
+            return
 
     evse = EvseThreadInterface.get_instance()
     state = evse.get_state()
