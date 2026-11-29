@@ -3,6 +3,11 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Optional, Type, TypeVar
 
+from evse_controller.drivers.evse.hardware_limits import (
+    DEFAULT_LIMITS,
+    HardwareLimits,
+)
+
 
 class EvseState(Enum):
     NO_COMMS = -1
@@ -122,6 +127,10 @@ class EvseThreadInterface(ABC):
         this and keep ``raw_battery_level`` in the cached state.
         """
         return self.get_state().battery_level
+
+    def hardware_limits(self) -> HardwareLimits:
+        """Physical limits of this EVSE, or a permissive fallback."""
+        return DEFAULT_LIMITS
 
     @abstractmethod
     def send_command(self, command: EvseCommandData) -> bool:

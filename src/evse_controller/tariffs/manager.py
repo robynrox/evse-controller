@@ -97,6 +97,16 @@ class TariffManager:
         self._sync_report_savings_provider()
         self._sync_report_price_source()
 
+    def refresh_hardware_limits(self):
+        """Re-apply the EVSE limits to the active tariff, if supported."""
+        tariff = self.current_tariff
+        refresh = getattr(tariff, "refresh_configuration", None)
+        if callable(refresh):
+            try:
+                refresh()
+            except Exception as exc:
+                error(f"TariffManager: Failed to refresh hardware limits: {exc}")
+
     def save_state(self):
         """Persist the active tariff's state on a clean shutdown.
 

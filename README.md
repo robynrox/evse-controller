@@ -133,6 +133,7 @@ For container-based deployments, see [CONTAINER_GUIDE.md](CONTAINER_GUIDE.md).
       serial: 12345                    # Optional, for auto-restart
       max_charge_current: 32           # Maximum charging current, integer between 3-32 (amperes)
       max_discharge_current: 32        # Maximum discharging current, integer between 3-32 (amperes)
+      limit_override: false            # Allow configured currents to exceed the detected device limits
       nominal_voltage: 240             # Nominal grid voltage for planning (200-260V)
     ev:
       miles_per_kwh: 3.5               # Used to estimate EV Away energy
@@ -347,9 +348,12 @@ Detailed explanation of each configuration option:
 - `username`: Your Wallbox account email (optional, for auto-restart feature)
 - `password`: Your Wallbox account password (optional, for auto-restart feature)
 - `serial`: Your Wallbox serial number (optional, for auto-restart feature)
-- `max_charge_current`: Maximum charging current, integer between 3-32 (amperes). Set this to the unit's real limit; if the Wallbox is derated, use the derated value
-- `max_discharge_current`: Maximum discharging current, integer between 3-32 (amperes). Set this to the unit's real limit; if the Wallbox is derated, use the derated value
+- `max_charge_current`: Maximum charging current, integer between 3-32 (amperes). Set this to the unit's real limit; if the Wallbox is derated, use the derated value. It can only make the detected hardware limit stricter
+- `max_discharge_current`: Maximum discharging current, integer between 3-32 (amperes). Set this to the unit's real limit; if the Wallbox is derated, use the derated value. It can only make the detected hardware limit stricter
+- `limit_override`: Allow the configured currents and export power to exceed the limits detected from the charger (default `false`). Leave this off unless the charger's capability register is known to be wrong. The Wallbox still applies its own physical protection, so the override cannot make the hardware exceed its rating
 - `nominal_voltage`: Nominal grid voltage used by the planner's load-to-current model and as the fallback when no live sample is available, 200-260V. Default 240V; set 220V or 230V where that is the served nominal. Live activation thresholds still use the measured voltage.
+
+At startup the Wallbox driver reads register `0x200` (maximum available current in amps) and `0x202` (maximum available power in watts) once, caches them and logs the result. An electrician changes these with the hardware switch; they are not live limits and the controller does not poll them again. The device envelope is a 25% discharge floor, a 97% charge ceiling and valid reported SoC at or above 5%; a lower raw SoC reading is treated as invalid sensor data, not as an empty battery. Configured SoC floors and charge caps can only make these stricter.
 
 #### EV Consumption Section
 - `miles_per_kwh`: typical EV consumption (default 3.5). Used only to turn an

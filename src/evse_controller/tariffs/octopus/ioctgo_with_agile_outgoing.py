@@ -488,17 +488,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         # derated test unit.  If your Wallbox is physically derated, set
         # WALLBOX_MAX_CHARGE_CURRENT / WALLBOX_MAX_DISCHARGE_CURRENT to the
         # derated value (e.g. 16 A).
-        self.SOLAR_CHARGE_REFERENCE_CURRENT = config.WALLBOX_MIN_CHARGE_CURRENT
-        self.GRID_CHARGE_REFERENCE_CURRENT = config.WALLBOX_MAX_CHARGE_CURRENT
-        self.EXPORT_REFERENCE_CURRENT = config.WALLBOX_MAX_DISCHARGE_CURRENT
-
-        # Discharge to cover the house load runs at the minimum current in
-        # normal operation (~3 A, ~0.72 kW).  Using the export current here
-        # would over-value self-use storage by ~28% at 3 A.
-        self.SELF_USE_DISCHARGE_REFERENCE_CURRENT = max(
-            config.WALLBOX_MIN_DISCHARGE_CURRENT,
-            config.WALLBOX_MIN_CHARGE_CURRENT,
-        )
+        # Clamp the configured references to the EVSE's detected capability.
+        # The config can only make the limits stricter unless the explicit
+        # override flag is set for a register that is known to be wrong.
+        self._apply_hardware_limits()
 
         # Worst-case solar round trip, at the minimum harvest current.  The
         # live decision uses the surplus-derived current instead; this is the
@@ -563,8 +556,6 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         
         # === IOCTGO CONFIGURABLE PARAMETERS ===
         self.BATTERY_CAPACITY_KWH = battery_capacity_kwh if battery_capacity_kwh is not None else config.IOCTGO_BATTERY_CAPACITY_KWH
-        self.MAX_CHARGE_CURRENT = config.WALLBOX_MAX_CHARGE_CURRENT
-        self.MAX_DISCHARGE_CURRENT = config.WALLBOX_MAX_DISCHARGE_CURRENT
         self.ENABLE_BULK_DISCHARGE = enable_bulk_discharge if enable_bulk_discharge is not None else config.IOCTGO_ENABLE_BULK_DISCHARGE
         
         bulk_discharge_start_time = bulk_discharge_start_time if bulk_discharge_start_time is not None else config.IOCTGO_BULK_DISCHARGE_START_TIME
@@ -595,29 +586,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self.OCPP_ENABLE_SOC_THRESHOLD = config.IOCTGO_OCPP_ENABLE_SOC_THRESHOLD
         self.OCPP_DISABLE_SOC_THRESHOLD = config.IOCTGO_OCPP_DISABLE_SOC_THRESHOLD
         
-        # Export optimization parameters
-        # The configured maximum is the Wallbox nameplate (7.2 kW by default,
-        # or the derated value if the unit is derated).  If both are present,
-        # use the lower of the configured cap and the model's AC power at the
-        # export current, so a 16 A unit plans 3.534 kW and a 32 A unit plans
-        # ~7.07 kW without exceeding a user-imposed export cap.
-        self.EXPORT_POWER_KW = min(
-            config.MAX_EXPORT_POWER_KW,
-            self.EFFICIENCY_MODEL.discharge_ac_power_kw(self.EXPORT_REFERENCE_CURRENT),
-        )
-        # Grid charge -> export round trip (~0.833; efficiency is flat above
-        # the measured 16 A point).
-        self.BATTERY_ROUND_TRIP_EFFICIENCY = (
-            self.EFFICIENCY_MODEL.round_trip_efficiency(
-                self.GRID_CHARGE_REFERENCE_CURRENT,
-                self.EXPORT_REFERENCE_CURRENT,
-            )
-        )
-        # Pack -> AC efficiency at the export current, ~0.943.  Used to turn
-        # an AC export energy into the stored energy (and SoC drop) it costs.
-        self.STORED_TO_AC_EFFICIENCY = self.EFFICIENCY_MODEL.discharge_efficiency(
-            self.EXPORT_REFERENCE_CURRENT
-        )
+        # Export power, round-trip efficiency and stored-to-AC efficiency are
+        # derived from the current references in _apply_hardware_limits().
 
         # SoC change percentages per slot (configured by user).  A zero
         # export loss or full-charge gain means "calculate from the measured
@@ -757,6 +727,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         # first sample after a switch or restart establishes a new baseline,
         # so the time spent away cannot be booked as if it had just happened.
         self._load_persisted_state()
+
+        # Recompute the threshold values that depend on the current/power
+        # references now that the whole object is initialised.
+        self.refresh_configuration()
 
         # Ensure OCPP is off
         from evse_controller.drivers.evse.ocpp_manager import ocpp_manager
@@ -1531,21 +1505,103 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
     def _export_standard_p(self) -> float:
         return self._config_export_prices()["standard"]
 
+    def _evse_limits(self):
+        """Return the active EVSE's hardware capability limits."""
+        from evse_controller.drivers.evse.hardware_limits import (
+            get_hardware_limits,
+        )
+
+        return get_hardware_limits()
+
+    def _apply_hardware_limits(self) -> None:
+        """Clamp the planning current/power references to the EVSE limits.
+
+        The detected device capability is a ceiling: a configured current or
+        power can be lower, but not higher.  ``WALLBOX_LIMIT_OVERRIDE`` is the
+        explicit escape hatch for a register that is known to be wrong; the
+        Wallbox still applies its own physical protection.
+        """
+        limits = self._evse_limits()
+        override = bool(config.WALLBOX_LIMIT_OVERRIDE)
+
+        charge_current = limits.effective_charge_current(
+            config.WALLBOX_MAX_CHARGE_CURRENT,
+            allow_override=override,
+        )
+        if charge_current is None:
+            charge_current = float(config.WALLBOX_MAX_CHARGE_CURRENT)
+        discharge_current = limits.effective_discharge_current(
+            config.WALLBOX_MAX_DISCHARGE_CURRENT,
+            allow_override=override,
+        )
+        if discharge_current is None:
+            discharge_current = float(config.WALLBOX_MAX_DISCHARGE_CURRENT)
+
+        self.MAX_CHARGE_CURRENT = charge_current
+        self.MAX_DISCHARGE_CURRENT = discharge_current
+        self.GRID_CHARGE_REFERENCE_CURRENT = charge_current
+        self.EXPORT_REFERENCE_CURRENT = discharge_current
+
+        # The harvest and house-load references are at the minimum current,
+        # but they still cannot exceed a derated maximum.
+        self.SOLAR_CHARGE_REFERENCE_CURRENT = min(
+            float(config.WALLBOX_MIN_CHARGE_CURRENT), charge_current
+        )
+        self.SELF_USE_DISCHARGE_REFERENCE_CURRENT = min(
+            max(
+                float(config.WALLBOX_MIN_DISCHARGE_CURRENT),
+                float(config.WALLBOX_MIN_CHARGE_CURRENT),
+            ),
+            discharge_current,
+        )
+
+        power_kw = limits.effective_discharge_power_kw(
+            config.MAX_EXPORT_POWER_KW,
+            allow_override=override,
+        )
+        if power_kw is None:
+            power_kw = float(config.MAX_EXPORT_POWER_KW)
+        self.EXPORT_POWER_KW = min(
+            float(power_kw),
+            self.EFFICIENCY_MODEL.discharge_ac_power_kw(discharge_current),
+        )
+
+        # Grid charge -> export round trip and pack -> AC efficiency at the
+        # clamped export current.
+        self.BATTERY_ROUND_TRIP_EFFICIENCY = (
+            self.EFFICIENCY_MODEL.round_trip_efficiency(
+                charge_current,
+                discharge_current,
+            )
+        )
+        self.STORED_TO_AC_EFFICIENCY = (
+            self.EFFICIENCY_MODEL.discharge_efficiency(discharge_current)
+        )
+
+    def refresh_configuration(self) -> None:
+        """Re-apply device limits after a config or driver change."""
+        self._apply_hardware_limits()
+        self.BATTERY_ROUND_TRIP_EFFICIENCY_BIDIRECTIONAL = (
+            self.solar_export_round_trip()
+        )
+        self.STORAGE_FLOOR_THRESHOLD_P = self._import_cheap_p()
+        self.SELF_USE_VALUE_THRESHOLD_P = self.self_use_value_threshold_p()
+
     def hard_floor_soc(self) -> float:
         """Hard protection floor for discharge and export.
 
-        The configured value can raise the 25% physical protection reserve
+        The configured value can raise the device's physical protection floor
         (for example to 40% in winter), but it cannot lower it.  A value above
         100 is clamped to 100.
         """
+        hardware_floor = float(
+            self._evse_limits().min_discharge_soc_percent
+        )
         try:
             configured = float(config.HARD_FLOOR_SOC)
         except (TypeError, ValueError):
             configured = float(self.BATTERY_PROTECTION_RESERVE_SOC)
-        return max(
-            float(self.BATTERY_PROTECTION_RESERVE_SOC),
-            min(100.0, configured),
-        )
+        return max(hardware_floor, min(100.0, configured))
 
     def _buffer_floor_soc(self) -> float:
         """Lower discretionary SoC floor for house and grid-load coverage.
@@ -3990,7 +4046,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         in that window only, so the afternoon grid charge leaves room for the
         sun.  It is deliberately a Cosy-only setting.
         """
-        cap = min(config.MAX_CHARGE_PERCENT, 97)
+        cap = self._evse_limits().effective_charge_cap(
+            config.MAX_CHARGE_PERCENT
+        )
         if (
             config.TARIFF_PRESET == "cosy"
             and day_minute is not None

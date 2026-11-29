@@ -936,6 +936,18 @@ class Config:
         lambda self, value: self._set_config_value("wallbox", "max_discharge_current", value)
     )
 
+    #: Allow the configured current/power caps to exceed the limits detected
+    #: from the device.  Normally the detected limits are a ceiling; this is
+    #: an escape hatch for a register that is known to be wrong.
+    WALLBOX_LIMIT_OVERRIDE = property(
+        lambda self: bool(
+            self._get_config_value("wallbox", "limit_override", False)
+        ),
+        lambda self, value: self._set_config_value(
+            "wallbox", "limit_override", bool(value)
+        ),
+    )
+
     WALLBOX_MIN_CHARGE_CURRENT = property(
         lambda self: self._get_config_value("wallbox", "min_charge_current", 3),
         lambda self, value: self._set_config_value("wallbox", "min_charge_current", value)
@@ -1761,6 +1773,7 @@ class Config:
                 'serial': self.WALLBOX_SERIAL,
                 'max_charge_current': self.WALLBOX_MAX_CHARGE_CURRENT,
                 'max_discharge_current': self.WALLBOX_MAX_DISCHARGE_CURRENT,
+                'limit_override': self.WALLBOX_LIMIT_OVERRIDE,
                 'min_charge_current': self.WALLBOX_MIN_CHARGE_CURRENT,
                 'min_discharge_current': self.WALLBOX_MIN_DISCHARGE_CURRENT,
                 'nominal_voltage': self.WALLBOX_NOMINAL_VOLTAGE,

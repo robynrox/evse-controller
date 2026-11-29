@@ -16,6 +16,25 @@ def setup_test_config():
 
 
 @pytest.fixture(autouse=True)
+def isolated_hardware_limits():
+    """Keep a real EVSE's limits out of unrelated tests.
+
+    The limits are process-wide because the planner and actuator both read
+    them.  A Wallbox driver left running by another test must not make the
+    charging ceilings depend on test order.
+    """
+    from evse_controller.drivers.evse.hardware_limits import (
+        reset_hardware_limits,
+    )
+
+    reset_hardware_limits()
+    try:
+        yield
+    finally:
+        reset_hardware_limits()
+
+
+@pytest.fixture(autouse=True)
 def isolated_energy_sessions(tmp_path):
     """Keep real supplier sessions out of the shared store during tests.
 

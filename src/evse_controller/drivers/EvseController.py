@@ -6,6 +6,12 @@ from evse_controller.drivers.evse.async_interface import EvseState, EvseThreadIn
 from evse_controller.drivers.PowerMonitorInterface import PowerMonitorObserver, PowerMonitorPollingThread
 from evse_controller.drivers.Power import Power
 from evse_controller.drivers.evse.SimpleEvseModel import SimpleEvseModel
+from evse_controller.drivers.evse.hardware_limits import (
+    HardwareLimits,
+    get_hardware_limits,
+    set_hardware_limits,
+    subscribe_limits,
+)
 from evse_controller.utils.logging_config import debug, info, warning, error
 from evse_controller.utils.config import config
 from evse_controller.device_address import DeviceAddress, FallbackThrottle, verify_identity
@@ -131,6 +137,33 @@ class EvseController(PowerMonitorObserver):
         except Exception as e:
             error(f"Failed to initialize Wallbox: {e}")
             raise
+
+        # Publish the device's capability envelope before the power-monitor
+        # threads (and therefore the control path) start using it.  The tariff
+        # is built before this controller, so refresh it with the real limits.
+        try:
+            set_hardware_limits(self.evse.hardware_limits())
+        except Exception as exc:
+            warning(f"Could not read hardware limits: {exc}")
+
+        def _apply_limits_to_tariff(_limits=None):
+            refresh_limits = getattr(
+                tariffManager, "refresh_hardware_limits", None
+            )
+            if callable(refresh_limits):
+                try:
+                    refresh_limits()
+                except Exception as exc:
+                    warning(
+                        "Could not apply hardware limits to the tariff: "
+                        f"{exc}"
+                    )
+
+        # The Wallbox reads its capability registers on the first successful
+        # poll, after this constructor.  Subscribe so the planner picks up the
+        # real current/power ceilings as soon as they are known.
+        subscribe_limits(_apply_limits_to_tariff)
+        _apply_limits_to_tariff()
 
         self.MIN_CURRENT = 3
         self.evseCurrent = 0
@@ -1594,6 +1627,30 @@ class EvseController(PowerMonitorObserver):
                     info(f"ADJUST Changing from {self.evseCurrent} A to {desiredEvseCurrent} A")
                 self._setCurrent(desiredEvseCurrent)
 
+    def hardware_limits(self) -> HardwareLimits:
+        """The active EVSE's capability limits."""
+        return get_hardware_limits()
+
+    def _effective_charge_current(self) -> float:
+        limits = get_hardware_limits()
+        value = limits.effective_charge_current(
+            config.WALLBOX_MAX_CHARGE_CURRENT,
+            allow_override=config.WALLBOX_LIMIT_OVERRIDE,
+        )
+        if value is None:
+            return float(config.WALLBOX_MAX_CHARGE_CURRENT)
+        return float(value)
+
+    def _effective_discharge_current(self) -> float:
+        limits = get_hardware_limits()
+        value = limits.effective_discharge_current(
+            config.WALLBOX_MAX_DISCHARGE_CURRENT,
+            allow_override=config.WALLBOX_LIMIT_OVERRIDE,
+        )
+        if value is None:
+            return float(config.WALLBOX_MAX_DISCHARGE_CURRENT)
+        return float(value)
+
     def setControlState(self, state: ControlState):
         """Set the control state and apply its canonical current ranges.
 
@@ -1634,22 +1691,24 @@ class EvseController(PowerMonitorObserver):
                     self.minChargeCurrent = 0
                     self.maxChargeCurrent = 0
                 case ControlState.CHARGE:
-                    self.minChargeCurrent = config.WALLBOX_MAX_CHARGE_CURRENT
-                    self.maxChargeCurrent = config.WALLBOX_MAX_CHARGE_CURRENT
+                    current = self._effective_charge_current()
+                    self.minChargeCurrent = current
+                    self.maxChargeCurrent = current
                 case ControlState.DISCHARGE:
-                    self.minDischargeCurrent = config.WALLBOX_MAX_DISCHARGE_CURRENT
-                    self.maxDischargeCurrent = config.WALLBOX_MAX_DISCHARGE_CURRENT
+                    current = self._effective_discharge_current()
+                    self.minDischargeCurrent = current
+                    self.maxDischargeCurrent = current
                 case ControlState.LOAD_FOLLOW_CHARGE:
                     self.minChargeCurrent = 0
-                    self.maxChargeCurrent = config.WALLBOX_MAX_CHARGE_CURRENT
+                    self.maxChargeCurrent = self._effective_charge_current()
                 case ControlState.LOAD_FOLLOW_DISCHARGE:
                     self.minDischargeCurrent = 0
-                    self.maxDischargeCurrent = config.WALLBOX_MAX_DISCHARGE_CURRENT
+                    self.maxDischargeCurrent = self._effective_discharge_current()
                 case ControlState.LOAD_FOLLOW_BIDIRECTIONAL:
                     self.minChargeCurrent = 0
-                    self.maxChargeCurrent = config.WALLBOX_MAX_CHARGE_CURRENT
+                    self.maxChargeCurrent = self._effective_charge_current()
                     self.minDischargeCurrent = 0
-                    self.maxDischargeCurrent = config.WALLBOX_MAX_DISCHARGE_CURRENT
+                    self.maxDischargeCurrent = self._effective_discharge_current()
                 case ControlState.FREERUN:
                     # In FREERUN state, we don't set any current ranges
                     # The EVSE operates independently
@@ -1673,12 +1732,22 @@ class EvseController(PowerMonitorObserver):
                 info("CONTROL Setting control state to FREERUN: EVSE operating independently")
 
     def setDischargeCurrentRange(self, minCurrent, maxCurrent):
+        limit = self._effective_discharge_current()
+        if maxCurrent is not None:
+            maxCurrent = min(maxCurrent, limit)
+        if minCurrent is not None:
+            minCurrent = min(minCurrent, maxCurrent)
         if self.minDischargeCurrent != minCurrent or self.maxDischargeCurrent != maxCurrent:
             self.minDischargeCurrent = minCurrent
             self.maxDischargeCurrent = maxCurrent
             info(f"CONTROL Setting discharge current range: minDischargeCurrent: {self.minDischargeCurrent}, maxDischargeCurrent: {self.maxDischargeCurrent}")
 
     def setChargeCurrentRange(self, minCurrent, maxCurrent):
+        limit = self._effective_charge_current()
+        if maxCurrent is not None:
+            maxCurrent = min(maxCurrent, limit)
+        if minCurrent is not None:
+            minCurrent = min(minCurrent, maxCurrent)
         if self.minChargeCurrent != minCurrent or self.maxChargeCurrent != maxCurrent:
             self.minChargeCurrent = minCurrent
             self.maxChargeCurrent = maxCurrent

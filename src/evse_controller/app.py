@@ -647,6 +647,11 @@ def config_page():
                     request.form.get('wallbox[address][prefer_ip]') == 'on'
                 )
             
+            # Explicit escape hatch for a capability register known to be wrong.
+            config.WALLBOX_LIMIT_OVERRIDE = (
+                request.form.get('wallbox[limit_override]') == 'on'
+            )
+
             # Update Wallbox current limits
             max_charge_current = request.form.get('wallbox[max_charge_current]')
             if max_charge_current:
@@ -1339,6 +1344,9 @@ def config_page():
 
             # Save the updated configuration
             config.save()
+            # Current/power references and SoC thresholds depend on the
+            # limits plus the override flag, so re-apply them immediately.
+            tariffManager.refresh_hardware_limits()
 
             flash('Configuration saved.', 'success')
             return redirect(url_for('config_page'))
@@ -1356,8 +1364,13 @@ def config_page():
         except Exception as exc:
             debug(f"Could not build setup checklist: {exc}")
             setup_checklist = []
+        from evse_controller.drivers.evse.hardware_limits import (
+            get_hardware_limits,
+        )
+        hardware_limits = get_hardware_limits()
         return render_template('config.html', config=config_dict,
                                price_presets=PRESETS,
+                               hardware_limits=hardware_limits,
                                setup_checklist=setup_checklist,
                                solver_version=SOLVER_VERSION,
                                live_model_job=live_model_fit.latest_job())

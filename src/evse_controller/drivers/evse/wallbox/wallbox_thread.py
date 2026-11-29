@@ -2,6 +2,7 @@ import threading
 import queue
 import time
 import traceback
+from dataclasses import replace
 from typing import Optional
 from pyModbusTCP.client import ModbusClient
 from evse_controller.drivers.evse.async_interface import EvseThreadInterface, EvseAsyncState, EvseCommand, EvseCommandData
@@ -22,6 +23,11 @@ from evse_controller.device_address import (
     verify_identity,
 )
 from evse_controller.poll_health import PollHealth
+from evse_controller.drivers.evse.hardware_limits import (
+    HardwareLimits,
+    WALLBOX_LIMITS,
+    set_hardware_limits,
+)
 
 class WallboxThread(threading.Thread, EvseThreadInterface):
     _instance = None
@@ -81,6 +87,9 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
         self._client = modbus_client if modbus_client else ModbusClientWrapper(host=host)
         self._fallback_throttle = FallbackThrottle()
         self._address_lock = threading.Lock()
+        self._hardware_limits: HardwareLimits = WALLBOX_LIMITS
+        self._limits_loaded = False
+        self._limits_attempts = 0
         
         # Initialize power model
         self._power_model = SimpleEvseModel()
@@ -144,6 +153,11 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
         self._STOP_CHARGING = 2
         self._READ_STATE_REG = 0x0219
         self._READ_BATTERY_REG = 0x021a
+        # Hardware capability registers, set by an electrician's switch.
+        # Read once at startup and cached; 0x200 is maximum available current
+        # in amps and 0x202 is maximum available power in watts.
+        self._READ_MAX_CURRENT_REG = 0x0200
+        self._READ_MAX_POWER_REG = 0x0202
         # Efficiency monitoring registers
         self._READ_AC_POWER_REG = 0x020E
         self._READ_AC_VOLTAGE_REG = 0x020A
@@ -653,7 +667,7 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
             )
 
     def _battery_percentage_valid(self, value: int) -> bool:
-        return 5 <= value <= 100
+        return self._hardware_limits.valid_soc_floor_percent <= value <= 100
 
     def _calculate_efficiency(self, ac_power: float, dc_power: float) -> float:
         """Calculate efficiency based on power flow direction.
@@ -851,6 +865,9 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
                     f"{previous_errors} consecutive error(s)"
                 )
 
+            if not self._limits_loaded:
+                self._load_hardware_limits()
+
         except ConnectionError:
             with self._state_lock:
                 # Even in FREERUN state, we still count communication errors
@@ -881,6 +898,86 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
             error(f"Error reading EVSE state: {str(e)}")
             debug(traceback.format_exc())
             raise ConnectionError(f"Communication error: {str(e)}")
+
+    def _load_hardware_limits(self) -> None:
+        """Read and cache the electrician-set current/power caps once.
+
+        0x200 is the maximum available current in amps; 0x202 is the maximum
+        available power in watts.  Both are set by a hardware switch, so they
+        are read at startup and then treated as static.  A missing or
+        implausible value falls back to the configured/nameplate value.
+        """
+        current_a: Optional[int] = None
+        power_w: Optional[int] = None
+        try:
+            registers = self._read_holding_registers(
+                self._READ_MAX_CURRENT_REG
+            )
+            if registers:
+                current_a = int(registers[0])
+        except Exception as exc:
+            debug(f"WALLBOX max-current register read failed: {exc}")
+        try:
+            registers = self._read_holding_registers(
+                self._READ_MAX_POWER_REG
+            )
+            if registers:
+                power_w = int(registers[0])
+        except Exception as exc:
+            debug(f"WALLBOX max-power register read failed: {exc}")
+
+        if current_a is not None and not (1 <= current_a <= 64):
+            debug(
+                "WALLBOX ignoring implausible max-current register value "
+                f"{current_a}"
+            )
+            current_a = None
+        if power_w is not None and not (100 <= power_w <= 30000):
+            debug(
+                "WALLBOX ignoring implausible max-power register value "
+                f"{power_w}"
+            )
+            power_w = None
+
+        self._limits_attempts += 1
+        if (
+            current_a is None
+            and power_w is None
+            and self._limits_attempts < 3
+        ):
+            # A transient link failure should not freeze the fallback for the
+            # whole process; retry on the next successful poll.
+            return
+
+        source = (
+            "Modbus 0x200/0x202"
+            if current_a is not None or power_w is not None
+            else "Wallbox defaults"
+        )
+        limits = replace(
+            WALLBOX_LIMITS,
+            max_charge_current_a=current_a,
+            max_discharge_current_a=current_a,
+            max_charge_power_w=power_w,
+            max_discharge_power_w=power_w,
+            source=source,
+        )
+        self._hardware_limits = limits
+        self._limits_loaded = True
+        set_hardware_limits(limits)
+        info(
+            "WALLBOX hardware limits: "
+            f"{limits.min_discharge_soc_percent:.0f}% discharge floor, "
+            f"{limits.max_charge_soc_percent:.0f}% charge ceiling, "
+            f"valid SoC >= {limits.valid_soc_floor_percent:.0f}%, "
+            f"max current {current_a if current_a is not None else 'configured'} A, "
+            f"max power {power_w if power_w is not None else 'configured'} W "
+            f"({source})"
+        )
+
+    def hardware_limits(self) -> HardwareLimits:
+        """Return the cached hardware capability limits."""
+        return self._hardware_limits
 
     def _get_scaled_delay(self, delay: float) -> float:
         """Convert a standard delay into a scaled delay."""
@@ -1055,11 +1152,17 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
         return self._power_model.get_power()
 
     def is_full(self) -> bool:
-        """Check if battery is at Wallbox's maximum charging threshold (97%)"""
+        """Check if the battery is at the hardware charge ceiling."""
         with self._state_lock:
-            return self._state.battery_level >= 97
+            return (
+                self._state.battery_level
+                >= self._hardware_limits.max_charge_soc_percent
+            )
 
     def is_empty(self) -> bool:
-        """Check if battery is at Wallbox's minimum usable threshold (5%)"""
+        """Check if the battery is at the hardware discharge floor."""
         with self._state_lock:
-            return self._state.battery_level <= 5
+            return (
+                self._state.battery_level
+                <= self._hardware_limits.min_discharge_soc_percent
+            )

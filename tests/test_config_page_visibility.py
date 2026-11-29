@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from flask import Flask, render_template
 import pytest
 
+from evse_controller.drivers.evse.hardware_limits import get_hardware_limits
 from evse_controller.price_tiers import PRESETS
 from evse_controller.utils.config import config
 
@@ -37,6 +38,7 @@ def _render(app, preset, export_source=None, setup_checklist=None):
             "config.html",
             config=config_dict,
             price_presets=PRESETS,
+            hardware_limits=get_hardware_limits(),
             setup_checklist=setup_checklist or [],
         )
 
@@ -48,6 +50,14 @@ def _field_value(html, field_id):
         re.S,
     )
     return None if match is None else match.group(1)
+
+
+def test_detected_hardware_limits_and_override_are_on_the_config_page(app):
+    body = _render(app, "iog_agile")
+
+    assert "Detected hardware limits:" in body
+    assert 'name="wallbox[limit_override]"' in body
+    assert "Override detected limits" in body
 
 
 def test_discovery_and_connection_tests_are_on_the_config_page(app):
