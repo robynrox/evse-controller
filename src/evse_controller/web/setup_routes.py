@@ -52,6 +52,28 @@ FLOOR_FIELDS = (
 )
 
 
+def _channel_label(device: str, channel: int) -> str:
+    """Friendly label for a Shelly channel, including its configured name."""
+    device_label = "Shelly 1" if device == "primary" else "Shelly 2"
+    name = config.get_channel_name(device, channel)
+    abbreviation = config.get_channel_abbreviation(device, channel)
+    label = f"{device_label} · {name}"
+    is_default = (
+        name == f"Channel {channel}"
+        and abbreviation == f"Ch{channel}"
+    )
+    if abbreviation and abbreviation != name and not is_default:
+        label += f" ({abbreviation})"
+    return label
+
+
+def _channel_options() -> list[tuple[str, str]]:
+    return [
+        (f"{device}:{channel}", _channel_label(device, channel))
+        for device in ("primary", "secondary")
+        for channel in (1, 2)
+    ]
+
 def _current_values() -> dict[str, str]:
     grid_device = str(config.SHELLY_GRID_DEVICE or "")
     grid_channel = config.SHELLY_GRID_CHANNEL
@@ -311,6 +333,7 @@ def register_setup_routes(app) -> None:
             price_fields=PRICE_FIELDS,
             floor_fields=FLOOR_FIELDS,
             octopus_regions=OCTOPUS_REGIONS,
+            channel_options=_channel_options(),
             preset_data={
                 key: {
                     "import": dict(preset.default_import_prices),

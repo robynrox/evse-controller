@@ -186,6 +186,13 @@
 {% set is_agile_import = current_preset == 'agile_import' %}
 {% set preset_definition = price_presets.get(current_preset) %}
 {% set effective_export_source = config.tariffs.get('export_source') or (preset_definition.export_source if preset_definition else 'tiers') %}
+{% macro channel_option_label(device, channel) -%}
+{%- set info = config.shelly.channels[device]['channel' ~ channel] -%}
+{%- set device_label = 'Shelly 1' if device == 'primary' else 'Shelly 2' -%}
+{%- set default_name = 'Channel ' ~ channel -%}
+{%- set name = info.name or default_name -%}
+{{ device_label }} · {{ name }}{% if info.abbreviation and info.abbreviation != name and not (name == default_name and info.abbreviation == 'Ch' ~ channel) %} ({{ info.abbreviation }}){% endif %}
+{%- endmacro %}
 <div class="nav-links">
     <a href="/">← Back to Dashboard</a>
 </div>
@@ -423,8 +430,7 @@
                     Channel in use
                 </label>
             </div>
-            <div class="channel-details" id="primary_ch1_details" {% if not
-                config.shelly.channels.primary.channel1.in_use %}style="display: none" {% endif %}>
+            <div class="channel-details" id="primary_ch1_details">
                 <div class="form-group">
                     <label for="primary_ch1_name">Name:</label>
                     <input type="text" id="primary_ch1_name" name="shelly[channels][primary][channel1][name]"
@@ -445,8 +451,7 @@
                     Channel in use
                 </label>
             </div>
-            <div class="channel-details" id="primary_ch2_details" {% if not
-                config.shelly.channels.primary.channel2.in_use %}style="display: none" {% endif %}>
+            <div class="channel-details" id="primary_ch2_details">
                 <div class="form-group">
                     <label for="primary_ch2_name">Name:</label>
                     <input type="text" id="primary_ch2_name" name="shelly[channels][primary][channel2][name]"
@@ -473,8 +478,7 @@
                     Channel in use
                 </label>
             </div>
-            <div class="channel-details" id="secondary_ch1_details" {% if not
-                config.shelly.channels.secondary.channel1.in_use %}style="display: none" {% endif %}>
+            <div class="channel-details" id="secondary_ch1_details">
                 <div class="form-group">
                     <label for="secondary_ch1_name">Name:</label>
                     <input type="text" id="secondary_ch1_name" name="shelly[channels][secondary][channel1][name]"
@@ -497,8 +501,7 @@
                     Channel in use
                 </label>
             </div>
-            <div class="channel-details" id="secondary_ch2_details" {% if not
-                config.shelly.channels.secondary.channel2.in_use %}style="display: none" {% endif %}>
+            <div class="channel-details" id="secondary_ch2_details">
                 <div class="form-group">
                     <label for="secondary_ch2_name">Name:</label>
                     <input type="text" id="secondary_ch2_name" name="shelly[channels][secondary][channel2][name]"
@@ -530,10 +533,10 @@
         <div class="form-group">
             <label for="grid_monitor">Grid monitoring:</label>
             <select id="grid_monitor" name="shelly[grid][monitor]" required>
-                <option value="primary:1" {% if grid_monitor == 'primary:1' %}selected{% endif %}>Shelly 1 · Channel 1</option>
-                <option value="primary:2" {% if grid_monitor == 'primary:2' %}selected{% endif %}>Shelly 1 · Channel 2</option>
-                <option value="secondary:1" {% if grid_monitor == 'secondary:1' %}selected{% endif %}>Shelly 2 · Channel 1</option>
-                <option value="secondary:2" {% if grid_monitor == 'secondary:2' %}selected{% endif %}>Shelly 2 · Channel 2</option>
+                <option value="primary:1" {% if grid_monitor == 'primary:1' %}selected{% endif %}>{{ channel_option_label('primary', 1) }}</option>
+                <option value="primary:2" {% if grid_monitor == 'primary:2' %}selected{% endif %}>{{ channel_option_label('primary', 2) }}</option>
+                <option value="secondary:1" {% if grid_monitor == 'secondary:1' %}selected{% endif %}>{{ channel_option_label('secondary', 1) }}</option>
+                <option value="secondary:2" {% if grid_monitor == 'secondary:2' %}selected{% endif %}>{{ channel_option_label('secondary', 2) }}</option>
             </select>
         </div>
 
@@ -541,10 +544,10 @@
             <label for="evse_monitor">EVSE monitoring:</label>
             <select id="evse_monitor" name="shelly[evse][monitor]">
                 <option value="" {% if not config.shelly.evse.device %}selected{% endif %}>None</option>
-                <option value="primary:1" {% if evse_monitor == 'primary:1' %}selected{% endif %}>Shelly 1 · Channel 1</option>
-                <option value="primary:2" {% if evse_monitor == 'primary:2' %}selected{% endif %}>Shelly 1 · Channel 2</option>
-                <option value="secondary:1" {% if evse_monitor == 'secondary:1' %}selected{% endif %}>Shelly 2 · Channel 1</option>
-                <option value="secondary:2" {% if evse_monitor == 'secondary:2' %}selected{% endif %}>Shelly 2 · Channel 2</option>
+                <option value="primary:1" {% if evse_monitor == 'primary:1' %}selected{% endif %}>{{ channel_option_label('primary', 1) }}</option>
+                <option value="primary:2" {% if evse_monitor == 'primary:2' %}selected{% endif %}>{{ channel_option_label('primary', 2) }}</option>
+                <option value="secondary:1" {% if evse_monitor == 'secondary:1' %}selected{% endif %}>{{ channel_option_label('secondary', 1) }}</option>
+                <option value="secondary:2" {% if evse_monitor == 'secondary:2' %}selected{% endif %}>{{ channel_option_label('secondary', 2) }}</option>
             </select>
         </div>
 
@@ -560,10 +563,10 @@
             <label for="solar_monitor">Solar monitoring:</label>
             <select id="solar_monitor" name="shelly[solar][monitor]">
                 <option value="" {% if not solar.get('device') %}selected{% endif %}>None</option>
-                <option value="primary:1" {% if solar_monitor == 'primary:1' %}selected{% endif %}>Shelly 1 · Channel 1</option>
-                <option value="primary:2" {% if solar_monitor == 'primary:2' %}selected{% endif %}>Shelly 1 · Channel 2</option>
-                <option value="secondary:1" {% if solar_monitor == 'secondary:1' %}selected{% endif %}>Shelly 2 · Channel 1</option>
-                <option value="secondary:2" {% if solar_monitor == 'secondary:2' %}selected{% endif %}>Shelly 2 · Channel 2</option>
+                <option value="primary:1" {% if solar_monitor == 'primary:1' %}selected{% endif %}>{{ channel_option_label('primary', 1) }}</option>
+                <option value="primary:2" {% if solar_monitor == 'primary:2' %}selected{% endif %}>{{ channel_option_label('primary', 2) }}</option>
+                <option value="secondary:1" {% if solar_monitor == 'secondary:1' %}selected{% endif %}>{{ channel_option_label('secondary', 1) }}</option>
+                <option value="secondary:2" {% if solar_monitor == 'secondary:2' %}selected{% endif %}>{{ channel_option_label('secondary', 2) }}</option>
             </select>
         </div>
 
@@ -579,10 +582,10 @@
             <label for="heatpump_monitor">Heat pump monitoring:</label>
             <select id="heatpump_monitor" name="shelly[heatpump][monitor]">
                 <option value="" {% if not heatpump.get('device') %}selected{% endif %}>None</option>
-                <option value="primary:1" {% if heatpump_monitor == 'primary:1' %}selected{% endif %}>Shelly 1 · Channel 1</option>
-                <option value="primary:2" {% if heatpump_monitor == 'primary:2' %}selected{% endif %}>Shelly 1 · Channel 2</option>
-                <option value="secondary:1" {% if heatpump_monitor == 'secondary:1' %}selected{% endif %}>Shelly 2 · Channel 1</option>
-                <option value="secondary:2" {% if heatpump_monitor == 'secondary:2' %}selected{% endif %}>Shelly 2 · Channel 2</option>
+                <option value="primary:1" {% if heatpump_monitor == 'primary:1' %}selected{% endif %}>{{ channel_option_label('primary', 1) }}</option>
+                <option value="primary:2" {% if heatpump_monitor == 'primary:2' %}selected{% endif %}>{{ channel_option_label('primary', 2) }}</option>
+                <option value="secondary:1" {% if heatpump_monitor == 'secondary:1' %}selected{% endif %}>{{ channel_option_label('secondary', 1) }}</option>
+                <option value="secondary:2" {% if heatpump_monitor == 'secondary:2' %}selected{% endif %}>{{ channel_option_label('secondary', 2) }}</option>
             </select>
         </div>
     </div>
@@ -1336,24 +1339,6 @@
             this.setCustomValidity('');
         }
     });
-
-    // Function to toggle visibility of channel details based on checkbox state
-    function setupChannelToggle(checkboxId, detailsId) {
-        const checkbox = document.getElementById(checkboxId);
-        const details = document.getElementById(detailsId);
-
-        if (checkbox && details) {
-            checkbox.addEventListener('change', function () {
-                details.style.display = this.checked ? 'block' : 'none';
-            });
-        }
-    }
-
-    // Set up channel toggles
-    setupChannelToggle('primary_ch1_in_use', 'primary_ch1_details');
-    setupChannelToggle('primary_ch2_in_use', 'primary_ch2_details');
-    setupChannelToggle('secondary_ch1_in_use', 'secondary_ch1_details');
-    setupChannelToggle('secondary_ch2_in_use', 'secondary_ch2_details');
 
     // InfluxDB toggle
     document.getElementById('influxdb_enabled').addEventListener('change', function () {

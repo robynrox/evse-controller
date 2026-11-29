@@ -1402,3 +1402,12 @@ class TestDashboardButtonStyle:
 
         assert config.UI_USE_ICON_BUTTONS is False
         assert config.as_dict()["ui"]["use_icon_buttons"] is False
+
+    def test_empty_channel_name_and_abbreviation_fall_back(self):
+        config = Config()
+        _ = config.WALLBOX_URL
+        config.set_channel_name("primary", 1, "   ")
+        config.set_channel_abbreviation("primary", 1, "")
+
+        assert config.get_channel_name("primary", 1) == "Channel 1"
+        assert config.get_channel_abbreviation("primary", 1) == "Ch1"

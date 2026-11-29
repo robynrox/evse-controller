@@ -399,12 +399,7 @@
                 <div>
                     <label for="grid_monitor">Grid monitoring</label>
                     <select id="grid_monitor" name="grid_monitor">
-                        {% for value, label in [
-                            ('primary:1', 'Shelly 1 · Channel 1'),
-                            ('primary:2', 'Shelly 1 · Channel 2'),
-                            ('secondary:1', 'Shelly 2 · Channel 1'),
-                            ('secondary:2', 'Shelly 2 · Channel 2')
-                        ] %}
+                        {% for value, label in channel_options %}
                         <option value="{{ value }}" {% if values.grid_monitor == value %}selected{% endif %}>{{ label }}</option>
                         {% endfor %}
                     </select>
@@ -414,12 +409,7 @@
                     <label for="evse_monitor">EVSE monitoring</label>
                     <select id="evse_monitor" name="evse_monitor">
                         <option value="" {% if not values.evse_monitor %}selected{% endif %}>Choose a channel…</option>
-                        {% for value, label in [
-                            ('primary:1', 'Shelly 1 · Channel 1'),
-                            ('primary:2', 'Shelly 1 · Channel 2'),
-                            ('secondary:1', 'Shelly 2 · Channel 1'),
-                            ('secondary:2', 'Shelly 2 · Channel 2')
-                        ] %}
+                        {% for value, label in channel_options %}
                         <option value="{{ value }}" {% if values.evse_monitor == value %}selected{% endif %}>{{ label }}</option>
                         {% endfor %}
                     </select>

@@ -1982,9 +1982,11 @@ class Config:
         self._ensure_initialized()
         channel_key = f"channel{channel}"
         try:
-            return self._config_data["shelly"]["channels"][device][channel_key]["name"]
+            name = self._config_data["shelly"]["channels"][device][channel_key]["name"]
         except (KeyError, TypeError):
             return f"Channel {channel}"
+        name = str(name or "").strip()
+        return name or f"Channel {channel}"
 
     def get_channel_abbreviation(self, device: str, channel: int) -> str:
         """Get the abbreviation for a specific channel.
@@ -1999,9 +2001,11 @@ class Config:
         self._ensure_initialized()
         channel_key = f"channel{channel}"
         try:
-            return self._config_data["shelly"]["channels"][device][channel_key]["abbreviation"]
+            abbr = self._config_data["shelly"]["channels"][device][channel_key]["abbreviation"]
         except (KeyError, TypeError):
             return f"Ch{channel}"
+        abbr = str(abbr or "").strip()
+        return abbr or f"Ch{channel}"
 
     def is_channel_in_use(self, device: str, channel: int) -> bool:
         """Check if a specific channel is in use.
@@ -2032,7 +2036,9 @@ class Config:
         self._ensure_initialized()
         self._ensure_channel_structure(device, channel)
         channel_key = f"channel{channel}"
-        self._config_data["shelly"]["channels"][device][channel_key]["name"] = name
+        self._config_data["shelly"]["channels"][device][channel_key]["name"] = str(
+            name or ""
+        ).strip()
 
     def set_channel_abbreviation(self, device: str, channel: int, abbreviation: str):
         """Set the abbreviation for a specific channel.
@@ -2045,7 +2051,9 @@ class Config:
         self._ensure_initialized()
         self._ensure_channel_structure(device, channel)
         channel_key = f"channel{channel}"
-        self._config_data["shelly"]["channels"][device][channel_key]["abbreviation"] = abbreviation
+        self._config_data["shelly"]["channels"][device][channel_key]["abbreviation"] = str(
+            abbreviation or ""
+        ).strip()
 
     def set_channel_in_use(self, device: str, channel: int, in_use: bool):
         """Set whether a specific channel is in use.

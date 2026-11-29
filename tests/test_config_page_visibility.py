@@ -201,3 +201,18 @@ def test_flux_has_no_outgoing_selector(app):
 
     assert 'id="export_source"' not in body
     assert 'name="prices[export][standard]"' in body
+
+
+def test_channel_assignment_options_use_the_configured_names(app):
+    original_name = config.get_channel_name("primary", 1)
+    original_abbr = config.get_channel_abbreviation("primary", 1)
+    try:
+        config.set_channel_name("primary", 1, "Grid")
+        config.set_channel_abbreviation("primary", 1, "G")
+
+        html = _render(app, "iog_agile")
+
+        assert "Shelly 1 · Grid (G)" in html
+    finally:
+        config.set_channel_name("primary", 1, original_name)
+        config.set_channel_abbreviation("primary", 1, original_abbr)

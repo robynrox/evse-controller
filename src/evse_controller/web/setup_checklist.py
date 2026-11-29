@@ -63,7 +63,19 @@ def _monitor_item(
     if device:
         detail = _device_label(device)
         if channel in (1, 2):
-            detail += f" · Ch {channel}"
+            name = config.get_channel_name(device, channel)
+            abbreviation = config.get_channel_abbreviation(device, channel)
+            detail += f" · {name}"
+            is_default = (
+                name == f"Channel {channel}"
+                and abbreviation == f"Ch{channel}"
+            )
+            if (
+                abbreviation
+                and abbreviation != name
+                and not is_default
+            ):
+                detail += f" ({abbreviation})"
         else:
             detail += " · no channel"
         if not url:

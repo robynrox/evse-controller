@@ -29,6 +29,12 @@ def _config(**overrides):
     values.update(overrides)
     config = SimpleNamespace(**values)
     config.is_channel_in_use = lambda device, channel: True
+    config.get_channel_name = (
+        lambda device, channel: f"Channel {channel}"
+    )
+    config.get_channel_abbreviation = (
+        lambda device, channel: f"Ch{channel}"
+    )
     return config
 
 
@@ -123,3 +129,16 @@ def test_tariff_and_control_details_are_friendly():
     assert "import 30.0p" in items["tariff"].detail
     assert "export 8.0p" in items["tariff"].detail
     assert items["control"].detail == "Preview (observing)"
+
+
+def test_monitor_details_use_the_configured_channel_name():
+    config = _config(
+        WALLBOX_URL="192.168.1.180",
+        SHELLY_PRIMARY_URL="192.168.1.118",
+    )
+    config.get_channel_name = lambda device, channel: "Grid"
+    config.get_channel_abbreviation = lambda device, channel: "G"
+
+    items = _items(config)
+
+    assert "Shelly 1 · Grid (G)" in items["grid"].detail

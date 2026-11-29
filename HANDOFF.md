@@ -526,7 +526,10 @@ completed fixes.
   Missing data is `null`, never zero. The config page assigns each role to a
   single `Shelly 1`/`Shelly 2` channel and marks whether solar and a heat pump
   are present at the property; the internal keys remain `primary`/`secondary`
-  for history continuity.
+  for history continuity. The assignment dropdowns, setup wizard and setup
+  checklist use each channel's configured name and abbreviation rather than
+  the generic Shelly/channel numbers, a channel can be named even when it is
+  not marked in use, and empty labels fall back to `Channel N`/`ChN`.
   Import and export prices are frozen into each slot when it closes; the
   shared `slot_prices.price_book` reads or fetches the Agile cache in
   `data/state/agile_rates/YYYY-MM-DD.json`. `slot_prices` replicates the

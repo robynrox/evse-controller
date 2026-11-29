@@ -15,7 +15,6 @@
       the configured/nameplate values as fallback; verify the register
       semantics and add tests with a fake client.
 - [ ] Increase unit test coverage (ongoing)
-- [ ] Allow naming of channels not being used for grid and EVSE power selection
 
 ## Medium Priority
 - [ ] Soft SoC band / goldilocks penalty for the DP: configurable, off by
@@ -50,6 +49,10 @@
 - [ ] Add support for power monitoring devices beyond Shelly EM
 
 ## Completed
+- [x] Channel-name audit: configured names and abbreviations now appear in
+      the config assignment dropdowns, setup wizard and setup checklist;
+      channels can be named even when not marked in use, and empty labels
+      fall back to "Channel N"/"ChN" instead of blanking the graph or report
 - [x] Max-charge SoC probe on reconnect; keeps charging while the reported
       SoC is invalid (<5%) or unknown, with a 30-minute safety cap that
       restarts whenever the raw invalid SoC reaches a new high, and returns

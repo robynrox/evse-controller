@@ -1007,22 +1007,29 @@ def config_page():
                 for device in devices:
                     in_use = request.form.get(f'shelly[channels][{device}][{channel_key}][in_use]') == 'on'
                     config.set_channel_in_use(device, channel, in_use)
-                    
-                    if in_use:
-                        name = (
-                            request.form.get(
-                                f'shelly[channels][{device}][{channel_key}][name]'
-                            )
-                            or ""
+
+                    # Names are independent of the in-use flag: a spare
+                    # channel can still be labelled, and an unused channel
+                    # must not lose its label on the next save.
+                    name_key = (
+                        f'shelly[channels][{device}][{channel_key}][name]'
+                    )
+                    abbr_key = (
+                        f'shelly[channels][{device}][{channel_key}]'
+                        '[abbreviation]'
+                    )
+                    if name_key in request.form:
+                        config.set_channel_name(
+                            device,
+                            channel,
+                            request.form.get(name_key) or "",
                         )
-                        abbr = (
-                            request.form.get(
-                                f'shelly[channels][{device}][{channel_key}][abbreviation]'
-                            )
-                            or ""
+                    if abbr_key in request.form:
+                        config.set_channel_abbreviation(
+                            device,
+                            channel,
+                            request.form.get(abbr_key) or "",
                         )
-                        config.set_channel_name(device, channel, name)
-                        config.set_channel_abbreviation(device, channel, abbr)
 
             # Three-tier prices.  The preset supplies the windows; the form
             # normally edits only these six prices.  The old import/export
