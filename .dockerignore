@@ -9,3 +9,8 @@ shelly-housing/
 vscode/
 *.md
 .dockerignore
+.env
+backups/
+prod/
+prodconfig.yaml
+tmp/

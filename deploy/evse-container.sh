@@ -2,8 +2,9 @@
 #
 # One-command container management for EVSE Controller.
 #
-#   ./deploy/evse-container.sh install    # build, start and wait for health
-#   ./deploy/evse-container.sh up|down|restart|status|logs
+#   ./deploy/evse-container.sh install [options]
+#   ./deploy/evse-container.sh up|down|restart|status|logs|pull|build
+#   ./deploy/evse-container.sh update
 #   ./deploy/evse-container.sh backup [file.tar.gz]
 #   ./deploy/evse-container.sh restore file.tar.gz
 #
@@ -14,9 +15,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+ENV_FILE="$ROOT/.env"
 COMPOSE=()
 # docker compose and docker-compose support -T.  podman-compose does not.
 RUN_TTY=(-T)
+ENGINE=docker
 
 die() {
     echo "error: $*" >&2
@@ -27,21 +30,25 @@ detect_compose() {
     if command -v docker >/dev/null 2>&1; then
         if docker compose version >/dev/null 2>&1; then
             COMPOSE=(docker compose)
+            ENGINE=docker
             return 0
         fi
         if command -v docker-compose >/dev/null 2>&1; then
             COMPOSE=(docker-compose)
+            ENGINE=docker
             return 0
         fi
     fi
     if command -v podman >/dev/null 2>&1; then
         if podman compose version >/dev/null 2>&1; then
             COMPOSE=(podman compose)
+            ENGINE=podman
             return 0
         fi
         if command -v podman-compose >/dev/null 2>&1; then
             COMPOSE=(podman-compose)
             RUN_TTY=()
+            ENGINE=podman
             return 0
         fi
     fi
@@ -62,46 +69,239 @@ compose_run() {
     fi
 }
 
+get_env() {
+    local key="$1" default="$2" value=""
+    if [ -f "$ENV_FILE" ]; then
+        value="$(sed -n "s/^${key}=//p" "$ENV_FILE" | tail -n 1)"
+        value="${value%\"}"
+        value="${value#\"}"
+    fi
+    printf '%s' "${value:-$default}"
+}
+
+set_env() {
+    local key="$1" value="$2" tmp
+    touch "$ENV_FILE"
+    tmp="$(mktemp "${ENV_FILE}.XXXXXX")"
+    grep -v "^${key}=" "$ENV_FILE" > "$tmp" || true
+    printf '%s="%s"\n' "$key" "$value" >> "$tmp"
+    mv "$tmp" "$ENV_FILE"
+}
+
+absolute_path() {
+    case "$1" in
+        /*) printf '%s' "$1" ;;
+        *) printf '%s/%s' "$ROOT" "$1" ;;
+    esac
+}
+
+health_ports() {
+    local configured_port configured_fallback port seen=""
+    configured_port="$(get_env EVSE_HTTP_PORT 5000)"
+    configured_fallback="$(get_env EVSE_HTTP_FALLBACK_PORT 5001)"
+    for port in "$configured_port" "$configured_fallback" 5000 5001; do
+        case " $seen " in
+            *" $port "*) ;;
+            *) printf '%s\n' "$port"; seen="$seen $port" ;;
+        esac
+    done
+}
+
 wait_for_health() {
-    local url="http://127.0.0.1:5000/healthz"
-    local attempt
+    local attempt port
+    local ports
+    ports="$(health_ports)"
 
     if ! command -v curl >/dev/null 2>&1; then
-        echo "curl is not installed; skipping the health wait."
+        echo "curl is not installed; skipping the host health wait."
+        echo "The container's own healthcheck still runs."
         return 0
     fi
 
     printf 'Waiting for the controller to become healthy'
     for attempt in $(seq 1 60); do
-        if curl -fsS --max-time 2 "$url" >/dev/null 2>&1; then
-            printf ' ok\n'
-            return 0
-        fi
+        for port in $ports; do
+            if curl -fsS --max-time 2 "http://127.0.0.1:${port}/healthz" \
+                >/dev/null 2>&1; then
+                printf ' ok\n'
+                return 0
+            fi
+        done
         printf '.'
         sleep 2
     done
     printf '\n'
-    echo "Controller did not report healthy at $url." >&2
+    echo "Controller did not report healthy on ports: $(echo $ports)" >&2
     compose logs --tail 80 controller >&2 || true
     return 1
 }
 
+pull_or_build() {
+    local force_build="${1:-0}"
+    if [ "$force_build" = "1" ]; then
+        echo "Building the image from source."
+        compose build
+        set_env EVSE_IMAGE_MODE build
+        return
+    fi
+    echo "Pulling the published image (falls back to a local build)."
+    if compose pull controller; then
+        set_env EVSE_IMAGE_MODE pull
+    else
+        echo "Prebuilt image unavailable; building from source."
+        compose build
+        set_env EVSE_IMAGE_MODE build
+    fi
+}
+
 install_cmd() {
-    compose build
+    local data_volume="" network_mode="" port="" fallback_port=""
+    local tag="" timezone="" force_build=0
+
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --data-dir)
+                [ "$#" -ge 2 ] || die "--data-dir needs a path"
+                data_volume="$2"
+                shift 2
+                ;;
+            --host-network)
+                network_mode=host
+                shift
+                ;;
+            --port)
+                [ "$#" -ge 2 ] || die "--port needs a number"
+                port="$2"
+                shift 2
+                ;;
+            --fallback-port)
+                [ "$#" -ge 2 ] || die "--fallback-port needs a number"
+                fallback_port="$2"
+                shift 2
+                ;;
+            --tag)
+                [ "$#" -ge 2 ] || die "--tag needs an image tag"
+                tag="$2"
+                shift 2
+                ;;
+            --timezone)
+                [ "$#" -ge 2 ] || die "--timezone needs a value"
+                timezone="$2"
+                shift 2
+                ;;
+            --build)
+                force_build=1
+                shift
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            *)
+                die "unknown install option: $1"
+                ;;
+        esac
+    done
+
+    if { [ "$network_mode" = "host" ] || [ "$(get_env EVSE_NETWORK_MODE bridge)" = "host" ]; } \
+        && { [ -n "$port" ] || [ -n "$fallback_port" ]; }; then
+        echo "Host networking uses the app's own ports; port options are ignored." >&2
+        port=""
+        fallback_port=""
+    fi
+
+    if [ -n "$data_volume" ]; then
+        data_volume="$(absolute_path "$data_volume")"
+        mkdir -p "$data_volume"
+        set_env EVSE_DATA_VOLUME "$data_volume"
+    fi
+    if [ -n "$network_mode" ]; then
+        set_env EVSE_NETWORK_MODE "$network_mode"
+    fi
+    if [ -n "$port" ]; then
+        case "$port" in
+            ''|*[!0-9]*) die "--port must be a number" ;;
+        esac
+        set_env EVSE_HTTP_PORT "$port"
+        if [ -z "$fallback_port" ]; then
+            fallback_port=$((port + 1))
+        fi
+    fi
+    if [ -n "$fallback_port" ]; then
+        case "$fallback_port" in
+            ''|*[!0-9]*) die "--fallback-port must be a number" ;;
+        esac
+        set_env EVSE_HTTP_FALLBACK_PORT "$fallback_port"
+    fi
+    if [ -n "$tag" ]; then
+        set_env EVSE_IMAGE "ghcr.io/robynrox/evse-controller:${tag}"
+    fi
+    if [ -n "$timezone" ]; then
+        set_env TZ "$timezone"
+    fi
+
+    pull_or_build "$force_build"
     compose up -d
     wait_for_health
+
+    local url_port data_location
+    if [ "$(get_env EVSE_NETWORK_MODE bridge)" = "host" ]; then
+        # The app binds 5000, or 5001 if 5000 is already in use on the host.
+        url_port=5000
+    else
+        url_port="$(get_env EVSE_HTTP_PORT 5000)"
+    fi
+    data_location="$(get_env EVSE_DATA_VOLUME evse-data)"
     cat <<EOF
 
 EVSE Controller is running.
 
-  Configure it:  http://localhost:5000/config
-  Status API:    http://localhost:5000/api/status
+  Configure it:  http://localhost:${url_port}/config
+  Status API:    http://localhost:${url_port}/api/status
   Logs:          ./deploy/evse-container.sh logs
   Stop:          ./deploy/evse-container.sh down
 
-The data volume is persistent and survives upgrades and restarts.
-Back it up with: ./deploy/evse-container.sh backup
+  Data:          ${data_location}
+  Backups:       ./deploy/evse-container.sh backup
+
+The data location is persistent and survives upgrades and restarts.
 EOF
+}
+
+update_cmd() {
+    local old_image="" mode
+    old_image="$(compose images -q controller 2>/dev/null | head -n 1 || true)"
+    mode="$(get_env EVSE_IMAGE_MODE pull)"
+
+    backup_cmd
+
+    if [ "$mode" = "build" ]; then
+        echo "Rebuilding the local image."
+        compose build || die "could not rebuild the image"
+    else
+        echo "Pulling the configured image."
+        compose pull controller || die "could not pull the updated image"
+    fi
+
+    compose up -d --force-recreate
+    if wait_for_health; then
+        echo "Update complete."
+        return
+    fi
+
+    echo "The updated controller did not become healthy." >&2
+    if [ -n "$old_image" ]; then
+        echo "Rolling back to the previous image." >&2
+        "$ENGINE" tag "$old_image" "evse-controller:rollback" || true
+        EVSE_IMAGE="evse-controller:rollback" compose up -d --force-recreate
+        if wait_for_health; then
+            echo "Rolled back to the previous image." >&2
+            echo "The pre-update backup is in ./backups/." >&2
+            exit 1
+        fi
+        echo "Rollback also failed to become healthy; see the logs." >&2
+    fi
+    die "update failed; the pre-update backup is in ./backups/"
 }
 
 backup_cmd() {
@@ -134,8 +334,16 @@ restore_cmd() {
     echo "Stopping the controller before restoring $input"
     compose stop controller || true
     echo "Restoring the data volume"
-    compose_run --rm --no-deps --entrypoint sh controller \
-        -c 'tar xzf - -C /c/data' < "$input"
+    # Save the stream, validate it, then replace the old contents.  Overlaying
+    # an archive would leave files that did not exist when the backup was made.
+    compose_run --rm --no-deps --entrypoint sh controller -c '
+        set -e
+        cat > /tmp/evse-restore.tar.gz
+        tar tzf /tmp/evse-restore.tar.gz >/dev/null
+        find /c/data -mindepth 1 -delete
+        tar xzf /tmp/evse-restore.tar.gz -C /c/data
+        rm -f /tmp/evse-restore.tar.gz
+    ' < "$input"
     echo "Starting the controller"
     compose up -d controller
     wait_for_health
@@ -147,15 +355,26 @@ usage() {
 Usage: $0 <command> [args]
 
 Commands:
-  install              Build the image, start the service and wait for health
+  install [options]    Pull (or build) and start the service, then wait for health
+  update               Back up, pull the configured image and roll back if unhealthy
   up                   Start the service in the background
   down                 Stop and remove the service (the data volume is kept)
   restart              Restart the service
   status               Show container status
   logs                 Follow the controller logs
-  build                Rebuild the image
+  pull                 Pull the configured image
+  build                Build the image from this source tree
   backup [file]        Archive the data volume (default: backups/<timestamp>.tar.gz)
   restore <file>       Stop, restore the data volume and start the service
+
+Install options:
+  --data-dir PATH      Use a bind-mounted data directory instead of the named volume
+  --host-network       Use host networking (recommended on a dedicated Pi or laptop)
+  --port PORT          Publish the web UI on PORT (default 5000)
+  --fallback-port PORT Publish the fallback web port (default PORT+1)
+  --tag TAG            Pull a specific image tag (default latest)
+  --timezone TZ        Set the container time zone (default Europe/London)
+  --build              Build locally instead of pulling the published image
 
 Runtime: Docker Compose, docker-compose, podman compose or podman-compose.
 EOF
@@ -165,21 +384,29 @@ main() {
     local command="${1:-}"
     shift || true
 
+    case "$command" in
+        ""|-h|--help|help)
+            usage
+            exit 0
+            ;;
+    esac
+
     if ! detect_compose; then
         die "no container compose runtime found (install Docker or Podman with Compose support)"
     fi
 
     case "$command" in
-        install) install_cmd ;;
+        install) install_cmd "$@" ;;
+        update) update_cmd ;;
         up) compose up -d ;;
         down) compose down ;;
         restart) compose restart ;;
         status) compose ps ;;
         logs) compose logs -f --tail 200 controller ;;
+        pull) compose pull controller ;;
         build) compose build ;;
         backup) backup_cmd "$@" ;;
         restore) restore_cmd "$@" ;;
-        ""|-h|--help|help) usage ;;
         *) usage; die "unknown command: $command" ;;
     esac
 }

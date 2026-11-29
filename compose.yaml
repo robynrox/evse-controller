@@ -2,29 +2,35 @@ name: evse-controller
 
 services:
   controller:
+    # The published multi-arch image is the normal path.  The build block is
+    # a fallback for a source checkout before an image is available.
+    image: ${EVSE_IMAGE:-ghcr.io/robynrox/evse-controller:latest}
     build: .
     restart: unless-stopped
     init: true
+    # host is useful on a dedicated Pi/laptop (mDNS and device discovery);
+    # bridge is the safer default on a shared NAS.
+    network_mode: ${EVSE_NETWORK_MODE:-bridge}
     environment:
       - EVSE_DATA_DIR=/c/data
       - TZ=${TZ:-Europe/London}
     volumes:
-      # Everything the controller writes: config, logs, state, reports and
-      # learned history.  Back it up with scripts/evse-container.sh backup.
-      - data:/c/data
+      # Default is the named volume below.  Set EVSE_DATA_VOLUME to an
+      # absolute path for a bind mount (recommended on a NAS).
+      - ${EVSE_DATA_VOLUME:-evse-data}:/c/data
     ports:
-      - "5000:5000"
-      - "5001:5001"
+      # App uses 5000 normally and 5001 if 5000 is already taken.  On
+      # Synology/QNAP change the host ports to avoid the NAS web UI.
+      - "${EVSE_HTTP_PORT:-5000}:5000"
+      - "${EVSE_HTTP_FALLBACK_PORT:-5001}:5001"
     healthcheck:
-      test:
-        - CMD
-        - python
-        - -c
-        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/healthz', timeout=4)"
+      test: ["CMD", "python", "-m", "evse_controller.healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 60s
 
 volumes:
-  data:
+  evse-data:
+    # Preserve the volume name used by earlier releases of this project.
+    name: evse-controller_data

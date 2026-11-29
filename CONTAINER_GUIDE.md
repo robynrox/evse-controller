@@ -1,43 +1,182 @@
 # Running EVSE Controller as a Container Service
 
-Container deployment gives you a consistent environment, automatic restart
-after a failure or reboot, and a persistent data volume. Docker and Podman are
-both supported through their Compose providers.
+This is the recommended installation path for a permanent installation. It
+works on a dedicated Raspberry Pi, an old laptop, or an x86 NAS with Docker or
+Podman Compose.
+
+## Who this is for
+
+You need to be comfortable with:
+
+- a small headless Linux box or NAS;
+- finding and reserving LAN addresses for the Wallbox and Shelly devices;
+- installing the Shelly CT clamps safely, or having an electrician do it;
+- following a few terminal commands.
+
+You do **not** need Python, Poetry or a compiler on the host. This is not a
+plug-and-play consumer appliance: the hardware installation and tariff
+configuration still need care. If you can run Home Assistant on a Raspberry
+Pi, you can run this.
+
+## Supported hosts
+
+| Host | Status | Notes |
+|---|---|---|
+| Raspberry Pi 5, 8 GB | Reference | Best Pi for DP planning; wired Ethernet, USB SSD, active cooling |
+| Raspberry Pi 4, 4 GB+ | Supported, slower | Use the same install; check planner times and use `learning.mode: off` if DP cannot keep up |
+| Old x86 laptop, 4 GB+ | Recommended | Usually the best value and performance; battery acts as a UPS |
+| x86 NAS with Docker Compose | Best effort | Prebuilt image, bind-mounted appdata, careful port mapping |
+| 32-bit ARM, Pi Zero, 2 GB NAS | Not recommended | Container and planner performance are too variable |
+
+Use a **64-bit OS** on a Pi: Raspberry Pi OS Bookworm 64-bit or Ubuntu Server
+24.04 arm64. Avoid an SD card for the data volume; use a USB SSD. Logs and
+learned history will wear an SD card out.
+
+The DP planner is CPU-bound. The default 0.1% SoC grid is comfortable on a
+laptop or Pi 5; a Pi 4 or low-power NAS may take longer. Start in
+`learning.mode: preview` and check the logs, or use `off` for heuristic-only
+control if planning cannot keep up. There is no automatic performance profile
+yet.
+
+## Prepare the host
+
+On Ubuntu/Debian, install Docker and the Compose plugin. Package names vary by
+release; if `docker-compose-v2` is unavailable, use Docker's official
+repository.
+
+```bash
+sudo apt update
+sudo apt install -y docker.io docker-compose-v2
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"    # log out and back in
+```
+
+On Fedora:
+
+```bash
+sudo dnf install -y docker docker-compose
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"
+```
+
+Or use Podman (`sudo dnf install -y podman podman-compose`). For rootless
+Podman on a machine that must survive reboot, enable lingering and the user
+restart service as described below.
+
+On a Raspberry Pi, flash the 64-bit OS, boot from a USB SSD if possible, use
+wired Ethernet, and run the same commands. On an old laptop, install Ubuntu
+Server or Fedora Server and disable suspend/lid sleep.
 
 ## Quick start
 
-From the repository root:
+From a downloaded checkout:
+
+```bash
+./install.sh
+```
+
+If the executable bit was lost (for example after a ZIP download), use
+`bash install.sh`. Or use the management script directly:
 
 ```bash
 ./deploy/evse-container.sh install
 ```
 
-That command:
+The installer:
 
-1. builds the image;
+1. pulls the published multi-arch image, falling back to a local build if it
+   is not available;
 2. starts the service in the background with `restart: unless-stopped`;
 3. waits for `/healthz` to report healthy;
-4. prints the configuration URL.
+4. prints the configuration URL and data location.
 
-Open <http://localhost:5000/config> and configure the Wallbox, Shelly devices
-and tariff. On a fresh install the controller writes a default config with the
-simulator enabled, so the web interface is available before any hardware is
-configured.
+Open <http://localhost:5000/config> and complete the web wizard. A fresh
+install writes a default config with the simulator enabled, so the UI is
+available before any hardware is configured.
 
-The script detects `docker compose`, `docker-compose`, `podman compose` or
-`podman-compose` automatically. If none is installed, install Docker or Podman
-with Compose support first.
+The image is published as `ghcr.io/robynrox/evse-controller`. Anonymous pulls
+work when the GHCR package is public; if it is still private, run
+`docker login ghcr.io` (or `podman login ghcr.io`) first.
 
-### Manual equivalent
+## Install options
+
+Pass options to `install.sh` or `deploy/evse-container.sh install`:
 
 ```bash
-docker compose build
-docker compose up -d
-docker compose ps
+./install.sh --host-network
+./install.sh --data-dir /srv/evse-controller/data
+./install.sh --port 5055 --fallback-port 5056
+./install.sh --tag 0.3.0
+./install.sh --build
 ```
 
-Use `podman compose` (or `podman-compose`) in place of `docker compose` if that
-is your runtime.
+| Option | Meaning |
+|---|---|
+| `--data-dir PATH` | Bind-mount this directory at `/c/data` instead of using the named volume |
+| `--host-network` | Use host networking (recommended on a dedicated Pi or laptop) |
+| `--port PORT` | Publish the web UI on `PORT` instead of 5000 (bridge only) |
+| `--fallback-port PORT` | Publish the app's 5001 fallback port |
+| `--tag TAG` | Pull a specific image tag |
+| `--timezone TZ` | Set the container time zone |
+| `--build` | Build from the current source tree instead of pulling |
+
+The installer writes the chosen values to `.env` in the project root. Compose
+reads that file on every command. Edit it directly if you prefer, or delete it
+to return to the defaults.
+
+### Host networking or bridge?
+
+- **Host networking** is best on a dedicated Pi or laptop. The app binds 5000
+  (or 5001 if 5000 is already taken), and device discovery/mDNS behaves more
+  like a normal process on the LAN.
+- **Bridge networking** is the safe default on a NAS or a machine running other
+  services. Published ports are mapped to the container.
+
+Discovery can be unreliable in bridge mode because broadcast traffic does not
+cross the Docker bridge. Outbound Modbus and HTTP to configured addresses still
+work. If the scan finds nothing, enter the address manually or use
+`--host-network`.
+
+## Persistent data
+
+The default is the named volume `evse-controller_data`, mounted at `/c/data`.
+It holds everything the controller writes:
+
+- `config/config.yaml` — configuration;
+- `logs/` — rotated application logs;
+- `state/` — schedules, sessions, OCPP state, planner history, learned models,
+  Agile prices and other state;
+- `reports/` — daily and generated reports.
+
+Use a bind mount when you want the NAS or host backup tools to see the files:
+
+```bash
+./install.sh --data-dir /volume1/docker/evse-controller/data
+```
+
+The container currently runs as root, so bind-mounted files will normally be
+owned by root. That is intentional for a dedicated appliance; use the backup
+command or NAS snapshots rather than editing them as your desktop user.
+
+Removing the named volume with `docker compose down -v` deletes all
+configuration and history. Use `backup` instead.
+
+## Ports and healthcheck
+
+The app normally listens on **5000** and falls back to **5001** if 5000 is
+already in use. The healthcheck probes both, so a fallback instance is not
+reported as unhealthy.
+
+`GET /healthz` is deliberately lightweight: it does not read the Wallbox,
+Shelly devices or tariff. It returns:
+
+- `200` while the web process is starting or the control loop is running;
+- `503` when the control loop has made no progress for 120 seconds.
+
+The Dockerfile and compose file probe it every 30 seconds after a 60-second
+start period. A stalled control loop therefore becomes visible to
+`docker compose ps` and can be restarted by the runtime. The normal
+`CONTROL LOOP STALLED` stack dump is still written to the log for diagnosis.
 
 ## Everyday commands
 
@@ -49,34 +188,25 @@ is your runtime.
 ./deploy/evse-container.sh up
 ```
 
-## Persistent data
+Use `podman compose` (or `podman-compose`) in place of `docker compose` if that
+is your runtime. The management script detects the available provider.
 
-The `data` named volume is mounted at `/c/data` and holds everything the
-controller writes:
+## Updating
 
-- `config/config.yaml` — configuration;
-- `logs/` — rotated application logs;
-- `state/` — schedules, sessions, OCPP state, planner history, learned models,
-  Agile prices and other state;
-- `reports/` — daily and generated reports.
+```bash
+./deploy/evse-container.sh update
+```
 
-The volume survives `down`, image rebuilds and upgrades. Removing it with
-`docker compose down -v` (or `docker volume rm evse-controller_data`) deletes
-all configuration and history, so use the backup command instead.
+`update` takes a backup first, pulls the configured image (or rebuilds it if
+the install used `--build`), recreates the container and waits for health. If
+the new image does not become healthy, it retags the previous image and starts
+that instead. The pre-update backup stays in `backups/`.
 
-## Healthcheck
+For a pinned release:
 
-`GET /healthz` is a lightweight liveness endpoint. It does not read the
-Wallbox, Shelly devices or tariff, so a slow hardware poll cannot mark the
-service unhealthy. It returns:
-
-- `200` while the web process is starting or the control loop is running;
-- `503` when the control loop has made no progress for 120 seconds.
-
-The Dockerfile and `compose.yaml` both probe this endpoint every 30 seconds
-after a 60-second start period. A stalled control loop therefore becomes
-visible to `docker compose ps` and can be restarted by the runtime. The normal
-`CONTROL LOOP STALLED` stack dump is still written to the log for diagnosis.
+```bash
+./install.sh --tag 0.3.0
+```
 
 ## Backup and restore
 
@@ -88,10 +218,9 @@ Back up the whole data volume, including configuration and learned history:
 ./deploy/evse-container.sh backup /path/to/evse-backup.tar.gz
 ```
 
-The default filename is `backups/evse-controller-YYYYMMDD-HHMMSS.tar.gz`.
-The script runs `tar` inside a one-off container, so the archive uses exactly
-the same volume and mount as the service. The service does not need to be
-running.
+The default filename is `backups/evse-controller-YYYYMMDD-HHMMSS.tar.gz`. The
+script runs `tar` inside a one-off container, so the archive uses exactly the
+same volume and mount as the service. The service does not need to be running.
 
 Restore an archive:
 
@@ -99,68 +228,109 @@ Restore an archive:
 ./deploy/evse-container.sh restore /path/to/evse-backup.tar.gz
 ```
 
-Restore stops the controller, unpacks into `/c/data`, starts it again and waits
-for health. Take a fresh backup before restoring an old one if you may need the
-current configuration back.
+Restore stops the controller, validates the archive, replaces the contents of
+`/c/data`, starts the service again and waits for health. Take a fresh backup
+before restoring an old one if you may need the current configuration back.
 
-Manual equivalents:
+Put the backup command on a daily cron/systemd timer and copy the archive off
+the host. A backup that only lives on the same failing device is not a backup.
 
-```bash
-# backup
-docker compose run --rm --no-deps -T --entrypoint sh controller \
-  -c 'tar czf - -C /c/data .' > evse-backup.tar.gz
+## Warm standby (advanced)
 
-# restore (stop the service first)
-docker compose stop controller
-docker compose run --rm --no-deps -T --entrypoint sh controller \
-  -c 'tar xzf - -C /c/data' < evse-backup.tar.gz
-docker compose up -d controller
-```
+A second host can be kept ready for a manual failover, for example if the main
+machine is unavailable at 23:00. The safe pattern is:
 
-## Upgrading
+1. Install the same version on the standby host.
+2. Copy the latest backup there.
+3. Keep the standby controller **stopped or network-isolated** while the
+   primary is running.
+4. If the primary fails, restore the latest backup on the standby and start it.
 
 ```bash
-git pull
-./deploy/evse-container.sh install
+./deploy/evse-container.sh restore /path/to/evse-backup.tar.gz
 ```
 
-The rebuild replaces the image but keeps the `data` volume. If a release
-changes configuration keys, the controller migrates old values when it loads
-the file. Back up first if you want a rollback point.
+Do not run two controllers against the same Wallbox at the same time. Both
+would send Modbus commands and could fight over charge/discharge state. If you
+automate failover, add a real fencing step (power off or network-isolate the
+primary) before starting the standby; a healthcheck alone is not enough.
+
+## NAS notes
+
+A NAS is a bonus path, not the primary target. It works best when it is x86_64,
+has 4 GB+ RAM and exposes Docker Compose.
+
+```bash
+git clone https://github.com/robynrox/evse-controller.git
+cd evse-controller
+./install.sh \
+  --data-dir /volume1/docker/evse-controller/data \
+  --port 5055 --fallback-port 5056
+```
+
+- **Synology/QNAP port conflicts:** many NAS web UIs already use 5000/5001.
+  Map the controller somewhere else, as above, then use
+  `http://nas-address:5055/config`.
+- **Prefer a bind mount:** NAS snapshot and backup tools can then see the data.
+- **Expect slower planning:** a low-power NAS may be closer to a Pi 4 than a
+  laptop. Let it run and check the logs before relying on frequent DP planning.
+- **Discovery:** bridge networking often cannot scan the LAN. Enter the device
+  addresses manually, or use host networking if the NAS supports it.
+- **Do not expose the UI through the internet.** There is no authentication
+  yet. Use LAN-only access, a VPN, or a reverse proxy with authentication.
 
 ## Podman notes
 
 The same Compose file works with Podman:
 
 ```bash
-podman compose build
+podman compose pull
 podman compose up -d
 ```
 
 or use the script, which also supports `podman-compose`. Rootless Podman with
 ports below 1024 would need extra configuration, but this service uses 5000 and
-5001. If a rootless volume has unexpected ownership, check that the user running
-Podman owns the volume and the process can write to `/c/data`.
+5001. If a rootless bind mount has unexpected ownership, add `:Z` to that mount
+or let the named volume handle SELinux labels.
+
+For a rootless deployment that must survive a reboot, enable lingering and the
+user restart service:
+
+```bash
+loginctl enable-linger "$USER"
+systemctl --user enable --now podman-restart.service
+```
 
 ## Time zone
 
-The image defaults to `Europe/London` (set in the Dockerfile). Override it in
-`compose.yaml` without rebuilding:
+The image defaults to `Europe/London`. Set it at install time:
 
-```yaml
-environment:
-  - EVSE_DATA_DIR=/c/data
-  - TZ=Europe/Paris
+```bash
+./install.sh --timezone Europe/Paris
+```
+
+or edit `.env`:
+
+```dotenv
+TZ="Europe/Paris"
 ```
 
 The scheduler, tariff slots and daily reports use the process time zone.
+
+## InfluxDB
+
+InfluxDB is optional and disabled by default. The dashboard, daily reports,
+planner history and learned state work from the local `data` volume without
+it. See the main README if you want to point the controller at an existing
+InfluxDB OSS v2 instance; do not add it to a basic install unless you are
+specifically doing long-term analytics.
 
 ## Headless low-power host checklist
 
 Before moving production off a laptop, validate the deployment on the target
 host:
 
-- [ ] `./deploy/evse-container.sh install` completes and `/healthz` is 200.
+- [ ] `./install.sh` completes and `/healthz` is 200.
 - [ ] The container restart policy is `unless-stopped`; reboot the host and
       confirm the controller returns without manual intervention.
 - [ ] Configure the real Wallbox and Shelly addresses; confirm

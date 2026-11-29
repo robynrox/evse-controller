@@ -34,7 +34,7 @@ RUN ln -fs /usr/share/zoneinfo/Europe/London /etc/localtime
 # Liveness probe for the web process and control loop.  Compose uses the same
 # endpoint; keeping it here means a plain `docker run` is also monitored.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
-    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/healthz', timeout=4)"]
+    CMD ["python", "-m", "evse_controller.healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/python"]
 CMD ["-m", "evse_controller.app"]

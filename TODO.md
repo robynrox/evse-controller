@@ -41,10 +41,12 @@
       clamped. Modbus 0x200 (maximum current) and 0x202 (maximum power) are
       read once at startup, with a guarded override for a wrong register. The
       config page shows the detected limits read-only
-- [x] Container packaging: one-command Docker/Podman install via
-      `deploy/evse-container.sh`, persistent `data` volume, restart policy,
-      `/healthz` control-loop healthcheck, and documented backup/restore with
-      scripts. Validated headless with a fresh volume and healthy container
+- [x] Container packaging: `./install.sh` pulls a multi-arch GHCR image (with a
+      local-build fallback), persistent named volume or bind-mounted data,
+      host/bridge networking, restart policy and `/healthz` control-loop
+      healthcheck. `update` backs up, pulls and rolls back if unhealthy;
+      backup/restore, NAS caveats and a manual warm-standby pattern are
+      documented. Validated headless with a fresh volume and healthy container
 - [x] Channel-name audit: configured names and abbreviations now appear in
       the config assignment dropdowns, setup wizard and setup checklist;
       channels can be named even when not marked in use, and empty labels

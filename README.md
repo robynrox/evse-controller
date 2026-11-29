@@ -24,6 +24,27 @@ and its installation and basic use are detailed below.
 > start with [TESTERS.md](TESTERS.md). It covers the supported presets,
 > outgoing tariffs, Agile import, EV Readiness and what to report.
 
+## Who this is for
+
+This is aimed at a technical homeowner or homelab user, or an installer working
+with one. You need a Wallbox Quasar, a Shelly EM with CT clamps, and a small
+always-on Linux host. The recommended path is the container install in
+[CONTAINER_GUIDE.md](CONTAINER_GUIDE.md); from a downloaded checkout:
+
+```bash
+./install.sh
+```
+
+That pulls a published multi-arch image (or builds locally if no image is
+available), starts the service with a restart policy and healthcheck, and keeps
+all data in a persistent volume or directory. A Raspberry Pi 5, Raspberry Pi 4
+with 4 GB+, or an old x86 laptop is suitable. Use a 64-bit OS and, on a Pi, a
+USB SSD rather than an SD card.
+
+This is not a plug-and-play consumer appliance: the hardware installation and
+tariff configuration still need care. The Poetry instructions later in this
+file are for development or for hosts where containers are not available.
+
 This code may look more Javaesque than Pythonesque - I have more expertise in Java but I've chosen Python so that I can
 learn a little bit more.
 
@@ -35,14 +56,15 @@ rarely happens as this system has been iterated upon. The library can be found h
 
 This has been tested and seems to work well.
 
-I have also added logging to InfluxDB OSS version 2. This is the open-source variant and is documented here:
+InfluxDB OSS v2 logging is **optional** and disabled by default. The dashboard,
+daily reports, planner history and learned state work from the local `data`
+directory without it. If you want long-term analytics, configure an existing
+InfluxDB v2 instance under `influxdb` in `config.yaml` or on the config page.
+This project uses the InfluxDB v2 client API, not v1. The official
+documentation is here:
 
 * https://docs.influxdata.com/influxdb/v2/
-* https://docs.influxdata.com/influxdb/v2/install/?t=Linux for installation instructions if using Linux (also go to
-  that page for other operating systems as the instructions are also there).
-
-I do not believe it will work with version 1. If you just try `apt install influxdb`, it is likely that you will get
-version 1, so I would suggest installing as per the official instructions on the page above.
+* https://docs.influxdata.com/influxdb/v2/install/?t=Linux
 
 ## Data Storage
 
@@ -64,54 +86,77 @@ $env:EVSE_DATA_DIR = "C:\path\to\custom\data"
 python -m evse_controller.app
 ```
 
-For container-based deployments, see [CONTAINER_GUIDE.md](CONTAINER_GUIDE.md). On a host with Docker or Podman Compose, `./deploy/evse-container.sh install` builds, starts and health-checks the service with a persistent data volume.
+For a permanent installation, use the container path in
+[CONTAINER_GUIDE.md](CONTAINER_GUIDE.md). On a host with Docker or Podman
+Compose, `./install.sh` starts the prebuilt image (or builds locally if it is
+not available) with a persistent data volume and healthcheck. `EVSE_DATA_DIR`
+still applies when running directly from a checkout.
 
 ## Detailed Setup Instructions
 
 ### Prerequisites
-- A computer! Possibly a Raspberry Pi. An old laptop also works well.
-- Ideally Linux. If using macOS or Windows, I would recommend using a container, or WSL2 if using Windows. I assume the use of Linux in these instructions.
-- Python 3.12.3
-- An EVSE device (currently supports Wallbox Quasar)
-- A power monitor (currently supports Shelly EM)
-- Optional: InfluxDB OSS v2 for logging
+
+For the recommended container install:
+
+- a 64-bit Linux host: Raspberry Pi 5, Pi 4 with 4 GB+, or an old x86
+  laptop. An x86 NAS with Docker Compose is best-effort;
+- Docker Engine with Compose, or Podman with a Compose provider;
+- a Wallbox Quasar and a Shelly EM;
+- a static IP or DHCP reservation for the host and both devices.
+
+Python 3.12 and Poetry are only needed for the development/source path.
 
 ### Installation Steps
 
-1. **Clone the Repository (or download it)**
+1. **Get the project**
    ```bash
    git clone https://github.com/robynrox/evse-controller.git
    cd evse-controller
    ```
 
-   Alternatively download the ZIP file from GitHub by navigating to
-   https://github.com/robynrox/evse-controller, clicking the Code dropdown and selecting Download ZIP. Then unpack it.
+   You can also download and unpack the ZIP from GitHub. The container install
+   does not use the host's Python installation. If the executable bit was lost,
+   use `bash install.sh` instead of `./install.sh`.
 
-2. **Choose Setup Method**
+2. **Install (recommended: containers)**
+   ```bash
+   ./install.sh
+   ```
 
-   A. Using Dev Container (Experimental):
-   - Install Docker and VS Code with Dev Containers extension
-   - Open project in VS Code
-   - Click "Reopen in Container" when prompted
-   - Container will automatically install dependencies
-   
-   Note: Container support is currently experimental and hasn't been thoroughly tested. 
-   For production use, I recommend using the Poetry installation method.
+   This pulls the published multi-arch image, or builds locally if no image is
+   available, starts the service with a restart policy and healthcheck, and
+   keeps the data in a persistent volume. Useful options:
 
-   B. Using Poetry:
+   ```bash
+   # Dedicated Pi/laptop: host networking, data on an SSD
+   ./install.sh --host-network --data-dir /srv/evse-controller/data
+
+   # Shared NAS: avoid its web UI ports and keep data on a shared folder
+   ./install.sh --data-dir /volume1/docker/evse-controller/data \
+       --port 5055 --fallback-port 5056
+   ```
+
+   See [CONTAINER_GUIDE.md](CONTAINER_GUIDE.md) for backups, updates,
+   host networking, NAS caveats and the headless checklist.
+
+   **Alternative: development or no-container host**
+
    ```bash
    # Install Poetry if you haven't already
-   # On Linux/macOS/WSL:
    curl -sSL https://install.python-poetry.org | python3 -
 
-   # Navigate to project directory
-   cd path/to/evse-controller
-
-   # Install dependencies using Poetry
+   # From the project directory
    poetry install
    ```
 
-   Note: The virtual environment will be created in your project directory, regardless of which installation method you choose. You can clone or download this repository to any location on your system.
+   Use this for development or when containers are not available. It requires
+   Python 3.12 and leaves you responsible for service supervision.
+
+   **Alternative: VS Code Dev Container**
+
+   Install Docker and the VS Code Dev Containers extension, open the project,
+   and choose "Reopen in Container". This is a development environment, not the
+   recommended production deployment.
 
 3. **Configuration**
 
@@ -122,7 +167,14 @@ For container-based deployments, see [CONTAINER_GUIDE.md](CONTAINER_GUIDE.md). O
   with safe defaults (simulator enabled) on first start. There are two ways
   to configure the application:
 
-  A. Manual Configuration (recommended):
+  A. Web Interface (recommended):
+  Start the controller, then open http://localhost:5000/config (or the port
+  chosen with `--port`). The setup wizard covers device discovery, tariff and
+  SoC floors, and the main control options. In a default container install the
+  config file lives in the named data volume; use the web interface, or install
+  with `--data-dir /path/to/data` if you want to edit it on the host.
+
+  B. Manual Configuration (advanced):
   - Edit or create `data/config/config.yaml` directly
   - Configuration structure:
     ```yaml
@@ -234,22 +286,24 @@ For container-based deployments, see [CONTAINER_GUIDE.md](CONTAINER_GUIDE.md). O
       timezone: "Europe/London"
     ```
 
-  B. Web Interface:
-  Once the controller is running, the common settings can be changed at
-  http://localhost:5000/config. Some settings are only available by editing
-  `config.yaml` directly.
-
   Note: The old `configuration.py`/`secret.py` method has been removed. You should remove any existing `configuration.py` and `secret.py` files.
 
 4. **Start the Application**
+
+   If you used the container install above, it is already running. Access the
+   web interface at http://localhost:5000 (or the port chosen with `--port`).
+
+   Otherwise use the source/Poetry path below.
+
+   Source/Poetry install:
    ```bash
    poetry run python -m evse_controller.app
    ```
-   Access the web interface at http://localhost:5000
+   Access the web interface at http://localhost:5000.
 
-   Alternatively, for a headless version without web interface or REST APIs:
+   For a headless source install without the web interface or REST APIs:
    ```bash
-   python -m evse_controller.smart_evse_controller
+   poetry run python -m evse_controller.smart_evse_controller
    ```
 
 ### First-time setup: find and test your devices
@@ -2118,7 +2172,7 @@ Always follow local electrical codes and safety regulations when installing powe
 
 This project includes several documentation files:
 
-- [CONTAINER_GUIDE.md](CONTAINER_GUIDE.md) - Instructions for running as a persistent service with container-based deployment
+- [CONTAINER_GUIDE.md](CONTAINER_GUIDE.md) - Recommended permanent installation: container setup, supported hosts, updates, backups and standby notes
 - [CONTRIBUTING.md](CONTRIBUTING.md) - Guidelines for contributing to the project
 - [TESTING_CHECKLIST.md](TESTING_CHECKLIST.md) - Checklist for testing features and functionality
 - [TODO.md](TODO.md) - Current development tasks and roadmap items
