@@ -75,11 +75,11 @@ def soc_probe_complete(
     elapsed_seconds: float,
     timeout_seconds: float = 120.0,
 ) -> bool:
-    """Whether the max-charge probe has learned a new SoC.
+    """Legacy change-or-timeout check for a reported SoC.
 
-    It ends early when a previously unknown SoC becomes valid, or when a
-    valid SoC changes.  If the pack reports the same value throughout, the
-    timeout returns control to the tariff rather than charging indefinitely.
+    The controller now ends a probe as soon as the current reading is valid
+    (see :func:`soc_probe_should_finish`).  This helper is retained for
+    callers that specifically need to detect a changed reading.
     """
     if elapsed_seconds >= timeout_seconds:
         return True
@@ -101,25 +101,22 @@ def soc_probe_should_finish(
 ) -> bool:
     """Whether the max-charge probe should hand control back.
 
-    A valid start uses the normal short timeout: the probe only needs to see
-    whether the reported SoC changes.  If the reading is still invalid or
-    unknown, keep charging at maximum until it becomes valid, with a long
-    safety cap so a broken sensor cannot charge indefinitely.
+    A valid current reading ends the probe immediately, whether the reading
+    was already valid at reconnect or became valid during the probe.  Waiting
+    for the value to change held the Wallbox at full current for up to the
+    normal timeout even though the control system already had a usable SoC.
+    Only an invalid or unknown reading keeps charging, with a long safety cap
+    so a broken sensor cannot charge indefinitely.
+
+    ``normal_timeout_seconds`` is retained for callers that still use the
+    older change-or-timeout helper; it is not part of the controller policy.
     """
     current_invalid = (
         current_soc is None or current_soc < valid_floor_percent
     )
     if current_invalid:
         return elapsed_seconds >= invalid_timeout_seconds
-    start_invalid = start_soc is None or start_soc < valid_floor_percent
-    if start_invalid:
-        return True
-    return soc_probe_complete(
-        start_soc,
-        current_soc,
-        elapsed_seconds,
-        normal_timeout_seconds,
-    )
+    return True
 
 
 def invalid_soc_has_risen(

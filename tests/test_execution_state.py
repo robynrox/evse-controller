@@ -232,12 +232,16 @@ def test_max_charge_probe_keeps_going_while_the_soc_is_invalid():
     assert soc_probe_should_finish(-1, 5, 5)
 
 
-def test_max_charge_probe_ends_normally_for_a_valid_start():
+def test_max_charge_probe_ends_immediately_when_the_soc_is_valid():
     from evse_controller.execution_state import soc_probe_should_finish
 
-    assert not soc_probe_should_finish(50, 50, 30)
-    assert soc_probe_should_finish(50, 51, 30)
-    assert soc_probe_should_finish(50, 50, 90)
+    # Any valid current reading is enough; do not hold full current waiting
+    # for the value to change.
+    assert soc_probe_should_finish(50, 50, 0)
+    assert soc_probe_should_finish(50, 51, 0)
+    assert soc_probe_should_finish(4, 5, 0)
+    assert soc_probe_should_finish(-1, 5, 0)
+
     # A valid start that drops to an invalid reading keeps charging.
     assert not soc_probe_should_finish(50, 4, 90)
     assert soc_probe_should_finish(50, 4, 1800)

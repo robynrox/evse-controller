@@ -1115,11 +1115,12 @@ stable for 30 seconds before treating it as a real reconnect; a flaky
 Wallbox state register can otherwise alternate between connected and
 disconnected every few polls and start a SoC probe each time. Once the
 reconnect is confirmed, a maximum-charge SoC probe runs until the reported
-charge level changes (or a 90-second timeout); if the reading is still below
-the 5% valid floor or unknown, it keeps charging until a valid SoC appears,
-with a 30-minute safety cap. If the raw invalid SoC rises to a new high below
-5%, the cap restarts, so a genuinely charging pack is not cut off. Then
-control returns to SMART. Every other
+charge level is valid. It does not wait for the value to change or for a
+normal timeout once a usable SoC is available: the next one-second watcher
+tick hands control straight back to SMART. If the reading is still below the
+5% valid floor or unknown, it keeps charging until a valid SoC appears, with a
+30-minute safety cap. If the raw invalid SoC rises to a new high below 5%, the
+cap restarts, so a genuinely charging pack is not cut off. Every other
 override also names itself in the dashboard state line.
 
 ##### Idle OCPP handoff

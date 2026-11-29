@@ -529,9 +529,9 @@ def _begin_soc_probe() -> None:
     """Max-charge until a reconnected car reports a determined SoC.
 
     A low or unknown reading is not a safe state to sit in: the probe charges
-    at the full configured rate and only hands control back once the SoC is
-    valid (or, for an already-valid reading, once it changes or the normal
-    short timeout expires).
+    at the full configured rate and hands control back on the next watcher
+    tick once the reported SoC is valid.  It does not wait for the value to
+    change or for the normal timeout when a usable reading is already there.
     """
     global _soc_probe_started_at, _soc_probe_start_soc, _soc_probe_current
     global _soc_probe_max_raw
@@ -571,6 +571,19 @@ def _finish_soc_probe(reason: str) -> None:
     _ensure_tariff_active()
     _set_exec_state(ExecState.SMART)
     _apply_exec_state(ExecState.SMART)
+    # Do not leave the Wallbox at the probe's full current until the next
+    # 20-second control tick: apply the tariff's decision now.
+    try:
+        _apply_smart_tariff_control()
+    except Exception as exc:
+        warning(
+            "CONTROL: could not apply tariff control after the SoC probe: "
+            f"{exc}; stopping charge for safety"
+        )
+        try:
+            evseController.setControlState(ControlState.DORMANT)
+        except Exception:
+            pass
 
 
 def _check_evse_transition() -> None:
@@ -1148,6 +1161,40 @@ def _observe_tariff(dayMinute: int) -> None:
         warning(f"Tariff observer failed: {exc}")
 
 
+def _apply_smart_tariff_control(day_minute: Optional[int] = None) -> None:
+    """Ask the tariff for its current decision and apply it immediately.
+
+    This is the normal SMART branch of the control loop, extracted so a probe
+    can hand back control on the next one-second watcher tick instead of
+    leaving the Wallbox at full current until the next 20-second tick.
+    """
+    if day_minute is None:
+        now = time.localtime()
+        day_minute = now.tm_hour * 60 + now.tm_min
+
+    evse = EvseThreadInterface.get_instance()
+    state = evse.get_state()
+    control_state, min_current, max_current, log_message = (
+        tariffManager.get_control_state(day_minute)
+    )
+    debug(log_message)
+    evseController.setControlState(control_state)
+    tariff = tariffManager.get_tariff()
+    if tariff is not None:
+        tariff.set_home_demand_levels(
+            evseController, state, day_minute
+        )
+    if min_current is not None and max_current is not None:
+        if control_state == ControlState.CHARGE:
+            evseController.setChargeCurrentRange(min_current, max_current)
+        elif control_state == ControlState.DISCHARGE:
+            evseController.setDischargeCurrentRange(
+                min_current, max_current
+            )
+    # The tariff may enable OCPP itself for a supplier handoff.
+    _flag_ocpp_slot_if_active()
+
+
 def _apply_override(override: ControlOverride) -> None:
     """Apply the temporary owner's mode to the Wallbox."""
     mode = override.mode
@@ -1721,22 +1768,7 @@ def main():
                 _apply_override(active_override)
                 _observe_tariff(dayMinute)
             elif execState == ExecState.SMART:
-                # Get the appropriate EVSE instance using the factory method
-                evse = EvseThreadInterface.get_instance()
-                state = evse.get_state()
-                control_state, min_current, max_current, log_message = tariffManager.get_control_state(dayMinute)
-                debug(log_message)
-                evseController.setControlState(control_state)
-                tariff = tariffManager.get_tariff()
-                if tariff is not None:
-                    tariff.set_home_demand_levels(evseController, state, dayMinute)
-                if min_current is not None and max_current is not None:
-                    if control_state == ControlState.CHARGE:
-                        evseController.setChargeCurrentRange(min_current, max_current)
-                    elif control_state == ControlState.DISCHARGE:
-                        evseController.setDischargeCurrentRange(min_current, max_current)
-                # The tariff may enable OCPP itself for a supplier handoff.
-                _flag_ocpp_slot_if_active()
+                _apply_smart_tariff_control(dayMinute)
             elif execState == ExecState.FREERUN:
                 # In FREERUN state, we don't send any control commands to the EVSE
                 # The EVSE operates independently via the setFreeRun() method
