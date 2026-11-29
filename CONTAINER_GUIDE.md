@@ -33,10 +33,17 @@ Use a **64-bit OS** on a Pi: Raspberry Pi OS Bookworm 64-bit or Ubuntu Server
 learned history will wear an SD card out.
 
 The DP planner is CPU-bound. The default 0.1% SoC grid is comfortable on a
-laptop or Pi 5; a Pi 4 or low-power NAS may take longer. Start in
-`learning.mode: preview` and check the logs, or use `off` for heuristic-only
-control if planning cannot keep up. There is no automatic performance profile
-yet.
+laptop or Pi 5; a Pi 4 or low-power NAS may take longer. Performance is a
+manual choice through `learning.mode`:
+
+- `off` — heuristic only, lowest CPU; use this if DP planning cannot keep up.
+- `preview` — still runs DP and records plans, but the heuristic controls. Use
+  it to evaluate the plans, not as a lower-CPU mode.
+- `control_hist` / `control_comp` — DP controls the system; use on a laptop,
+  Pi 5, or a Pi 4 that keeps up with the plan interval.
+
+There is no automatic performance profile, and none is required for a manual
+installation.
 
 ## Prepare the host
 
