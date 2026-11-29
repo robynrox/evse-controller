@@ -9,6 +9,7 @@ from evse_controller.execution_state import (
     UNPLUG_OCPP_SETTLE_SECONDS,
     VALID_SOC_FLOOR_PERCENT,
     describe_override,
+    invalid_soc_has_risen,
     override_release_reason,
     reconnect_confirmed,
     soc_probe_should_finish,
@@ -98,6 +99,10 @@ _awaiting_reconnect = False
 _soc_probe_started_at: Optional[datetime] = None
 _soc_probe_start_soc: Optional[int] = None
 _soc_probe_current: Optional[float] = None
+#: Highest raw SoC seen while the probe reading is still below the valid
+#: floor.  A new high means charging is genuinely working, so the safety
+#: timer restarts.
+_soc_probe_max_raw: Optional[float] = None
 #: Last disconnect event, used to pair it with the next reconnect.
 _last_vehicle_disconnect: Optional[dict] = None
 #: Continuous OCPP-controlled charging time within the current slot.
@@ -503,11 +508,13 @@ def _begin_soc_probe() -> None:
     short timeout expires).
     """
     global _soc_probe_started_at, _soc_probe_start_soc, _soc_probe_current
+    global _soc_probe_max_raw
 
     if active_override is not None:
         return
     _soc_probe_started_at = datetime.now()
-    _soc_probe_start_soc = evseController.getBatteryChargeLevel()
+    _soc_probe_start_soc = evseController.getRawBatteryChargeLevel()
+    _soc_probe_max_raw = _soc_probe_start_soc
     _soc_probe_current = float(config.WALLBOX_MAX_CHARGE_CURRENT)
     _set_override(
         ExecState.SOC_PROBE,
@@ -528,11 +535,13 @@ def _begin_soc_probe() -> None:
 
 def _finish_soc_probe(reason: str) -> None:
     global _soc_probe_started_at, _soc_probe_start_soc, _soc_probe_current
+    global _soc_probe_max_raw
 
     _clear_override(reason)
     _soc_probe_started_at = None
     _soc_probe_start_soc = None
     _soc_probe_current = None
+    _soc_probe_max_raw = None
     _ensure_tariff_active()
     _set_exec_state(ExecState.SMART)
     _apply_exec_state(ExecState.SMART)
@@ -548,6 +557,8 @@ def _check_evse_transition() -> None:
     global _last_evse_state, _awaiting_reconnect, _last_valid_vehicle_soc
     global _unplug_settle_until
     global _reconnect_candidate_since
+    global _soc_probe_max_raw
+    global _soc_probe_started_at
 
     try:
         state = evseController.getEvseState()
@@ -648,7 +659,23 @@ def _check_evse_transition() -> None:
             elapsed = (
                 datetime.now() - _soc_probe_started_at
             ).total_seconds()
-        current_soc = evseController.getBatteryChargeLevel()
+        current_soc = evseController.getRawBatteryChargeLevel()
+        if invalid_soc_has_risen(_soc_probe_max_raw, current_soc):
+            _soc_probe_max_raw = current_soc
+            _soc_probe_started_at = datetime.now()
+            if active_override is not None:
+                active_override.expires_at = (
+                    _soc_probe_started_at
+                    + timedelta(
+                        seconds=SOC_PROBE_INVALID_TIMEOUT_SECONDS
+                    )
+                )
+            info(
+                "CONTROL SOC PROBE: raw SoC rose to "
+                f"{current_soc}% while below the valid floor; extending "
+                "the probe"
+            )
+            elapsed = 0.0
         if soc_probe_should_finish(
             _soc_probe_start_soc,
             current_soc,

@@ -241,3 +241,20 @@ def test_max_charge_probe_ends_normally_for_a_valid_start():
     # A valid start that drops to an invalid reading keeps charging.
     assert not soc_probe_should_finish(50, 4, 90)
     assert soc_probe_should_finish(50, 4, 1800)
+
+
+def test_invalid_soc_rise_resets_only_on_a_new_high():
+    from evse_controller.execution_state import invalid_soc_has_risen
+
+    assert invalid_soc_has_risen(-1, 0)
+    assert invalid_soc_has_risen(0, 1)
+    assert invalid_soc_has_risen(3, 4)
+    assert not invalid_soc_has_risen(4, 4)
+    assert not invalid_soc_has_risen(4, 3)
+    assert not invalid_soc_has_risen(2, 2)
+    assert invalid_soc_has_risen(2, 4)
+    # A valid reading ends the invalid phase rather than restarting it.
+    assert not invalid_soc_has_risen(4, 5)
+    # The first invalid reading after a valid one starts a fresh window.
+    assert invalid_soc_has_risen(50, 4)
+    assert not invalid_soc_has_risen(None, -1)

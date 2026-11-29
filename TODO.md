@@ -51,8 +51,9 @@
 
 ## Completed
 - [x] Max-charge SoC probe on reconnect; keeps charging while the reported
-      SoC is invalid (<5%) or unknown, with a 30-minute safety cap, and
-      returns to SMART once a valid reading is available
+      SoC is invalid (<5%) or unknown, with a 30-minute safety cap that
+      restarts whenever the raw invalid SoC reaches a new high, and returns
+      to SMART once a valid reading is available
 - [x] Idle OCPP source follows the control selection: the selected DP run in
       Learn history/forecast, the export plan in Heuristic; no handoff when
       the DP falls back to the heuristic; five-minute settle after a mode

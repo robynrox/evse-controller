@@ -122,6 +122,29 @@ def soc_probe_should_finish(
     )
 
 
+def invalid_soc_has_risen(
+    previous_max: Optional[float],
+    raw_soc: Optional[float],
+    *,
+    valid_floor_percent: float = VALID_SOC_FLOOR_PERCENT,
+) -> bool:
+    """Whether a still-invalid raw SoC has moved above the previous maximum.
+
+    A genuine charge can report 0, 1, 2, 3, 4% before it reaches the valid
+    floor.  Each new high means the sensor and charging are working, so the
+    caller can restart the invalid-probe safety timer instead of cutting off
+    at a fixed wall-clock limit.
+    """
+    if raw_soc is None or raw_soc < 0:
+        return False
+    if raw_soc >= valid_floor_percent:
+        return False
+    if previous_max is None or previous_max >= valid_floor_percent:
+        # First invalid reading, or the first after a previously valid value.
+        return True
+    return float(raw_soc) > float(previous_max)
+
+
 @dataclass
 class ControlOverride:
     """A temporary owner of the Wallbox, while the tariff keeps observing."""

@@ -53,6 +53,11 @@ class EvseAsyncState:
     evse_state: EvseState = EvseState.UNKNOWN
     current: int = 0
     battery_level: int = -1  # Changed from 0 to -1 to indicate unknown/invalid state
+    #: The unfiltered register/telemetry value.  ``battery_level`` may later
+    #: be validated against the hardware's valid-SoC floor; this keeps the
+    #: raw reading so a rising genuine value can be observed even while it is
+    #: still below that floor.
+    raw_battery_level: int = -1
     last_update: float = 0
     consecutive_connection_errors: int = 0
     power_watts: float = 0.0
@@ -108,6 +113,15 @@ class EvseThreadInterface(ABC):
     def get_state(self) -> EvseAsyncState:
         """Get current cached state"""
         pass
+
+    def get_raw_battery_level(self) -> int:
+        """Get the unfiltered reported SoC.
+
+        The default assumes the driver keeps the raw value in
+        ``battery_level``.  Drivers that validate or filter it should override
+        this and keep ``raw_battery_level`` in the cached state.
+        """
+        return self.get_state().battery_level
 
     @abstractmethod
     def send_command(self, command: EvseCommandData) -> bool:

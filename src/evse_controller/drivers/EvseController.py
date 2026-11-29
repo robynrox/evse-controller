@@ -1769,6 +1769,17 @@ class EvseController(PowerMonitorObserver):
             error(f"Failed to get battery charge level: {e}")
             return -1
 
+    def getRawBatteryChargeLevel(self) -> int:
+        """Get the unfiltered reported SoC from the EVSE driver."""
+        try:
+            getter = getattr(self.evse, "get_raw_battery_level", None)
+            if callable(getter):
+                return int(getter())
+            return self.evse.get_state().battery_level
+        except Exception as e:
+            error(f"Failed to get raw battery charge level: {e}")
+            return -1
+
     def _setCurrent(self, current: float):
         """Set the EVSE current.
 

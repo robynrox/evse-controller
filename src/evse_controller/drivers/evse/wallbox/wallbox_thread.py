@@ -165,6 +165,10 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
         with self._state_lock:
             return self._state
 
+    def get_raw_battery_level(self) -> int:
+        with self._state_lock:
+            return self._state.raw_battery_level
+
     def send_command(self, command: EvseCommandData) -> bool:
         """Queue a command to be executed by the thread"""
         debug(f"WALLBOX Received command: {command}")
@@ -812,6 +816,7 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
                                 f"{new_state.name} (raw {state_reg})"
                             )
 
+                self._state.raw_battery_level = battery_reg
                 if self._battery_percentage_valid(battery_reg):
                     self._state.battery_level = battery_reg
                 if self._state.evse_state == EvseState.PAUSED:

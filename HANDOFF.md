@@ -328,7 +328,10 @@ completed fixes.
   starts a maximum-charge SoC probe when the car returns; the probe ends when
   the reported SoC changes or after 90 seconds, or keeps charging while the
   reading is still below the 5% valid floor or unknown (with a 30-minute
-  safety cap). A reconnect is only trusted
+  safety cap). A new high in the raw invalid SoC below 5% restarts that cap,
+  so a genuinely rising pack continues to charge. The driver interface exposes
+  the raw SoC separately from the filtered value for this test. A reconnect
+  is only trusted
   after the connected state has remained stable for 30 seconds, so a flapping
   Wallbox state register cannot start a probe every few polls. If OCPP was
   active when the
