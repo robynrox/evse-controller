@@ -1,15 +1,30 @@
 name: evse-controller
+
 services:
   controller:
     build: .
-    volumes:
-      - data:/c/data
+    restart: unless-stopped
+    init: true
     environment:
       - EVSE_DATA_DIR=/c/data
+      - TZ=${TZ:-Europe/London}
+    volumes:
+      # Everything the controller writes: config, logs, state, reports and
+      # learned history.  Back it up with scripts/evse-container.sh backup.
+      - data:/c/data
     ports:
       - "5000:5000"
       - "5001:5001"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/healthz', timeout=4)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
 
 volumes:
   data:
-

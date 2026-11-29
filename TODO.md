@@ -3,17 +3,6 @@
 ## High Priority
 - [ ] Investigate the 23:30 control-loop stall when it recurs; the
       `CONTROL LOOP STALLED` watchdog dump should name the blocked frame.
-- [ ] Move hardware limits into the EVSE driver interface and treat them as
-      validation limits, not config: Wallbox discharge floor 25%, charge
-      ceiling 97%, valid reported SoC floor 5% (readings below 5% are invalid,
-      not empty). Config may only lower operational limits; planner and
-      energy-session requests are clamped to the driver limits. Show detected
-      limits read-only on the config page with an optional guarded override
-      toggle.
-- [ ] Use Wallbox Modbus 0x200 (maximum available current, A) and 0x202
-      (maximum available power, W) for the detected current/power limits, with
-      the configured/nameplate values as fallback; verify the register
-      semantics and add tests with a fake client.
 - [ ] Increase unit test coverage (ongoing)
 
 ## Medium Priority
@@ -38,10 +27,6 @@
       between trips, and a seasonal-efficiency daily energy balance on
       one-session days. Report:
       [`reports/efficiency/CHARGE_ACCEPTANCE_SOC.md`](reports/efficiency/CHARGE_ACCEPTANCE_SOC.md)
-- [ ] Container packaging: one-command Docker/Podman install (compose or
-      script) with persistent, correctly mapped volumes, restart policy,
-      healthcheck and documented backup/restore; validate reliability for a
-      headless low-power host before moving production off the laptop
 - [ ] Add authentication to web interface for remote access security
 - [ ] Improve accessibility features in web interface
 - [ ] Migrate from pyModbusTCP to pymodbus for consistency and better maintainability
@@ -49,6 +34,17 @@
 - [ ] Add support for power monitoring devices beyond Shelly EM
 
 ## Completed
+- [x] Hardware limits are validation limits from the EVSE driver, not user
+      preferences: Wallbox discharge floor 25%, charge ceiling 97%, valid
+      reported SoC floor 5% (lower readings are invalid, not empty). Config
+      may only make them stricter; planner, session and actuator requests are
+      clamped. Modbus 0x200 (maximum current) and 0x202 (maximum power) are
+      read once at startup, with a guarded override for a wrong register. The
+      config page shows the detected limits read-only
+- [x] Container packaging: one-command Docker/Podman install via
+      `deploy/evse-container.sh`, persistent `data` volume, restart policy,
+      `/healthz` control-loop healthcheck, and documented backup/restore with
+      scripts. Validated headless with a fresh volume and healthy container
 - [x] Channel-name audit: configured names and abbreviations now appear in
       the config assignment dropdowns, setup wizard and setup checklist;
       channels can be named even when not marked in use, and empty labels

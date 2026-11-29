@@ -1,89 +1,175 @@
-# Running EVSE Controller as a Service
+# Running EVSE Controller as a Container Service
 
-This guide explains how to run the EVSE Controller as a persistent service that starts automatically with your system.
+Container deployment gives you a consistent environment, automatic restart
+after a failure or reboot, and a persistent data volume. Docker and Podman are
+both supported through their Compose providers.
 
-## Container-Based Deployment (Recommended)
+## Quick start
 
-Running as a containerized service provides several advantages:
-- Works consistently across different platforms (Linux, Windows, macOS)
-- Automatic restart on failure or system reboot
-- Isolated environment with bundled dependencies
-- Simple upgrade process
+From the repository root:
 
-### Container Runtime Options
+```bash
+./deploy/evse-container.sh install
+```
 
-#### Docker (Most Common)
-The examples in this guide use Docker and Docker Compose due to their widespread adoption and extensive documentation. Installation instructions and examples using Docker are provided below.
+That command:
 
-#### Alternative Container Runtimes
-The application can run in any OCI-compliant container runtime:
+1. builds the image;
+2. starts the service in the background with `restart: unless-stopped`;
+3. waits for `/healthz` to report healthy;
+4. prints the configuration URL.
 
-- **Podman**
-  - Drop-in replacement for Docker
-  - Daemonless architecture
-  - Root-less containers by default
+Open <http://localhost:5000/config> and configure the Wallbox, Shelly devices
+and tariff. On a fresh install the controller writes a default config with the
+simulator enabled, so the web interface is available before any hardware is
+configured.
 
-- **containerd**
-  - Lightweight runtime
-  - Used by Kubernetes
-  - Requires additional tooling for compose-style workflows
-  - Consider `nerdctl` as a Docker-compatible CLI
+The script detects `docker compose`, `docker-compose`, `podman compose` or
+`podman-compose` automatically. If none is installed, install Docker or Podman
+with Compose support first.
 
-- **LXC/LXD**
-  - System container focus
-  - Closer to traditional virtualization
-  - Different configuration approach required
-  - Better for long-running system services
+### Manual equivalent
 
-Choose based on your needs:
-- Docker: Best for ease of use and documentation
-- Podman: Better security, good for rootless deployment
-- containerd: Minimal runtime, good for resource-constrained systems
-- LXC/LXD: Better for system-level isolation
+```bash
+docker compose build
+docker compose up -d
+docker compose ps
+```
 
-The documentation provided has been tested with Docker and Podman. If you wish to use any other alternative, these instructions may not be particularly useful.
+Use `podman compose` (or `podman-compose`) in place of `docker compose` if that
+is your runtime.
 
-### Prerequisites
-- Chosen container runtime installed and configured to start at boot as needed
-- Container compose tool if using Docker Compose format
+## Everyday commands
 
-### Setup Steps
+```bash
+./deploy/evse-container.sh status    # container state and health
+./deploy/evse-container.sh logs      # follow the logs
+./deploy/evse-container.sh restart
+./deploy/evse-container.sh down      # keep the data volume
+./deploy/evse-container.sh up
+```
 
-1. **Build the system**
-   ```bash
-   [docker|podman] compose build
-   ```
-   The first start creates a default `config.yaml` in the `data` volume with the simulator enabled. Once the service is running, change the common settings through the web interface at http://localhost:5000/config, or edit the file directly; see the main README for the structure.
+## Persistent data
 
-2. **Start the service**
-   ```bash
-   [docker|podman] compose up
-   ```
+The `data` named volume is mounted at `/c/data` and holds everything the
+controller writes:
 
-3. **Test the system**
-   You should see log output, and you should be able to access the system through http://localhost:5000/ and see the web interface home page.
-   
-4. **Start the service as a daemon**
-   Use Control-C in the terminal to exit the service and restart it with:
-   ```bash
-   [docker|podman] compose up -d
-   ```
+- `config/config.yaml` — configuration;
+- `logs/` — rotated application logs;
+- `state/` — schedules, sessions, OCPP state, planner history, learned models,
+  Agile prices and other state;
+- `reports/` — daily and generated reports.
 
-### Data Persistence
+The volume survives `down`, image rebuilds and upgrades. Removing it with
+`docker compose down -v` (or `docker volume rm evse-controller_data`) deletes
+all configuration and history, so use the backup command instead.
 
-All data is stored in the `evse-controller_data` Docker volume:
-- Configuration files
-- Log files
-- State information
+## Healthcheck
 
-### Time zone setting
+`GET /healthz` is a lightweight liveness endpoint. It does not read the
+Wallbox, Shelly devices or tariff, so a slow hardware poll cannot mark the
+service unhealthy. It returns:
 
-The time zone is set within the Dockerfile to Europe/London as shipped. If you need to change that, it is this line that needs changing:
+- `200` while the web process is starting or the control loop is running;
+- `503` when the control loop has made no progress for 120 seconds.
 
-`RUN ln -fs /usr/share/zoneinfo/Europe/London /etc/localtime`
+The Dockerfile and `compose.yaml` both probe this endpoint every 30 seconds
+after a 60-second start period. A stalled control loop therefore becomes
+visible to `docker compose ps` and can be restarted by the runtime. The normal
+`CONTROL LOOP STALLED` stack dump is still written to the log for diagnosis.
 
-One way to change the time zone is to change what appears after `/usr/share/zoneinfo/`. A list of time zones is available here:
+## Backup and restore
 
-https://en.wikipedia.org/wiki/List_of_tz_database_time_zones
+Back up the whole data volume, including configuration and learned history:
 
-You would then need to rebuild the image using `[docker|podman] compose build` before bringing up a new container from that image.
+```bash
+./deploy/evse-container.sh backup
+# or choose a file
+./deploy/evse-container.sh backup /path/to/evse-backup.tar.gz
+```
+
+The default filename is `backups/evse-controller-YYYYMMDD-HHMMSS.tar.gz`.
+The script runs `tar` inside a one-off container, so the archive uses exactly
+the same volume and mount as the service. The service does not need to be
+running.
+
+Restore an archive:
+
+```bash
+./deploy/evse-container.sh restore /path/to/evse-backup.tar.gz
+```
+
+Restore stops the controller, unpacks into `/c/data`, starts it again and waits
+for health. Take a fresh backup before restoring an old one if you may need the
+current configuration back.
+
+Manual equivalents:
+
+```bash
+# backup
+docker compose run --rm --no-deps -T --entrypoint sh controller \
+  -c 'tar czf - -C /c/data .' > evse-backup.tar.gz
+
+# restore (stop the service first)
+docker compose stop controller
+docker compose run --rm --no-deps -T --entrypoint sh controller \
+  -c 'tar xzf - -C /c/data' < evse-backup.tar.gz
+docker compose up -d controller
+```
+
+## Upgrading
+
+```bash
+git pull
+./deploy/evse-container.sh install
+```
+
+The rebuild replaces the image but keeps the `data` volume. If a release
+changes configuration keys, the controller migrates old values when it loads
+the file. Back up first if you want a rollback point.
+
+## Podman notes
+
+The same Compose file works with Podman:
+
+```bash
+podman compose build
+podman compose up -d
+```
+
+or use the script, which also supports `podman-compose`. Rootless Podman with
+ports below 1024 would need extra configuration, but this service uses 5000 and
+5001. If a rootless volume has unexpected ownership, check that the user running
+Podman owns the volume and the process can write to `/c/data`.
+
+## Time zone
+
+The image defaults to `Europe/London` (set in the Dockerfile). Override it in
+`compose.yaml` without rebuilding:
+
+```yaml
+environment:
+  - EVSE_DATA_DIR=/c/data
+  - TZ=Europe/Paris
+```
+
+The scheduler, tariff slots and daily reports use the process time zone.
+
+## Headless low-power host checklist
+
+Before moving production off a laptop, validate the deployment on the target
+host:
+
+- [ ] `./deploy/evse-container.sh install` completes and `/healthz` is 200.
+- [ ] The container restart policy is `unless-stopped`; reboot the host and
+      confirm the controller returns without manual intervention.
+- [ ] Configure the real Wallbox and Shelly addresses; confirm
+      `/api/ext_status` shows fresh measurements and a plausible charger state.
+- [ ] Let it run through at least one cheap/peak boundary and one scheduler or
+      EV readiness action.
+- [ ] Confirm logs rotate under `data/logs/` and the disk does not fill.
+- [ ] Take a backup, restore it into a scratch volume or host, and confirm the
+      configuration and history are intact.
+- [ ] Confirm the healthcheck turns `unhealthy` if the control loop is stopped
+      (for example during a controlled test), and that the runtime restarts it.
+- [ ] Verify the host resumes correctly after a power loss.

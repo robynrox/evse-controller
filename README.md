@@ -64,7 +64,7 @@ $env:EVSE_DATA_DIR = "C:\path\to\custom\data"
 python -m evse_controller.app
 ```
 
-For container-based deployments, see [CONTAINER_GUIDE.md](CONTAINER_GUIDE.md).
+For container-based deployments, see [CONTAINER_GUIDE.md](CONTAINER_GUIDE.md). On a host with Docker or Podman Compose, `./deploy/evse-container.sh install` builds, starts and health-checks the service with a persistent data volume.
 
 ## Detailed Setup Instructions
 

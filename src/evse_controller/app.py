@@ -30,6 +30,7 @@ from evse_controller.smart_evse_controller import (
     idle_ocpp_status,
     idle_ocpp_active,
     cancel_idle_ocpp as cancel_idle_ocpp_handoff,
+    control_loop_health,
     tariffManager
 )
 from evse_controller.execution_state import control_mode_change_blocked
@@ -1706,6 +1707,18 @@ class ScheduleEditResource(Resource):
             api.abort(404, 'Event not found')
         except Exception as e:
             api.abort(400, str(e))
+
+@app.route('/healthz', methods=['GET'])
+def healthz():
+    """Container liveness probe.
+
+    Deliberately does not touch the Wallbox, Shelly or tariff: the process and
+    its control loop can be unhealthy while a hardware read is slow.  A hung
+    control loop returns 503 so the container runtime can restart it.
+    """
+    health = control_loop_health()
+    return jsonify(health), 200 if health.get("ok") else 503
+
 
 @app.route('/api/status', methods=['GET'])
 def get_status():

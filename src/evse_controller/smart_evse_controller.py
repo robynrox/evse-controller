@@ -34,7 +34,7 @@ from evse_controller.drivers.evse.async_interface import (
     EvseThreadInterface,
 )
 from evse_controller.utils.memory_monitor import MemoryMonitor
-from evse_controller.control_watchdog import ControlLoopWatchdog
+from evse_controller.control_watchdog import ControlLoopWatchdog, STALL_SECONDS
 from evse_controller.mqtt import MQTTManager
 
 # Ensure data directories exist before anything else
@@ -112,7 +112,33 @@ _pending_vehicle_reconnect: Optional[dict] = None
 #: Last valid SoC seen while the car was connected.
 _last_valid_vehicle_soc: Optional[float] = None
 
+#: Monotonic time of the last completed control-loop pass.  Exposed to the
+#: container healthcheck so a hung loop is not reported as healthy.
+_last_control_tick: Optional[float] = None
+
 SOC_PROBE_TIMEOUT_SECONDS = 90.0
+
+
+def control_loop_health() -> dict:
+    """Return the control loop's liveness for the container healthcheck.
+
+    ``starting`` is healthy: the web server can answer before ``main()`` has
+    completed its first pass.  Once the loop has beaten, a tick older than the
+    watchdog's stall threshold is reported as unhealthy.
+    """
+    tick = _last_control_tick
+    if tick is None:
+        return {
+            "ok": True,
+            "state": "starting",
+            "stalled_seconds": None,
+        }
+    stalled = max(0.0, time.monotonic() - tick)
+    return {
+        "ok": stalled < STALL_SECONDS,
+        "state": "running" if stalled < STALL_SECONDS else "stalled",
+        "stalled_seconds": round(stalled, 1),
+    }
 
 
 def _soc_probe_amps() -> float:
@@ -1435,7 +1461,8 @@ signal.signal(signal.SIGTERM, signal_handler)
 
 def main():
     """Main loop for EVSE controller without web interface"""
-    global execState, previous_state, _fixed_current_amps  # Add this line to allow modification of execState and previous_state
+    global execState, previous_state, _fixed_current_amps
+    global _last_control_tick
     nextStateCheck = 0
     previous_state = None
     tariff = None
@@ -1456,6 +1483,7 @@ def main():
 
     while not _shutdown_event.is_set():
         loop_watchdog.beat()
+        _last_control_tick = time.monotonic()
         try:
             # Get current SoC for conditional event evaluation
             current_soc = None
