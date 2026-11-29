@@ -2122,6 +2122,25 @@ If using VS Code (recommended):
    - Type "Python: Select Interpreter"
    - Choose the interpreter from your virtual environment (in the project's `.venv` directory)
 
+## Capturing a control-loop stall
+
+If the controller stops updating or the dashboard overrides appear to be
+ignored, capture the live state before restarting it:
+
+```bash
+./deploy/capture-stall.sh
+```
+
+Run it with `sudo` if you also want the kernel stack and `dmesg`; otherwise it
+still collects the watchdog output (`stall-markers.txt`), the complete
+`evse.log*` set, process/CPU state, memory and disk pressure, and network
+sockets. It writes a timestamped `stall-capture-*.tar.gz` in the project root;
+copy that to the development machine for analysis.
+
+For a container install, run the same script inside the controller container
+with the data directory mounted, or copy the log volume and run the script on
+the host against that copy.
+
 ## Limitations
 
 - Currently only supports Wallbox Quasar for EVSE and Shelly EM for power monitoring. Other devices would require new interface implementations.
