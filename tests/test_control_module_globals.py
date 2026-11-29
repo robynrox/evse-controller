@@ -60,7 +60,10 @@ def _missing_globals(tree: ast.Module, name: str) -> set[str]:
     ) - declared - parameters
 
 
-@pytest.mark.parametrize("name", ["_check_idle_ocpp", "main"])
+@pytest.mark.parametrize(
+    "name",
+    ["_check_idle_ocpp", "_check_evse_transition", "main"],
+)
 def test_control_functions_declare_the_module_state_they_assign(name):
     tree = ast.parse(SOURCE.read_text())
 
