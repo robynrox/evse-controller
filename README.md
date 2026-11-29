@@ -1048,9 +1048,11 @@ plugged back in, the controller waits for the connected state to remain
 stable for 30 seconds before treating it as a real reconnect; a flaky
 Wallbox state register can otherwise alternate between connected and
 disconnected every few polls and start a SoC probe each time. Once the
-reconnect is confirmed, a temporary 3 A SoC probe runs until the reported
-charge level changes (or a 90-second timeout), then control returns to SMART.
-Every other override also names itself in the dashboard state line.
+reconnect is confirmed, a maximum-charge SoC probe runs until the reported
+charge level changes (or a 90-second timeout); if the reading is still below
+the 5% valid floor or unknown, it keeps charging until a valid SoC appears,
+with a 30-minute safety cap. Then control returns to SMART. Every other
+override also names itself in the dashboard state line.
 
 ##### Idle OCPP handoff
 

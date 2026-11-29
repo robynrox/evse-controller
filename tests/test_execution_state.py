@@ -131,7 +131,7 @@ def test_soc_probe_label_is_explicit():
 
     text = describe_override(_override(mode=ExecState.SOC_PROBE), "FLUX")
 
-    assert "3 A probe" in text
+    assert "max charge probe" in text
     assert "override" in text
 
 
@@ -219,3 +219,25 @@ def test_reconnect_is_only_confirmed_after_the_stability_window():
     assert not reconnect_confirmed(candidate, now + timedelta(seconds=29))
     assert reconnect_confirmed(candidate, now + timedelta(seconds=30))
     assert not reconnect_confirmed(None, now)
+
+
+def test_max_charge_probe_keeps_going_while_the_soc_is_invalid():
+    from evse_controller.execution_state import soc_probe_should_finish
+
+    assert not soc_probe_should_finish(-1, -1, 5)
+    assert not soc_probe_should_finish(-1, -1, 1799)
+    assert soc_probe_should_finish(-1, -1, 1800)
+    assert not soc_probe_should_finish(4, 4, 5)
+    assert soc_probe_should_finish(4, 5, 5)
+    assert soc_probe_should_finish(-1, 5, 5)
+
+
+def test_max_charge_probe_ends_normally_for_a_valid_start():
+    from evse_controller.execution_state import soc_probe_should_finish
+
+    assert not soc_probe_should_finish(50, 50, 30)
+    assert soc_probe_should_finish(50, 51, 30)
+    assert soc_probe_should_finish(50, 50, 90)
+    # A valid start that drops to an invalid reading keeps charging.
+    assert not soc_probe_should_finish(50, 4, 90)
+    assert soc_probe_should_finish(50, 4, 1800)

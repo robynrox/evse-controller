@@ -325,8 +325,10 @@ completed fixes.
   command outranks a scheduled control session. Pause-until-disconnect is a
   button/override, not a session. A one-second transition watcher releases it
   as soon as the cable leaves, records that the car is disconnected, and
-  starts a temporary 3 A SoC probe when the car returns; the probe ends when
-  the reported SoC changes or after 90 seconds. A reconnect is only trusted
+  starts a maximum-charge SoC probe when the car returns; the probe ends when
+  the reported SoC changes or after 90 seconds, or keeps charging while the
+  reading is still below the 5% valid floor or unknown (with a 30-minute
+  safety cap). A reconnect is only trusted
   after the connected state has remained stable for 30 seconds, so a flapping
   Wallbox state register cannot start a probe every few polls. If OCPP was
   active when the

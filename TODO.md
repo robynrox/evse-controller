@@ -1,11 +1,23 @@
 # TODO List
 
 ## High Priority
+- [ ] Investigate the 23:30 control-loop stall when it recurs; the
+      `CONTROL LOOP STALLED` watchdog dump should name the blocked frame.
+- [ ] Move hardware limits into the EVSE driver interface and treat them as
+      validation limits, not config: Wallbox discharge floor 25%, charge
+      ceiling 97%, valid reported SoC floor 5% (readings below 5% are invalid,
+      not empty). Config may only lower operational limits; planner and
+      energy-session requests are clamped to the driver limits. Show detected
+      limits read-only on the config page with an optional guarded override
+      toggle.
+- [ ] Use Wallbox Modbus 0x200 (maximum available current, A) and 0x202
+      (maximum available power, W) for the detected current/power limits, with
+      the configured/nameplate values as fallback; verify the register
+      semantics and add tests with a fake client.
 - [ ] Increase unit test coverage (ongoing)
 - [ ] Allow naming of channels not being used for grid and EVSE power selection
 
 ## Medium Priority
-- [ ] Make the is_empty SoC configurable
 - [ ] Soft SoC band / goldilocks penalty for the DP: configurable, off by
       default, with a per-slot convex penalty outside a comfort band and a
       backtest before enabling. Design note:
@@ -27,7 +39,10 @@
       between trips, and a seasonal-efficiency daily energy balance on
       one-session days. Report:
       [`reports/efficiency/CHARGE_ACCEPTANCE_SOC.md`](reports/efficiency/CHARGE_ACCEPTANCE_SOC.md)
-- [ ] Improve Docker container support and testing
+- [ ] Container packaging: one-command Docker/Podman install (compose or
+      script) with persistent, correctly mapped volumes, restart policy,
+      healthcheck and documented backup/restore; validate reliability for a
+      headless low-power host before moving production off the laptop
 - [ ] Add authentication to web interface for remote access security
 - [ ] Improve accessibility features in web interface
 - [ ] Migrate from pyModbusTCP to pymodbus for consistency and better maintainability
@@ -35,6 +50,9 @@
 - [ ] Add support for power monitoring devices beyond Shelly EM
 
 ## Completed
+- [x] Max-charge SoC probe on reconnect; keeps charging while the reported
+      SoC is invalid (<5%) or unknown, with a 30-minute safety cap, and
+      returns to SMART once a valid reading is available
 - [x] Idle OCPP source follows the control selection: the selected DP run in
       Learn history/forecast, the export plan in Heuristic; no handoff when
       the DP falls back to the heuristic; five-minute settle after a mode

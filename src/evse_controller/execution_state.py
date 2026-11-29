@@ -43,8 +43,19 @@ OVERRIDE_LABELS = {
     ),
     ExecState.FREERUN: "Freerun",
     ExecState.OCPP: "OCPP handoff",
-    ExecState.SOC_PROBE: "Checking battery level — 3 A probe",
+    ExecState.SOC_PROBE: "Checking battery level — max charge probe",
 }
+
+
+#: Reported SoC values below this are treated as invalid sensor readings, not
+#: as a real state of charge.  The Wallbox has been seen to report -1% and 4%.
+#: This is a sensor-validity floor; it is not the hardware discharge floor.
+VALID_SOC_FLOOR_PERCENT = 5.0
+
+#: While the reported SoC is still invalid or unknown, the max-charge probe
+#: keeps going.  This long cap only prevents an indefinite full-rate charge
+#: from a permanently broken sensor.
+SOC_PROBE_INVALID_TIMEOUT_SECONDS = 30 * 60.0
 
 
 def describe_override(
@@ -64,7 +75,7 @@ def soc_probe_complete(
     elapsed_seconds: float,
     timeout_seconds: float = 120.0,
 ) -> bool:
-    """Whether the post-reconnect 3 A probe has learned a new SoC.
+    """Whether the max-charge probe has learned a new SoC.
 
     It ends early when a previously unknown SoC becomes valid, or when a
     valid SoC changes.  If the pack reports the same value throughout, the
@@ -77,6 +88,38 @@ def soc_probe_complete(
     if start_soc is None or start_soc < 0:
         return True
     return float(current_soc) != float(start_soc)
+
+
+def soc_probe_should_finish(
+    start_soc: Optional[float],
+    current_soc: Optional[float],
+    elapsed_seconds: float,
+    *,
+    normal_timeout_seconds: float = 90.0,
+    invalid_timeout_seconds: float = SOC_PROBE_INVALID_TIMEOUT_SECONDS,
+    valid_floor_percent: float = VALID_SOC_FLOOR_PERCENT,
+) -> bool:
+    """Whether the max-charge probe should hand control back.
+
+    A valid start uses the normal short timeout: the probe only needs to see
+    whether the reported SoC changes.  If the reading is still invalid or
+    unknown, keep charging at maximum until it becomes valid, with a long
+    safety cap so a broken sensor cannot charge indefinitely.
+    """
+    current_invalid = (
+        current_soc is None or current_soc < valid_floor_percent
+    )
+    if current_invalid:
+        return elapsed_seconds >= invalid_timeout_seconds
+    start_invalid = start_soc is None or start_soc < valid_floor_percent
+    if start_invalid:
+        return True
+    return soc_probe_complete(
+        start_soc,
+        current_soc,
+        elapsed_seconds,
+        normal_timeout_seconds,
+    )
 
 
 @dataclass

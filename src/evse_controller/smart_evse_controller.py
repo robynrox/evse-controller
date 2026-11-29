@@ -5,11 +5,13 @@ import threading
 from evse_controller.execution_state import (
     ControlOverride,
     ExecState,
+    SOC_PROBE_INVALID_TIMEOUT_SECONDS,
     UNPLUG_OCPP_SETTLE_SECONDS,
+    VALID_SOC_FLOOR_PERCENT,
     describe_override,
     override_release_reason,
     reconnect_confirmed,
-    soc_probe_complete,
+    soc_probe_should_finish,
     unplug_settle_active,
     unplug_settle_deadline,
 )
@@ -92,9 +94,10 @@ _last_evse_state: Optional[EvseState] = None
 _reconnect_candidate_since: Optional[datetime] = None
 #: True after a disconnect until the car is seen again.
 _awaiting_reconnect = False
-#: The 3 A post-reconnect SoC probe, if one is running.
+#: The max-charge post-reconnect SoC probe, if one is running.
 _soc_probe_started_at: Optional[datetime] = None
 _soc_probe_start_soc: Optional[int] = None
+_soc_probe_current: Optional[float] = None
 #: Last disconnect event, used to pair it with the next reconnect.
 _last_vehicle_disconnect: Optional[dict] = None
 #: Continuous OCPP-controlled charging time within the current slot.
@@ -104,8 +107,16 @@ _pending_vehicle_reconnect: Optional[dict] = None
 #: Last valid SoC seen while the car was connected.
 _last_valid_vehicle_soc: Optional[float] = None
 
-SOC_PROBE_CURRENT_A = 3
 SOC_PROBE_TIMEOUT_SECONDS = 90.0
+
+
+def _soc_probe_amps() -> float:
+    """Current for the max-charge probe, even before one has started."""
+    return float(
+        _soc_probe_current
+        if _soc_probe_current is not None
+        else config.WALLBOX_MAX_CHARGE_CURRENT
+    )
 
 def ensure_ocpp_disabled():
     """Ensure OCPP is disabled by using the OCPPManager.
@@ -484,34 +495,44 @@ def _note_vehicle_returned(when: datetime) -> None:
 
 
 def _begin_soc_probe() -> None:
-    """Charge briefly at 3 A so a reconnected car reports its new SoC."""
-    global _soc_probe_started_at, _soc_probe_start_soc
+    """Max-charge until a reconnected car reports a determined SoC.
+
+    A low or unknown reading is not a safe state to sit in: the probe charges
+    at the full configured rate and only hands control back once the SoC is
+    valid (or, for an already-valid reading, once it changes or the normal
+    short timeout expires).
+    """
+    global _soc_probe_started_at, _soc_probe_start_soc, _soc_probe_current
 
     if active_override is not None:
         return
     _soc_probe_started_at = datetime.now()
     _soc_probe_start_soc = evseController.getBatteryChargeLevel()
+    _soc_probe_current = float(config.WALLBOX_MAX_CHARGE_CURRENT)
     _set_override(
         ExecState.SOC_PROBE,
         "checking battery level after reconnect",
         source="system",
+        # The normal completion ends the probe much sooner; the long expiry is
+        # only a safety net while the reported SoC is still invalid.
         expires_at=_soc_probe_started_at
-        + timedelta(seconds=SOC_PROBE_TIMEOUT_SECONDS),
+        + timedelta(seconds=SOC_PROBE_INVALID_TIMEOUT_SECONDS),
     )
     info(
-        f"CONTROL SOC PROBE: charging at {SOC_PROBE_CURRENT_A} A to read the "
-        f"battery level (previous {_soc_probe_start_soc}%)"
+        f"CONTROL SOC PROBE: charging at {_soc_probe_amps():.0f} A to read "
+        f"the battery level (previous {_soc_probe_start_soc}%)"
     )
-    # Start the small charge now rather than waiting for the next 20 s tick.
+    # Start the charge now rather than waiting for the next 20 s tick.
     _apply_override(active_override)
 
 
 def _finish_soc_probe(reason: str) -> None:
-    global _soc_probe_started_at, _soc_probe_start_soc
+    global _soc_probe_started_at, _soc_probe_start_soc, _soc_probe_current
 
     _clear_override(reason)
     _soc_probe_started_at = None
     _soc_probe_start_soc = None
+    _soc_probe_current = None
     _ensure_tariff_active()
     _set_exec_state(ExecState.SMART)
     _apply_exec_state(ExecState.SMART)
@@ -628,21 +649,26 @@ def _check_evse_transition() -> None:
                 datetime.now() - _soc_probe_started_at
             ).total_seconds()
         current_soc = evseController.getBatteryChargeLevel()
-        if soc_probe_complete(
+        if soc_probe_should_finish(
             _soc_probe_start_soc,
             current_soc,
             elapsed,
-            SOC_PROBE_TIMEOUT_SECONDS,
+            normal_timeout_seconds=SOC_PROBE_TIMEOUT_SECONDS,
+            invalid_timeout_seconds=SOC_PROBE_INVALID_TIMEOUT_SECONDS,
         ):
             info(f"SoC probe complete (battery now {current_soc}%)")
             _awaiting_reconnect = False
+            start_valid = (
+                _soc_probe_start_soc is not None
+                and _soc_probe_start_soc >= VALID_SOC_FLOOR_PERCENT
+            )
+            if start_valid:
+                timed_out = elapsed >= SOC_PROBE_TIMEOUT_SECONDS
+            else:
+                timed_out = elapsed >= SOC_PROBE_INVALID_TIMEOUT_SECONDS
             _finalize_vehicle_reconnect(
                 current_soc,
-                (
-                    "probe_timeout"
-                    if elapsed >= SOC_PROBE_TIMEOUT_SECONDS
-                    else "probe"
-                ),
+                "probe_timeout" if timed_out else "probe",
             )
             _note_vehicle_returned(datetime.now())
             _finish_soc_probe("SoC probe complete")
@@ -1124,11 +1150,10 @@ def _apply_override(override: ControlOverride) -> None:
             3, config.WALLBOX_MAX_DISCHARGE_CURRENT
         )
     elif mode == ExecState.SOC_PROBE:
-        info(f"CONTROL SOC_PROBE (override, {SOC_PROBE_CURRENT_A} A)")
+        amps = _soc_probe_amps()
+        info(f"CONTROL SOC_PROBE (override, {amps:.0f} A)")
         evseController.setControlState(ControlState.CHARGE)
-        evseController.setChargeCurrentRange(
-            SOC_PROBE_CURRENT_A, SOC_PROBE_CURRENT_A
-        )
+        evseController.setChargeCurrentRange(amps, amps)
     elif mode in (ExecState.FREERUN, ExecState.OCPP):
         # The EVSE owns the actuator in these modes; sending commands would
         # fight the OCPP/free-running handoff.
@@ -1173,10 +1198,9 @@ def _apply_exec_state(state, fixed_current=None):
             ocpp_manager.set_state(False)
         except Exception as e:
             error(f"Failed to disable OCPP for SoC probe: {e}")
+        amps = _soc_probe_amps()
         evseController.setControlState(ControlState.CHARGE)
-        evseController.setChargeCurrentRange(
-            SOC_PROBE_CURRENT_A, SOC_PROBE_CURRENT_A
-        )
+        evseController.setChargeCurrentRange(amps, amps)
     elif state in [ExecState.CHARGE, ExecState.DISCHARGE, ExecState.PAUSE, ExecState.PAUSE_UNTIL_DISCONNECT, ExecState.SMART, ExecState.SOLAR, ExecState.POWER_HOME, ExecState.BALANCE]:
         # Ensure OCPP is disabled for non-OCPP states
         try:
@@ -1269,7 +1293,7 @@ def get_system_state():
     if execState == ExecState.PAUSE_UNTIL_DISCONNECT:
         return "Remove plug — waiting for car to disconnect"
     if execState == ExecState.SOC_PROBE:
-        return "Checking battery level — 3 A probe"
+        return "Checking battery level — max charge probe"
 
     return execState.name
 
