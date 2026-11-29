@@ -77,13 +77,13 @@ All variable data (configuration, logs, and state) is stored in a `data` directo
 You can override the data directory location by setting the `EVSE_DATA_DIR` environment variable:
 
 ```bash
-# Linux/macOS
+# Linux/macOS (source checkout)
 export EVSE_DATA_DIR=/path/to/custom/data
-python -m evse_controller.app
+poetry run python -m evse_controller.app
 
 # Windows (PowerShell)
 $env:EVSE_DATA_DIR = "C:\path\to\custom\data"
-python -m evse_controller.app
+poetry run python -m evse_controller.app
 ```
 
 For a permanent installation, use the container path in
@@ -160,8 +160,10 @@ Python 3.12 and Poetry are only needed for the development/source path.
 
 3. **Configuration**
 
-  Before configuring, you may want to use the discovery tool to find your devices.
-  See `evse-discovery/README.md` for detailed information about the discovery process.
+  The config page includes a **Find devices on your network** card, which is
+  the easiest way to locate the Wallbox and Shelly devices. A standalone
+  scanner is also available for older setups; see
+  `src/evse_discovery/README.md` if you need it.
 
   If `data/config/config.yaml` does not exist, the controller creates one
   with safe defaults (simulator enabled) on first start. There are two ways
@@ -2095,8 +2097,10 @@ remain the evidence to check before trusting it in control.
 
 The system provides a REST API that can be explored and tested using the built-in Swagger UI:
 
-1. Start the application using `python -m evse_controller.app`
-2. Open a web browser and navigate to `http://localhost:5000/api/docs`
+1. Start the application with `./install.sh` or
+   `poetry run python -m evse_controller.app`
+2. Open a web browser and navigate to `http://localhost:5000/api/docs` (or the
+   port chosen with `--port`)
 3. The Swagger UI provides:
    - Interactive documentation for all API endpoints
    - The ability to test API calls directly from your browser
