@@ -134,6 +134,9 @@ For container-based deployments, see [CONTAINER_GUIDE.md](CONTAINER_GUIDE.md).
       max_charge_current: 32           # Maximum charging current, integer between 3-32 (amperes)
       max_discharge_current: 32        # Maximum discharging current, integer between 3-32 (amperes)
       nominal_voltage: 240             # Nominal grid voltage for planning (200-260V)
+    ev:
+      miles_per_kwh: 3.5               # Used to estimate EV Away energy
+      away_margin_percent: 10          # Climate/unknown margin for EV Away
     shelly:
       primary_url: "shellyem-123456ABCDEF.ultrahub"  # Shelly 1 (internal key: primary)
       secondary_url: null              # Shelly 2 (internal key: secondary)
@@ -194,15 +197,21 @@ For container-based deployments, see [CONTAINER_GUIDE.md](CONTAINER_GUIDE.md).
         hard_floor_soc: 25            # Hard protection floor (cannot be below 25)
         buffer_floor_soc: 45          # Lower discretionary floor: house/grid coverage
         bulk_floor_soc: 50            # Higher discretionary floor: planned bulk/priority exports stop here
-        smart_ocpp_operation: true     # Enable intelligent OCPP management
-        ocpp_enable_soc_threshold: 30  # Enable OCPP when SoC drops below this level (%)
-        ocpp_disable_soc_threshold: 95 # Disable OCPP when SoC reaches this level (%)
-        ocpp_enable_time: "23:30"      # Time to enable OCPP if SoC threshold not reached
-        ocpp_disable_time: "11:00"     # Time to disable OCPP if SoC threshold not reached
+    ocpp:
+      auto_enabled: false              # Periodic supplier handoff (IOG only)
+      frequency_days: 7                # 1 = daily; capped at 30
+      duration_slots: 2                # one hour
+      window_start: "23:30"
+      window_end: "05:30"
+      idle_enabled: false              # Hand over planned idle runs
+      auto_randomise: false            # Randomised automatic switch times
+    learning:
+      mode: "preview"                  # off | preview | control_hist | control_comp
+      hybrid_discharge: "off"          # off | aggressive
     mqtt:
       client_id: wbquasar
       url: ''
-      port: 1083
+      port: 1883
       tls_enabled: false
       username: ''
       password: ''
@@ -501,15 +510,12 @@ The `tariffs.ioctgo` section contains parameters shared by the Intelligent and s
 - `buffer_floor_soc`: Lower discretionary floor (whole percent, default 45). House and grid-load coverage may spend down to here, using either conservative or aggressive discharge. The DP uses this as its single discretionary floor. It must be at or above `hard_floor_soc`
 - `bulk_floor_soc`: Higher discretionary floor (whole percent, default 50). Planned bulk and priority exports stop here; ordinary house coverage may still use the buffer below it. It must be at or above `buffer_floor_soc`
 - The effective order is always `hard_floor_soc <= buffer_floor_soc <= bulk_floor_soc`. Old `absolute_min_soc_percent`, `conservative_soc_lower_limit`, `aggressive_soc_lower_limit`, `min_agile_discharge_soc` and `house_load_margin_percent` values are read as migration fallbacks when the new keys are absent; the retired `bulk_discharge_soc_lower_limit` is ignored
-- `smart_ocpp_operation`: Flag to enable intelligent OCPP management for Intelligent Octopus Go (true/false). Standard Go, Cosy and Flux never auto-trigger OCPP
 
 The web config groups the three SoC floors under **Battery and SoC floors** and hides sections that do not apply to the selected tariff: OCPP is shown only for Intelligent Octopus Go, the Cosy afternoon cap only for Cosy, Agile region/product settings only for Agile import/export, and fixed price/window fields only when the selected outgoing tariff uses them.
 
 Legacy controller settings (`enable_bulk_discharge`, `bulk_discharge_start_time`, `bulk_discharge_end_time`, `target_soc_at_bulk_discharge_end`, `soc_threshold_for_strategy`, `grid_import_threshold_high_soc`, `grid_import_threshold_low_soc`) are retained for old configs but are not shown in the web config and are not used by the shared smart controller.
-- `ocpp_enable_soc_threshold`: Enable OCPP when SoC drops below this level (0-100)
-- `ocpp_disable_soc_threshold`: Disable OCPP in the next half hour slot when SoC rises to this level (0-100)
-- `ocpp_enable_time`: Time to enable OCPP if SoC does not fall to the lower limit in "HH:MM" format (default "23:30")
-- `ocpp_disable_time`: Time to disable OCPP even if the SoC does not rise to the desired level in "HH:MM" format (default "11:00")
+
+Legacy Smart OCPP keys (`smart_ocpp_operation`, `ocpp_enable_soc_threshold`, `ocpp_disable_soc_threshold`, `ocpp_enable_time`, `ocpp_disable_time`) are also retained for old configs and the legacy `IOCTGO` controller, but they are not shown in the web config or used by the IOG/Agile controller. Current OCPP behaviour is configured under the top-level `ocpp` section; see [Idle OCPP handoff](#idle-ocpp-handoff) and [Automatic OCPP handoff](#automatic-ocpp-handoff).
 - `export_slot_soc_loss_percent`: State of charge loss percentage per 30-minute slot during bulk export (0 = use calculated value based on export power). Set this to your measured value for more accurate export planning
 - `max_export_power_kw`: Upper bound on export power in kW (default 7.2, the non-derated Wallbox limit). The planner also caps this at the measured AC power for the configured discharge current (~3.53 kW at 16 A, ~7.07 kW at 32 A)
 - `non_export_slot_soc_loss_percent`: State of charge loss percentage per 30-minute slot during load-following (non-export) periods. Used to project available SoC for export planning
