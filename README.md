@@ -1365,10 +1365,12 @@ learning:
 
 The dashboard has a three-button selector — **HEURISTIC**, **LEARN HISTORY**
 and **LEARN FORECAST** — and persists the choice in `learning.mode`.
-`control` is accepted as an alias for `control_hist`. If a control mode cannot
-build a fresh plan, for example because the model or weather is missing or the
-plan is stale, that slot falls back to the heuristic and the dashboard says
-`heuristic fallback`.
+`control` is accepted as an alias for `control_hist`. While a new DP plan is
+being computed, the previous plan is retained for the current slot, so the
+controller does not briefly drop to the heuristic or release and re-arm OCPP
+at a slot boundary. If there is no action for the current slot, or the
+retained plan is more than two hours old, that slot falls back to the
+heuristic and the dashboard says `heuristic fallback`.
 
 A control plan is based on the load distribution it was given, so a one-off
 shower or solar burst can be missing from it. When the plan says `idle` but the

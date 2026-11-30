@@ -292,6 +292,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
     #: hybrid-mode change, so the new plan can settle before a handoff arms.
     IDLE_OCPP_SETTLE_SECONDS = 5 * 60.0
 
+    #: Retain the previous DP plan while the next one is being computed.  A
+    #: plan older than this is not trusted if repeated replans fail.
+    DP_PLAN_MAX_AGE_SECONDS = 2 * 60 * 60.0
+
     #: Allow peak-rate grid charging to meet later high-value exports.  The
     #: off-peak/session charging paths are unaffected; this only gates the
     #: extra pre-export top-up.
@@ -791,6 +795,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._last_shadow_soc = None
         self._shadow_force_replan = True
         if changed:
+            self._last_shadow_run = None
+            self._last_component_shadow_run = None
+            self._last_dp_action = None
             # A changed arc set changes the selected plan.  Give the control
             # loop time to rebuild it before an idle OCPP handoff can arm.
             self._mode_changed_at = self.get_current_datetime()
@@ -832,6 +839,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._last_shadow_slot = -1
         self._last_shadow_soc = None
         self._shadow_force_replan = True
+        if changed:
+            self._last_shadow_run = None
+            self._last_component_shadow_run = None
         self._last_dp_action = None
         self._last_live_override = None
         info(f"IOCTGO_AGILEOUT: Learning mode set to {value}")
@@ -851,12 +861,60 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._last_plan_soc = -1
         self._prev_battery_level = -1
         self._last_dp_action = None
+        # Do not retain a pre-trip DP run for this forced replan.
+        self._last_shadow_run = None
+        self._last_component_shadow_run = None
         info("IOCTGO_AGILEOUT: EV returned; rebuilding the plan")
 
     def _selected_dp_run(self) -> Optional[dict]:
         if self._learning_mode == "control_comp":
             return self._last_component_shadow_run
         return self._last_shadow_run
+
+    @staticmethod
+    def _dp_action_for_slot(
+        run: Optional[dict], slot: int, day
+    ) -> Optional[dict]:
+        """Return the run's action for *slot* on *day*.
+
+        Older runs may not carry an action ``start``; those are accepted when
+        the run itself is for the same day.  This keeps replay and test runs
+        that predate the timestamp field usable.
+        """
+        if not run:
+            return None
+        run_day = run.get("day")
+        for action in run.get("actions") or []:
+            if action.get("slot") != slot:
+                continue
+            start = action.get("start")
+            if start:
+                try:
+                    if datetime.fromisoformat(str(start)).date() != day:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+            elif run_day not in (None, day.isoformat()):
+                continue
+            return action
+        return None
+
+    def _dp_run_usable(
+        self, run: Optional[dict], slot: int, now: datetime
+    ) -> bool:
+        """Whether *run* still covers this slot and is not too old."""
+        if self._dp_action_for_slot(run, slot, now.date()) is None:
+            return False
+        stamp = (run or {}).get("ts")
+        if not stamp:
+            # Historical/replay runs without a timestamp are accepted; real
+            # planner runs always carry one.
+            return True
+        try:
+            age = (now - datetime.fromisoformat(str(stamp))).total_seconds()
+        except (TypeError, ValueError):
+            return True
+        return age <= self.DP_PLAN_MAX_AGE_SECONDS
 
     @staticmethod
     def _dp_action_amps(action: Mapping[str, Any]) -> int:
@@ -969,25 +1027,21 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         return None
 
     def _dp_control_result(self, state, dayMinute: int):
-        """Return the DP actuator tuple for this slot, or None to fall back."""
+        """Return the DP actuator tuple for this slot, or None to fall back.
+
+        The previous run is retained while the next slot's plan is being
+        computed.  The run only has to contain an action for the current slot
+        on the current day; it does not have to have been generated in this
+        slot.  That prevents a brief heuristic fallback (and an OCPP off/on)
+        at slot boundaries.
+        """
         current_slot = int(dayMinute) // 30
-        if self._last_shadow_slot != current_slot:
-            return None
         run = self._selected_dp_run()
-        if run is None:
+        now = self.get_current_datetime()
+        if not self._dp_run_usable(run, current_slot, now):
             return None
-        if int(run.get("slot") or -1) != current_slot:
-            return None
-        today = self.get_current_datetime().date().isoformat()
-        if run.get("day") != today:
-            return None
-        action = next(
-            (
-                item
-                for item in run.get("actions") or []
-                if item.get("slot") == current_slot
-            ),
-            None,
+        action = self._dp_action_for_slot(
+            run, current_slot, now.date()
         )
         if action is None:
             return None
@@ -1416,16 +1470,14 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         if self._dp_control_enabled:
             if self._last_live_override is not None:
                 return f"Live: {self._last_live_override.reason}"
-            if self._last_dp_action is None:
-                return "Heuristic fallback for this slot"
             run = self._selected_dp_run()
             if run is None:
                 return "No DP plan — heuristic fallback"
-            if (
-                self._last_shadow_slot != slot
-                or int(run.get("slot") or -1) != slot
-            ):
+            if not self._dp_run_usable(run, slot, now):
                 return "DP plan stale — heuristic fallback"
+            action = self._dp_action_for_slot(run, slot, now.date())
+            if action is None:
+                return "No DP action — heuristic fallback"
             prefix = "DP: "
             append_component = False
         else:
@@ -1434,20 +1486,16 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 return "No preview plan yet"
             prefix = "Would: "
             append_component = True
-        action = next(
-            (
-                item
-                for item in run.get("actions") or []
-                if item.get("slot") == slot
-            ),
-            None,
-        )
-        if action is None:
-            return (
-                "No DP action — heuristic fallback"
-                if self._dp_control_enabled
-                else "No action for this slot"
+            action = next(
+                (
+                    item
+                    for item in run.get("actions") or []
+                    if item.get("slot") == slot
+                ),
+                None,
             )
+            if action is None:
+                return "No action for this slot"
         slot_input = next(
             (
                 item
@@ -2673,10 +2721,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         ):
             return
         self._shadow_force_replan = False
-        # A component plan is only valid for the pass that produced it: if the
-        # model or weather is unavailable this time, Learn comp must fall back
-        # rather than reuse a plan built for an older SoC or slot.
-        self._last_component_shadow_run = None
+        # Keep the previous component run until the new one succeeds.  A
+        # transient model/weather failure must not drop control to the
+        # heuristic and cause an OCPP off/on at a slot boundary.
 
         try:
             source = TariffSourceAdapter(self)
@@ -11340,9 +11387,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
 
         * ``control_hist`` / ``control_comp`` use the selected DP run.  A
           slot is idle only when the DP would actually leave the Wallbox
-          idle.  If the DP has no valid current-slot plan - it is being
-          recalculated, failed, or ``get_control_state()`` is falling back
-          to the heuristic - the window is ``None`` and no handoff arms.
+          idle.  The previous plan is retained while a new one is computed,
+          so a slot boundary does not release and re-arm OCPP.  If there is
+          no action for the current slot, or the retained plan is too old,
+          the window is ``None`` and no handoff arms.
         * ``off`` / ``preview`` use the heuristic export plan, which is what
           the live heuristic executes.
 
@@ -11422,17 +11470,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
     ) -> Optional[tuple[datetime, datetime]]:
         """Idle run from the DP run that is actually driving this slot."""
         current_slot = now.hour * 2 + (1 if now.minute >= 30 else 0)
-        # ``get_control_state()`` only uses the DP when the selected run is
-        # current.  Mirror that test: a missing, stale or failed run means
-        # the heuristic is in control, so never hand off on it.
-        if self._last_shadow_slot != current_slot:
-            return None
         run = self._selected_dp_run()
-        if run is None:
-            return None
-        if int(run.get("slot") or -1) != current_slot:
-            return None
-        if run.get("day") != now.date().isoformat():
+        # The previous plan is retained while a new one is computed, so an
+        # OCPP handoff is not released and re-armed at a slot boundary.
+        if not self._dp_run_usable(run, current_slot, now):
             return None
 
         actions: dict[int, str] = {}

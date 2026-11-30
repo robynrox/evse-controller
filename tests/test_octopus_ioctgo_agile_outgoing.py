@@ -6802,6 +6802,76 @@ class TestShadowPlannerAndEstimator:
         assert result[2] == 7
         assert result[3] == "DP: Charge 7A"
 
+    def test_control_mode_retains_the_previous_plan_while_replanning(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_hist")
+        today = tariff.get_current_datetime().date().isoformat()
+        # The run was generated in the previous slot, but its horizon
+        # already covers the current slot.
+        tariff._last_shadow_slot = 23
+        tariff._last_shadow_run = {
+            "day": today,
+            "slot": 23,
+            "actions": [
+                {
+                    "slot": 24,
+                    "kind": "charge",
+                    "current_a": 7.0,
+                    "commanded_current_a": 7,
+                }
+            ],
+            "inputs": [{"slot": 24}],
+        }
+        monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
+
+        result = tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        assert result[0] == ControlState.CHARGE
+        assert result[1] == 7
+        assert result[3] == "DP: Charge 7A"
+
+    def test_control_mode_rejects_an_expired_retained_plan(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_hist")
+        now = tariff.get_current_datetime()
+        tariff._last_shadow_slot = 23
+        tariff._last_shadow_run = {
+            "day": now.date().isoformat(),
+            "slot": 23,
+            "ts": (now - timedelta(hours=3)).isoformat(),
+            "actions": [
+                {
+                    "slot": 24,
+                    "kind": "charge",
+                    "current_a": 7.0,
+                    "commanded_current_a": 7,
+                }
+            ],
+            "inputs": [{"slot": 24}],
+        }
+        monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
+
+        result = tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        assert not str(result[3]).startswith("DP:")
+        assert tariff._last_dp_action is None
+
     def test_dp_discharge_is_blocked_at_the_absolute_floor(
         self, tmp_path, monkeypatch
     ):
@@ -7965,21 +8035,44 @@ class TestIdleOcppWindow:
         assert window[1].strftime("%H:%M") == "13:00"
         assert agile_tariff.idle_ocpp_source() == "dp"
 
-    def test_dp_mode_does_not_use_a_stale_plan(
+    def test_dp_mode_retains_the_previous_plan_for_the_current_slot(
         self, agile_tariff, monkeypatch
     ):
         monkeypatch.setattr(config, "OCPP_IDLE_ENABLED", True)
         agile_tariff._learning_mode = "control_hist"
         agile_tariff._planned_slot_actions = {24: "idle"}
-        # The plan belongs to the previous slot: get_control_state() is on
-        # the heuristic fallback, so no handoff may arm.
+        # The plan was generated in the previous slot but already covers the
+        # current one.  Keep it until the new plan is ready instead of
+        # releasing and re-arming OCPP at the slot boundary.
         agile_tariff._last_shadow_slot = 23
         agile_tariff._last_shadow_run = self._dp_run(
+            agile_tariff, 23, idle_slots={24, 25}
+        )
+        now = agile_tariff.get_current_datetime().replace(
+            hour=12, minute=5, second=0, microsecond=0
+        )
+
+        window = agile_tariff.idle_ocpp_window(now)
+
+        assert window is not None
+        assert window[0].strftime("%H:%M") == "12:00"
+        assert window[1].strftime("%H:%M") == "13:00"
+
+    def test_dp_mode_does_not_use_an_expired_retained_plan(
+        self, agile_tariff, monkeypatch
+    ):
+        monkeypatch.setattr(config, "OCPP_IDLE_ENABLED", True)
+        agile_tariff._learning_mode = "control_hist"
+        agile_tariff._planned_slot_actions = {24: "idle"}
+        agile_tariff._last_shadow_slot = 23
+        run = self._dp_run(
             agile_tariff, 23, idle_slots={23, 24, 25}
         )
         now = agile_tariff.get_current_datetime().replace(
             hour=12, minute=5, second=0, microsecond=0
         )
+        run["ts"] = (now - timedelta(hours=3)).isoformat()
+        agile_tariff._last_shadow_run = run
 
         assert agile_tariff.idle_ocpp_window(now) is None
 
