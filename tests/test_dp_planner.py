@@ -1153,3 +1153,65 @@ def test_plan_does_not_choose_suppressed_unidirectional_follows():
 
     assert result.actions
     assert result.actions[0].kind not in UNIDIRECTIONAL_FOLLOWS
+
+
+class TestSoftSocBand:
+    def test_penalty_is_linear_and_capped(self):
+        p = planner(
+            target_soc_percent=None,
+            soft_soc_floor_percent=40.0,
+            soft_soc_ceiling_percent=60.0,
+            soft_soc_low_penalty_p_per_percent=0.1,
+            soft_soc_high_penalty_p_per_percent=0.1,
+            soft_soc_max_penalty_p_per_slot=1.0,
+        )
+
+        assert p._soft_soc_penalty(int(round(50 / 0.5))) == 0.0
+        assert p._soft_soc_penalty(
+            int(round(35 / 0.5))
+        ) == pytest.approx(0.5)
+        assert p._soft_soc_penalty(
+            int(round(20 / 0.5))
+        ) == pytest.approx(1.0)
+        assert p._soft_soc_penalty(
+            int(round(65 / 0.5))
+        ) == pytest.approx(0.5)
+
+    def test_soft_band_limits_a_high_value_discharge(self):
+        slots = [
+            slot(index, import_p=30.0, export_p=80.0, load_kw=0.0)
+            for index in range(2)
+        ]
+        without_band = planner(target_soc_percent=None).plan(
+            slots, 45.0
+        )
+        with_band = planner(
+            target_soc_percent=None,
+            soft_soc_floor_percent=40.0,
+            soft_soc_ceiling_percent=90.0,
+            soft_soc_low_penalty_p_per_percent=100.0,
+            soft_soc_high_penalty_p_per_percent=0.0,
+            soft_soc_max_penalty_p_per_slot=1000.0,
+        ).plan(slots, 45.0)
+
+        assert with_band.final_soc == pytest.approx(40.0)
+        assert with_band.final_soc > without_band.final_soc
+
+    def test_forced_slots_are_exempt_from_the_soft_penalty(self):
+        slots = [
+            slot(index, forced="discharge_max", export_p=80.0)
+            for index in range(4)
+        ]
+        p = planner(
+            target_soc_percent=None,
+            soft_soc_floor_percent=50.0,
+            soft_soc_ceiling_percent=90.0,
+            soft_soc_low_penalty_p_per_percent=1.0,
+            soft_soc_high_penalty_p_per_percent=1.0,
+            soft_soc_max_penalty_p_per_slot=10.0,
+        )
+
+        result = p.plan(slots, 60.0)
+
+        assert result.final_soc < 50.0
+        assert result.comfort_cost_p == 0.0

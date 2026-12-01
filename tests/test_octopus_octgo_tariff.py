@@ -249,7 +249,7 @@ def test_control_state_evening_discharge_edge_cases(go_tariff):
 
     # Just before 05:30 with high battery - this is still within the off-peak period (00:30-05:30)
     # If battery is at max, it should go dormant
-    state = create_test_state(90)
+    state = create_test_state(97)
     control_state, _, _, message = tariff_with_bulk_discharge.get_control_state(state, 329)  # 05:29
     assert control_state == ControlState.DORMANT
     assert "SoC max" in message

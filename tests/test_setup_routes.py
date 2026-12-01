@@ -68,10 +68,12 @@ def _form(**overrides):
         "export_standard": "8",
         "export_cheap": "8",
         "export_peak": "12",
-        "max_charge_percent": "90",
-        "hard_floor_soc": "25",
-        "buffer_floor_soc": "45",
-        "bulk_floor_soc": "50",
+        "min_discharge_percent": "25",
+        "max_charge_percent": "97",
+        "buffer_floor_soc": "30",
+        "buffer_ceiling_soc": "92",
+        "bulk_floor_soc": "35",
+        "bulk_ceiling_soc": "87",
         "control_mode": "preview",
     }
     values.update(overrides)
@@ -122,10 +124,12 @@ def test_setup_page_saves_the_essentials(isolated_config):
     assert isolated_config.OCTOPUS_REGION == "K"
     assert isolated_config.IMPORT_CHEAP_P == 10
     assert isolated_config.EXPORT_STANDARD_P == 8
-    assert isolated_config.MAX_CHARGE_PERCENT == 90
-    assert isolated_config.HARD_FLOOR_SOC == 25
-    assert isolated_config.BUFFER_FLOOR_SOC == 45
-    assert isolated_config.BULK_FLOOR_SOC == 50
+    assert isolated_config.MAX_CHARGE_PERCENT == 97
+    assert isolated_config.MIN_DISCHARGE_PERCENT == 25
+    assert isolated_config.BUFFER_FLOOR_SOC == 30
+    assert isolated_config.BUFFER_CEILING_SOC == 92
+    assert isolated_config.BULK_FLOOR_SOC == 35
+    assert isolated_config.BULK_CEILING_SOC == 87
     assert isolated_config.STARTUP_MODE == "SMART"
     assert isolated_config.LEARNING_MODE == "preview"
 
@@ -142,17 +146,17 @@ def test_setup_page_supports_freerun(isolated_config):
 
 def test_setup_page_rejects_bad_floor_order(isolated_config):
     app = _app()
-    before = isolated_config.HARD_FLOOR_SOC
+    before = isolated_config.MIN_DISCHARGE_PERCENT
 
     with app.test_client() as client:
         response = client.post(
-            "/setup", data=_form(hard_floor_soc="60")
+            "/setup", data=_form(min_discharge_percent="60")
         )
 
     assert response.status_code == 200
     body = response.get_data(as_text=True)
-    assert "hard ≤ buffer ≤ bulk" in body
-    assert isolated_config.HARD_FLOOR_SOC == before
+    assert "absolute floor ≤ buffer floor ≤ bulk floor" in body
+    assert isolated_config.MIN_DISCHARGE_PERCENT == before
 
 
 def test_setup_page_rejects_a_hard_floor_below_the_minimum(isolated_config):
@@ -160,11 +164,11 @@ def test_setup_page_rejects_a_hard_floor_below_the_minimum(isolated_config):
 
     with app.test_client() as client:
         response = client.post(
-            "/setup", data=_form(hard_floor_soc="20")
+            "/setup", data=_form(min_discharge_percent="20")
         )
 
     assert response.status_code == 200
-    assert "Hard protection floor must be between 25 and 100%" in (
+    assert "Absolute discharge floor must be between 25 and 100%" in (
         response.get_data(as_text=True)
     )
 

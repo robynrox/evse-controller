@@ -140,23 +140,34 @@ def build_setup_checklist(config) -> list[SetupItem]:
             f" · export {_price_text(export_p)}"
         )
 
-    hard = getattr(config, "HARD_FLOOR_SOC", 25)
-    buffer = getattr(config, "BUFFER_FLOOR_SOC", 45)
-    bulk = getattr(config, "BULK_FLOOR_SOC", 50)
+    minimum = getattr(config, "MIN_DISCHARGE_PERCENT", 25)
+    maximum = getattr(config, "MAX_CHARGE_PERCENT", 97)
+    buffer_floor = getattr(config, "BUFFER_FLOOR_SOC", 30)
+    buffer_ceiling = getattr(config, "BUFFER_CEILING_SOC", 92)
+    bulk_floor = getattr(config, "BULK_FLOOR_SOC", 35)
+    bulk_ceiling = getattr(config, "BULK_CEILING_SOC", 87)
     try:
-        hard_f, buffer_f, bulk_f = (
-            float(hard), float(buffer), float(bulk)
+        values = (
+            float(minimum),
+            float(maximum),
+            float(buffer_floor),
+            float(buffer_ceiling),
+            float(bulk_floor),
+            float(bulk_ceiling),
         )
+        minimum_f, maximum_f, buffer_f, buffer_c, bulk_f, bulk_c = values
         floors_ready = (
-            0.0 <= hard_f <= buffer_f <= bulk_f <= 100.0
+            0.0 <= minimum_f <= buffer_f <= bulk_f
+            < bulk_c <= buffer_c <= maximum_f <= 100.0
         )
         floors_detail = (
-            f"Hard {hard_f:.0f}% · buffer {buffer_f:.0f}%"
-            f" · bulk {bulk_f:.0f}%"
+            f"Absolute {minimum_f:.0f}–{maximum_f:.0f}%"
+            f" · buffer {buffer_f:.0f}–{buffer_c:.0f}%"
+            f" · bulk {bulk_f:.0f}–{bulk_c:.0f}%"
         )
     except (TypeError, ValueError):
         floors_ready = False
-        floors_detail = "Invalid floor values"
+        floors_detail = "Invalid SoC limits"
 
     mode = _text(getattr(config, "LEARNING_MODE", "preview")).lower()
     mode_labels = {
@@ -209,7 +220,7 @@ def build_setup_checklist(config) -> list[SetupItem]:
         ),
         SetupItem(
             "floors",
-            "Battery and SoC floors",
+            "Battery and SoC limits",
             floors_detail,
             floors_ready,
             not floors_ready,

@@ -687,12 +687,7 @@
     </div>
 
     <div class="config-section">
-        <h2>Charging Configuration</h2>
-        <div class="form-group">
-            <label for="max_charge_percent">Maximum Charge Percentage:</label>
-            <input type="number" id="max_charge_percent" name="charging[max_charge_percent]"
-                value="{{ config.charging.max_charge_percent }}" min="0" max="100" step="1" required>
-        </div>
+        <h2>Charging behaviour</h2>
         {% if is_cosy %}
         <div class="form-group">
             <label for="solar_period_max_charge">Cosy afternoon solar charge cap:</label>
@@ -781,31 +776,68 @@
     {% endif %}
 
     <div class="config-section" id="soc-floors">
-        <h2>Battery and SoC floors</h2>
-        <p>These floors apply to the shared smart-tariff controller.</p>
+        <h2>Battery and SoC limits</h2>
+        <p>
+            The absolute limits apply to all charging and discharging. The
+            buffer and bulk bands are the operational envelopes inside them;
+            the absolute limits always win.
+        </p>
         <div class="form-group">
             <label for="ioctgo_battery_capacity_kwh">Vehicle Battery Capacity (kWh):</label>
             <input type="number" id="ioctgo_battery_capacity_kwh" name="tariffs.ioctgo[battery_capacity_kwh]"
                    value="{{ config.tariffs.ioctgo.battery_capacity_kwh }}" min="10" max="200" step="0.1">
             <small>Set to 30, 40 or 59 for Nissan's Leaf and e-NV200 vehicles.</small>
         </div>
+
+        <h3>Absolute limits</h3>
         <div class="form-group">
-            <label for="hard_floor_soc">Hard protection floor — absolute minimum SoC (%):</label>
-            <input type="number" id="hard_floor_soc" name="tariffs.ioctgo[hard_floor_soc]"
-                   value="{{ config.tariffs.ioctgo.hard_floor_soc }}" min="25" max="100" step="1">
-            <small>Hardware/protection floor for all discharge and export, including Save Energy sessions. It cannot be set below the 25% physical reserve. Raise it (for example to 40%) to avoid draining the pack on winter days. Surplus solar can still charge the pack below this level.</small>
+            <label for="min_discharge_percent">Absolute discharge floor — all discharge and export (%):</label>
+            <input type="number" id="min_discharge_percent" name="charging[min_discharge_percent]"
+                   value="{{ config.charging.min_discharge_percent }}" min="25" max="100" step="1">
+            <small>
+                The absolute floor for all discharge and export. It can only
+                raise the hardware floor, never lower it. Surplus solar may
+                still charge the pack below this level.
+            </small>
         </div>
         <div class="form-group">
-            <label for="buffer_floor_soc">Buffer floor — load-follow / house coverage SoC (%):</label>
+            <label for="max_charge_percent">Absolute charge cap — all charging (%):</label>
+            <input type="number" id="max_charge_percent" name="charging[max_charge_percent]"
+                   value="{{ config.charging.max_charge_percent }}" min="0" max="100" step="1">
+            <small>
+                The absolute cap for all charging, including readiness targets
+                and free-energy sessions. It can only lower the hardware
+                ceiling. Routine charging normally stops earlier at the buffer
+                or bulk ceiling.
+            </small>
+        </div>
+
+        <h3>Buffer band</h3>
+        <div class="form-group">
+            <label for="buffer_floor_soc">Buffer floor (%):</label>
             <input type="number" id="buffer_floor_soc" name="tariffs.ioctgo[buffer_floor_soc]"
                    value="{{ config.tariffs.ioctgo.buffer_floor_soc }}" min="25" max="100" step="1">
-            <small>Lower discretionary floor. House and grid-load coverage may spend down to here, using either conservative or aggressive discharge. The DP uses this as its single discretionary floor. Must be at or above the hard floor.</small>
+            <small>Lower discretionary floor. House and grid-load coverage may spend down to here. Must be at or above the absolute floor.</small>
         </div>
         <div class="form-group">
-            <label for="bulk_floor_soc">Bulk floor — bulk/priority export SoC (%):</label>
+            <label for="buffer_ceiling_soc">Buffer ceiling (%):</label>
+            <input type="number" id="buffer_ceiling_soc" name="tariffs.ioctgo[buffer_ceiling_soc]"
+                   value="{{ config.tariffs.ioctgo.buffer_ceiling_soc }}" min="0" max="100" step="1">
+            <small>Routine charging ceiling for ordinary solar, off-peak and house operation. Must be at or below the absolute charge cap.</small>
+        </div>
+
+        <h3>Bulk band</h3>
+        <div class="form-group">
+            <label for="bulk_floor_soc">Bulk floor (%):</label>
             <input type="number" id="bulk_floor_soc" name="tariffs.ioctgo[bulk_floor_soc]"
                    value="{{ config.tariffs.ioctgo.bulk_floor_soc }}" min="25" max="100" step="1">
-            <small>Higher discretionary floor. Planned bulk and priority exports stop here; ordinary house coverage may still use the buffer below it. Must be at or above the buffer floor. Defaults 25 / 45 / 50 for hard / buffer / bulk.</small>
+            <small>Higher discretionary floor for planned bulk and priority exports. Must be at or above the buffer floor.</small>
+        </div>
+        <div class="form-group">
+            <label for="bulk_ceiling_soc">Bulk ceiling (%):</label>
+            <input type="number" id="bulk_ceiling_soc" name="tariffs.ioctgo[bulk_ceiling_soc]"
+                   value="{{ config.tariffs.ioctgo.bulk_ceiling_soc }}" min="0" max="100" step="1">
+            <small>Narrower ceiling for planned bulk/priority charging. Must be at or below the buffer ceiling.</small>
         </div>
     </div>
 
@@ -1170,6 +1202,58 @@
                 cost improves. Default is off.
             </small>
         </div>
+        {% if config.learning.get('mode', 'preview') in ('control_hist', 'control_comp') %}
+        <div class="form-group">
+            <label>
+                <input type="checkbox" id="soft_soc_enabled"
+                       name="planner.soft_soc[enabled]"
+                       {% if config.planner.soft_soc.enabled %}checked{% endif %}>
+                Use a soft goldilocks SoC band
+            </label>
+            <small>
+                The band is a preference, not a hard limit. Staying inside is
+                free; moving outside adds a small linear cost per slot, so a
+                long excursion costs more than a brief one. Explicit energy
+                sessions are exempt. While an EV readiness target is active,
+                the high-side penalty is zero.
+            </small>
+        </div>
+        <div class="form-group">
+            <label for="soft_soc_floor_percent">Goldilocks floor (%):</label>
+            <input type="number" id="soft_soc_floor_percent"
+                   name="planner.soft_soc[floor_percent]"
+                   value="{{ config.planner.soft_soc.floor_percent }}"
+                   min="0" max="100" step="1">
+        </div>
+        <div class="form-group">
+            <label for="soft_soc_ceiling_percent">Goldilocks ceiling (%):</label>
+            <input type="number" id="soft_soc_ceiling_percent"
+                   name="planner.soft_soc[ceiling_percent]"
+                   value="{{ config.planner.soft_soc.ceiling_percent }}"
+                   min="0" max="100" step="1">
+        </div>
+        <div class="form-group">
+            <label for="soft_soc_low_penalty">Low-side penalty (p per % per slot):</label>
+            <input type="number" id="soft_soc_low_penalty"
+                   name="planner.soft_soc[low_penalty_p_per_percent_per_slot]"
+                   value="{{ config.planner.soft_soc.low_penalty_p_per_percent_per_slot }}"
+                   min="0" max="10" step="0.01">
+        </div>
+        <div class="form-group">
+            <label for="soft_soc_high_penalty">High-side penalty (p per % per slot):</label>
+            <input type="number" id="soft_soc_high_penalty"
+                   name="planner.soft_soc[high_penalty_p_per_percent_per_slot]"
+                   value="{{ config.planner.soft_soc.high_penalty_p_per_percent_per_slot }}"
+                   min="0" max="10" step="0.01">
+        </div>
+        <div class="form-group">
+            <label for="soft_soc_max_penalty">Maximum comfort cost per slot (p):</label>
+            <input type="number" id="soft_soc_max_penalty"
+                   name="planner.soft_soc[max_penalty_p_per_slot]"
+                   value="{{ config.planner.soft_soc.max_penalty_p_per_slot }}"
+                   min="0" max="50" step="0.1">
+        </div>
+        {% endif %}
     </div>
 
     <div class="config-section">
@@ -1766,28 +1850,30 @@
             preset || 'Choose a tariff preset'
         );
 
-        const hardText = setupValue('hard_floor_soc');
-        const bufferText = setupValue('buffer_floor_soc');
-        const bulkText = setupValue('bulk_floor_soc');
-        const hard = Number(hardText);
-        const buffer = Number(bufferText);
-        const bulk = Number(bulkText);
+        const minText = setupValue('min_discharge_percent');
         const capText = setupValue('max_charge_percent');
+        const bufferFloorText = setupValue('buffer_floor_soc');
+        const bufferCeilingText = setupValue('buffer_ceiling_soc');
+        const bulkFloorText = setupValue('bulk_floor_soc');
+        const bulkCeilingText = setupValue('bulk_ceiling_soc');
+        const min = Number(minText);
         const cap = Number(capText);
+        const bufferFloor = Number(bufferFloorText);
+        const bufferCeiling = Number(bufferCeilingText);
+        const bulkFloor = Number(bulkFloorText);
+        const bulkCeiling = Number(bulkCeilingText);
         const floorsReady = (
-            hardText !== '' &&
-            bufferText !== '' &&
-            bulkText !== '' &&
-            capText !== '' &&
-            Number.isFinite(hard) &&
-            Number.isFinite(buffer) &&
-            Number.isFinite(bulk) &&
-            Number.isFinite(cap) &&
-            hard >= 25 &&
-            hard <= buffer &&
-            buffer <= bulk &&
-            bulk <= 100 &&
-            bulk <= cap
+            [minText, capText, bufferFloorText, bufferCeilingText,
+             bulkFloorText, bulkCeilingText].every(text => text !== '') &&
+            [min, cap, bufferFloor, bufferCeiling, bulkFloor, bulkCeiling]
+                .every(Number.isFinite) &&
+            min >= 25 &&
+            min <= bufferFloor &&
+            bufferFloor <= bulkFloor &&
+            bulkFloor < bulkCeiling &&
+            bulkCeiling <= bufferCeiling &&
+            bufferCeiling <= cap &&
+            cap <= 100
         );
         setupSet(
             'floors',

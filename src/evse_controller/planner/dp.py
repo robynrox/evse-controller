@@ -154,6 +154,7 @@ class PlanResult:
     success: bool
     relaxed: bool = False
     message: str = ""
+    comfort_cost_p: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -175,6 +176,7 @@ class PolicyOption:
     gate_w: Optional[float] = None
     feasible: bool = True
     reason: str = ""
+    comfort_cost_p: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -215,6 +217,7 @@ class PolicyResult:
     actions: tuple[PlannerAction, ...]
     final_soc: float
     total_cost_p: float
+    comfort_cost_p: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -264,6 +267,11 @@ class DpPlanner:
         voltage_v: float = VOLTAGE_V,
         hybrid_penalty_p: float = 0.0,
         hybrid_unconditional: bool = False,
+        soft_soc_floor_percent: Optional[float] = None,
+        soft_soc_ceiling_percent: Optional[float] = None,
+        soft_soc_low_penalty_p_per_percent: float = 0.0,
+        soft_soc_high_penalty_p_per_percent: float = 0.0,
+        soft_soc_max_penalty_p_per_slot: float = 0.0,
     ):
         if capacity_kwh is None:
             # Imported lazily: the octopus package imports the planner, so a
@@ -342,6 +350,43 @@ class DpPlanner:
             raise ValueError("hybrid_penalty_p cannot be negative")
         self.hybrid_penalty_p = float(hybrid_penalty_p)
         self.hybrid_unconditional = bool(hybrid_unconditional)
+        if soft_soc_floor_percent is not None and not (
+            0.0 <= float(soft_soc_floor_percent) <= 100.0
+        ):
+            raise ValueError("soft_soc_floor_percent must be in [0, 100]")
+        if soft_soc_ceiling_percent is not None and not (
+            0.0 <= float(soft_soc_ceiling_percent) <= 100.0
+        ):
+            raise ValueError("soft_soc_ceiling_percent must be in [0, 100]")
+        if (
+            soft_soc_floor_percent is not None
+            and soft_soc_ceiling_percent is not None
+            and float(soft_soc_floor_percent)
+            >= float(soft_soc_ceiling_percent)
+        ):
+            raise ValueError(
+                "soft_soc_floor_percent must be below "
+                "soft_soc_ceiling_percent"
+            )
+        self.soft_soc_floor_percent = (
+            None
+            if soft_soc_floor_percent is None
+            else float(soft_soc_floor_percent)
+        )
+        self.soft_soc_ceiling_percent = (
+            None
+            if soft_soc_ceiling_percent is None
+            else float(soft_soc_ceiling_percent)
+        )
+        self.soft_soc_low_penalty_p_per_percent = max(
+            0.0, float(soft_soc_low_penalty_p_per_percent)
+        )
+        self.soft_soc_high_penalty_p_per_percent = max(
+            0.0, float(soft_soc_high_penalty_p_per_percent)
+        )
+        self.soft_soc_max_penalty_p_per_slot = max(
+            0.0, float(soft_soc_max_penalty_p_per_slot)
+        )
         self.horizon_slots = (
             None if horizon_slots is None else max(0, int(horizon_slots))
         )
@@ -418,7 +463,11 @@ class DpPlanner:
                     if next_state is None:
                         continue
 
-                    candidate = base_cost + template.cost_p
+                    candidate = (
+                        base_cost
+                        + template.cost_p
+                        + self._soft_soc_penalty(next_state, slot)
+                    )
                     current_best = next_dp[next_state]
                     # On an exact tie prefer idling in place.  Without this,
                     # a degenerate flat-price day can look like a cheap
@@ -467,6 +516,18 @@ class DpPlanner:
                         "charged at maximum to maximise the chance of "
                         "reaching it"
                     ),
+                    comfort_cost_p=sum(
+                        self._soft_soc_penalty(
+                            int(
+                                round(
+                                    a.soc_after / self.soc_step_percent
+                                )
+                            ),
+                            horizon[index],
+                        )
+                        for index, a in enumerate(surety_actions)
+                        if index < len(horizon)
+                    ),
                 )
 
         actions = self._reconstruct(
@@ -474,6 +535,14 @@ class DpPlanner:
         )
         total_cost = dp[terminal_state]
         final_soc = terminal_state * self.soc_step_percent
+        comfort_cost = sum(
+            self._soft_soc_penalty(
+                int(round(action.soc_after / self.soc_step_percent)),
+                horizon[index],
+            )
+            for index, action in enumerate(actions)
+            if index < len(horizon)
+        )
         return PlanResult(
             actions=tuple(actions),
             final_soc=final_soc,
@@ -486,6 +555,7 @@ class DpPlanner:
                 else f"Target {self.target_soc_percent:.1f}% unreachable; "
                 "kept the highest reachable SoC"
             ),
+            comfort_cost_p=comfort_cost,
         )
 
     def policy(
@@ -599,7 +669,11 @@ class DpPlanner:
                     if next_state is None:
                         continue
                     policy_cost = (
-                        template.cost_p + policy_next[next_state]
+                        template.cost_p
+                        + self._soft_soc_penalty(
+                            next_state, horizon[index]
+                        )
+                        + policy_next[next_state]
                     )
                     energy_cost = (
                         template.cost_p + energy_next[next_state]
@@ -713,7 +787,16 @@ class DpPlanner:
                     immediate_cost_p=template.cost_p,
                     future_cost_p=future_energy,
                     total_cost_p=template.cost_p + future_energy,
-                    policy_cost_p=template.cost_p + future_policy,
+                    policy_cost_p=(
+                        template.cost_p
+                        + self._soft_soc_penalty(
+                            next_state, horizon[index]
+                        )
+                        + future_policy
+                    ),
+                    comfort_cost_p=self._soft_soc_penalty(
+                        next_state, horizon[index]
+                    ),
                     current_min_a=template.current_min_a,
                     current_max_a=template.current_max_a,
                     follow=template.follow,
@@ -809,6 +892,14 @@ class DpPlanner:
                 )
                 state = next_state
 
+        comfort_cost = sum(
+            self._soft_soc_penalty(
+                int(round(action.soc_after / self.soc_step_percent)),
+                horizon[index],
+            )
+            for index, action in enumerate(actions)
+            if index < len(horizon)
+        )
         return PolicyResult(
             slots=tuple(horizon),
             cells=tuple(cells),
@@ -827,8 +918,10 @@ class DpPlanner:
             actions=tuple(actions),
             final_soc=state * self.soc_step_percent,
             total_cost_p=(
-                float(total) if math.isfinite(total) else 0.0
+                (float(total) if math.isfinite(total) else 0.0)
+                + comfort_cost
             ),
+            comfort_cost_p=comfort_cost,
         )
 
     def options(
@@ -859,6 +952,9 @@ class DpPlanner:
             future_policy = policy.policy_values[slot_index + 1][
                 next_state
             ]
+            comfort = self._soft_soc_penalty(
+                next_state, policy.slots[slot_index]
+            )
             options.append(
                 PolicyOption(
                     kind=template.kind,
@@ -868,7 +964,10 @@ class DpPlanner:
                     immediate_cost_p=template.cost_p,
                     future_cost_p=future_energy,
                     total_cost_p=template.cost_p + future_energy,
-                    policy_cost_p=template.cost_p + future_policy,
+                    policy_cost_p=(
+                        template.cost_p + comfort + future_policy
+                    ),
+                    comfort_cost_p=comfort,
                     current_min_a=template.current_min_a,
                     current_max_a=template.current_max_a,
                     follow=template.follow,
@@ -900,6 +999,34 @@ class DpPlanner:
         return (
             target - state
         ) * TARGET_SHORTFALL_PENALTY_P_PER_STEP
+
+    def _soft_soc_penalty(
+        self, state: int, slot: Optional[PlannerSlot] = None
+    ) -> float:
+        """Linear comfort cost for ending a slot at *state*.
+
+        The band is a preference, not a constraint.  Forced/session slots are
+        exempt: an explicit energy session is allowed to use the hard limits.
+        """
+        if (
+            self.soft_soc_floor_percent is None
+            or self.soft_soc_ceiling_percent is None
+        ):
+            return 0.0
+        if slot is not None and (
+            slot.forced is not None or slot.session is not None
+        ):
+            return 0.0
+        soc = state * self.soc_step_percent
+        if soc < self.soft_soc_floor_percent:
+            distance = self.soft_soc_floor_percent - soc
+            penalty = self.soft_soc_low_penalty_p_per_percent * distance
+        elif soc > self.soft_soc_ceiling_percent:
+            distance = soc - self.soft_soc_ceiling_percent
+            penalty = self.soft_soc_high_penalty_p_per_percent * distance
+        else:
+            return 0.0
+        return min(penalty, self.soft_soc_max_penalty_p_per_slot)
 
     def _state_kwh(self, state: int) -> float:
         return (

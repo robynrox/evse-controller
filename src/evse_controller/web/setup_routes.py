@@ -46,9 +46,10 @@ PRICE_FIELDS = (
 )
 
 FLOOR_FIELDS = (
-    ("hard_floor_soc", "Hard protection floor", "HARD_FLOOR_SOC"),
     ("buffer_floor_soc", "Buffer floor", "BUFFER_FLOOR_SOC"),
+    ("buffer_ceiling_soc", "Buffer ceiling", "BUFFER_CEILING_SOC"),
     ("bulk_floor_soc", "Bulk/export floor", "BULK_FLOOR_SOC"),
+    ("bulk_ceiling_soc", "Bulk/export ceiling", "BULK_CEILING_SOC"),
 )
 
 
@@ -115,6 +116,7 @@ def _current_values() -> dict[str, str]:
         "tariff_preset": str(config.TARIFF_PRESET or ""),
         "octopus_region": str(config.OCTOPUS_REGION or "K").upper(),
         "agile_product": str(config.OCTOPUS_AGILE_IMPORT_PRODUCT or ""),
+        "min_discharge_percent": str(config.MIN_DISCHARGE_PERCENT),
         "max_charge_percent": str(config.MAX_CHARGE_PERCENT),
         "control_mode": control,
     }
@@ -205,6 +207,17 @@ def _validate(
             errors.append((2, f"Enter a valid {label.lower()}."))
 
     try:
+        min_discharge = int(values["min_discharge_percent"])
+        if not 25 <= min_discharge <= 100:
+            raise ValueError
+        parsed["min_discharge_percent"] = min_discharge
+    except (TypeError, ValueError):
+        errors.append(
+            (3, "Absolute discharge floor must be between 25 and 100%.")
+        )
+        min_discharge = None
+
+    try:
         max_charge = int(values["max_charge_percent"])
         if not 1 <= max_charge <= 100:
             raise ValueError
@@ -213,35 +226,34 @@ def _validate(
         errors.append((3, "Charge cap must be between 1 and 100%."))
         max_charge = None
 
-    floors = {}
+    bands = {}
     for key, label, _attribute in FLOOR_FIELDS:
-        minimum = 25 if key == "hard_floor_soc" else 0
+        minimum = 0
         try:
-            floor = int(values[key])
-            if not minimum <= floor <= 100:
+            band = int(values[key])
+            if not minimum <= band <= 100:
                 raise ValueError
-            floors[key] = floor
+            bands[key] = band
         except (TypeError, ValueError):
             errors.append(
                 (3, f"{label} must be between {minimum} and 100%.")
             )
-    if len(floors) == 3:
+    if len(bands) == 4:
         if not (
-            floors["hard_floor_soc"]
-            <= floors["buffer_floor_soc"]
-            <= floors["bulk_floor_soc"]
+            (min_discharge is None or min_discharge <= bands["buffer_floor_soc"])
+            and bands["buffer_floor_soc"] <= bands["bulk_floor_soc"]
+            < bands["bulk_ceiling_soc"] <= bands["buffer_ceiling_soc"]
+            and (
+                max_charge is None
+                or bands["buffer_ceiling_soc"] <= max_charge
+            )
         ):
             errors.append(
-                (3, "The floors must be ordered hard ≤ buffer ≤ bulk.")
+                (3, "The SoC bands must be ordered: absolute floor ≤ buffer "
+                    "floor ≤ bulk floor < bulk ceiling ≤ buffer ceiling ≤ "
+                    "absolute charge cap.")
             )
-        if (
-            max_charge is not None
-            and floors["bulk_floor_soc"] > max_charge
-        ):
-            errors.append(
-                (3, "The bulk floor cannot be above the charge cap.")
-            )
-        parsed.update(floors)
+        parsed.update(bands)
 
     if values["control_mode"] not in CONTROL_MODES:
         errors.append((4, "Choose a control mode."))
@@ -291,9 +303,13 @@ def _save(values: dict[str, str], parsed: dict[str, Any]) -> None:
     for key, _label, attribute in PRICE_FIELDS:
         setattr(config, attribute, parsed[key])
 
-    config.MAX_CHARGE_PERCENT = parsed["max_charge_percent"]
+    if "min_discharge_percent" in parsed:
+        config.MIN_DISCHARGE_PERCENT = parsed["min_discharge_percent"]
+    if "max_charge_percent" in parsed:
+        config.MAX_CHARGE_PERCENT = parsed["max_charge_percent"]
     for key, _label, attribute in FLOOR_FIELDS:
-        setattr(config, attribute, parsed[key])
+        if key in parsed:
+            setattr(config, attribute, parsed[key])
 
     control = parsed["control_mode"]
     if control == "freerun":

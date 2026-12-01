@@ -1,7 +1,9 @@
 # Soft SoC band / goldilocks penalty
 
-**Status:** idea/backlog. Not implemented. This note records the shape of a
-possible DP comfort band so the decision can be made later with backtests.
+**Status:** implemented behind `planner.soft_soc.enabled` (off by default).
+Linear penalties only; the configurable exponent and stateful urgency were
+deliberately left out. A backtest is still required before enabling it in live
+control.
 
 ## Why
 

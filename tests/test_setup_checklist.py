@@ -21,9 +21,12 @@ def _config(**overrides):
         "TARIFF_PRESET": "iog_agile",
         "IMPORT_STANDARD_P": 30.0,
         "EXPORT_STANDARD_P": 8.0,
-        "HARD_FLOOR_SOC": 25,
-        "BUFFER_FLOOR_SOC": 45,
-        "BULK_FLOOR_SOC": 50,
+        "MIN_DISCHARGE_PERCENT": 25,
+        "MAX_CHARGE_PERCENT": 97,
+        "BUFFER_FLOOR_SOC": 30,
+        "BUFFER_CEILING_SOC": 92,
+        "BULK_FLOOR_SOC": 35,
+        "BULK_CEILING_SOC": 87,
         "LEARNING_MODE": "preview",
     }
     values.update(overrides)
@@ -111,7 +114,7 @@ def test_invalid_floors_and_preset_keep_the_checklist_visible():
             SHELLY_PRIMARY_URL="192.168.1.118",
             SHELLY_EVSE_DEVICE="primary",
             SHELLY_EVSE_CHANNEL=2,
-            HARD_FLOOR_SOC=60,
+            MIN_DISCHARGE_PERCENT=60,
             BUFFER_FLOOR_SOC=45,
             TARIFF_PRESET="not-a-preset",
         )

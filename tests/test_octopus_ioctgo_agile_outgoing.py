@@ -250,16 +250,16 @@ class TestSelfUseValueThreshold:
 
     def test_dynamic_threshold_late_day(self, agile_tariff):
         """Test dynamic threshold approaches minimum late in the day."""
-        # At slot 43 (21:30), remaining slots = 47 - 43 = 4
-        # Dynamic threshold = 60% + (4 × 1.0%) = 64%
-        # SoC 50% < 64%, should store via Tier 2
+        # At slot 43 (21:30), remaining slots = 47 - 43 = 4.
+        # With the wider default bulk floor (35%), the dynamic threshold is
+        # 35% + (4 × 1.0%) = 39%.
         result = agile_tariff._should_use_bidirectional_mode(
             current_slot=43,
             current_export_rate_p=10.0,  # Below self-use threshold
-            soc_percent=50
+            soc_percent=30
         )
-        # SoC 50% < 64% dynamic threshold, so Tier 2 applies
-        assert result is True, "Late day: SoC below dynamic threshold (50% < 64%), Tier 2 applies"
+        # SoC 30% < 39% dynamic threshold, so Tier 2 applies
+        assert result is True, "Late day: SoC below dynamic threshold (30% < 39%), Tier 2 applies"
 
 
 class TestFutureExportOptimization:

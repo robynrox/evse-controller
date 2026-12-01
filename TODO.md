@@ -6,9 +6,11 @@
 - [ ] Increase unit test coverage (ongoing)
 
 ## Medium Priority
-- [ ] Soft SoC band / goldilocks penalty for the DP: configurable, off by
-      default, with a per-slot convex penalty outside a comfort band and a
-      backtest before enabling. Design note:
+- [ ] Backtest the soft SoC / goldilocks band before enabling it in live
+      control. The implementation is already present behind
+      `planner.soft_soc.enabled` (off by default): linear penalties, separate
+      low/high scales, forced-session exemption and a zero high-side penalty
+      while a readiness target is active. Design note:
       [`reports/dp/SOFT_SOC_BAND.md`](reports/dp/SOFT_SOC_BAND.md)
 - [ ] Document the "external controller / backend" setup path (learning mode
       off, MQTT/REST command contract, and what the scheduler may still do)
@@ -34,6 +36,15 @@
 - [ ] Add support for power monitoring devices beyond Shelly EM
 
 ## Completed
+- [x] Absolute SoC limits are now `charging.min_discharge_percent` and
+      `charging.max_charge_percent`, with migration from
+      `tariffs.ioctgo.hard_floor_soc`. The buffer and bulk bands have paired
+      floors/ceilings, and the config page and setup wizard show the nested
+      envelopes
+- [x] Soft goldilocks SoC band implemented for the DP behind an off-by-default
+      toggle: linear low/high penalties, per-slot cap, forced-session
+      exemption, zero high-side penalty during an active readiness target, and
+      comfort-cost reporting in plans and the policy map
 - [x] Hardware limits are validation limits from the EVSE driver, not user
       preferences: Wallbox discharge floor 25%, charge ceiling 97%, valid
       reported SoC floor 5% (lower readings are invalid, not empty). Config

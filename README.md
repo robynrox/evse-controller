@@ -242,16 +242,18 @@ Python 3.12 and Poetry are only needed for the development/source path.
       max_bytes: 10485760              # 10MB
       backup_count: 30
     charging:
-      max_charge_percent: 90           # Maximum battery charge percentage
+      min_discharge_percent: 25        # Absolute discharge floor (all discharge/export)
+      max_charge_percent: 97           # Absolute charge cap (all charging)
       solar_period_max_charge: 80      # Cosy only: afternoon solar charge cap
       startup_mode: "SMART"            # SMART or FREERUN
     tariffs:
       preset: "iog_agile"              # selects the tariff controller and prices
       ioctgo:
         battery_capacity_kwh: 59.0     # Vehicle battery capacity in kWh
-        hard_floor_soc: 25            # Hard protection floor (cannot be below 25)
-        buffer_floor_soc: 45          # Lower discretionary floor: house/grid coverage
-        bulk_floor_soc: 50            # Higher discretionary floor: planned bulk/priority exports stop here
+        buffer_floor_soc: 30           # Routine lower envelope
+        buffer_ceiling_soc: 92         # Routine upper envelope
+        bulk_floor_soc: 35             # Planned bulk/priority export lower envelope
+        bulk_ceiling_soc: 87           # Planned bulk/priority charge upper envelope
     ocpp:
       auto_enabled: false              # Periodic supplier handoff (IOG only)
       frequency_days: 7                # 1 = daily; capped at 30
@@ -263,6 +265,14 @@ Python 3.12 and Poetry are only needed for the development/source path.
     learning:
       mode: "preview"                  # off | preview | control_hist | control_comp
       hybrid_discharge: "off"          # off | aggressive
+    planner:
+      soft_soc:                        # DP-only soft comfort band
+        enabled: false
+        floor_percent: 50
+        ceiling_percent: 80
+        low_penalty_p_per_percent_per_slot: 0.1
+        high_penalty_p_per_percent_per_slot: 0.1
+        max_penalty_p_per_slot: 3.0
     mqtt:
       client_id: wbquasar
       url: ''
@@ -378,9 +388,10 @@ new installation. It has five steps:
    Agile product, then review the six import/export starter prices.
    **Use preset default prices** fills those fields; the preset still supplies
    the time windows. Check the prices against your current statement.
-3. **Battery and SoC floors** — charge cap plus the hard, buffer and bulk
-   floors, with the ordering rule `hard ≤ buffer ≤ bulk` and the bulk floor
-   below the charge cap.
+3. **Battery and SoC limits** — absolute floor and cap plus the buffer and
+   bulk bands, ordered `absolute floor ≤ buffer floor ≤ bulk floor <
+   bulk ceiling ≤ buffer ceiling ≤ absolute cap`. Reasonable defaults are
+   pre-filled and can be changed later.
 4. **Control** — Preview, `control_hist`, `control_comp` or Free run. Preview
    is the safe default: the heuristic keeps control while the DP records its
    plan for comparison.
@@ -432,8 +443,17 @@ At startup the Wallbox driver reads register `0x200` (maximum available current 
 - `org`: Organization name for InfluxDB
 
 #### Charging Section
-- `max_charge_percent`: Maximum battery charge percentage (0-100). The IOCTGO_AGILEOUT tariff hard-limits the effective ceiling to **97%** even if this is set higher, leaving headroom at the top of the pack; set a lower value to stop earlier. The ceiling applies to solar charging too, not just off-peak grid charging — at or above it the charge range is set to zero and the dashboard says `Do not charge — SoC at N% cap`
-- `solar_period_max_charge`: Maximum charge during solar generation periods (0-100)
+- `min_discharge_percent`: Absolute discharge floor for all discharge and export (25 on the Wallbox). It can only raise the hardware floor. Migrates from the old `tariffs.ioctgo.hard_floor_soc`; the legacy key is dropped on the next config save
+- `max_charge_percent`: Absolute charge cap for all charging, including readiness targets and free-energy sessions (default 97 on the Wallbox). It can only lower the hardware ceiling. Routine charging normally stops earlier at the buffer or bulk ceiling
+- `solar_period_max_charge`: Cosy-only afternoon solar charge cap (default 80)
+
+#### Planner Section
+- `soft_soc.enabled`: Use a soft goldilocks SoC band in DP control (default false)
+- `soft_soc.floor_percent` / `ceiling_percent`: The no-penalty band (defaults 50–80)
+- `soft_soc.low_penalty_p_per_percent_per_slot` / `high_penalty_p_per_percent_per_slot`: Linear cost for moving below/above the band per slot (default 0.1p)
+- `soft_soc.max_penalty_p_per_slot`: Cap on the per-slot comfort cost (default 3p)
+
+The band is a preference, not a constraint. Forced supplier sessions are exempt, and the high-side penalty is zero while an EV readiness target is active until it is completed or released. There is no configurable exponent and no stateful urgency.
 - `startup_mode`: Whether to start in `SMART` or `FREERUN`. The smart tariff itself is selected by `tariffs.preset`.
 
 #### Weather Section
@@ -566,10 +586,9 @@ day-ahead comparison.
 The `tariffs.ioctgo` section contains parameters shared by the Intelligent and standard Octopus Go controllers. They can be edited directly in `config.yaml` or from the web interface.
 
 - `battery_capacity_kwh`: Vehicle battery capacity in kWh (typically 30, 40 or 59 for Nissan's Leaf and e-NV200 vehicles)
-- `hard_floor_soc`: Hard protection floor for discharge and export (whole percent, default 25). It cannot be set below the 25% physical protection reserve. Scheduled events, including Save Energy sessions, may not discharge below it. Surplus solar may still charge the pack below this level
-- `buffer_floor_soc`: Lower discretionary floor (whole percent, default 45). House and grid-load coverage may spend down to here, using either conservative or aggressive discharge. The DP uses this as its single discretionary floor. It must be at or above `hard_floor_soc`
-- `bulk_floor_soc`: Higher discretionary floor (whole percent, default 50). Planned bulk and priority exports stop here; ordinary house coverage may still use the buffer below it. It must be at or above `buffer_floor_soc`
-- The effective order is always `hard_floor_soc <= buffer_floor_soc <= bulk_floor_soc`. Old `absolute_min_soc_percent`, `conservative_soc_lower_limit`, `aggressive_soc_lower_limit`, `min_agile_discharge_soc` and `house_load_margin_percent` values are read as migration fallbacks when the new keys are absent; the retired `bulk_discharge_soc_lower_limit` is ignored
+- `buffer_floor_soc` / `buffer_ceiling_soc`: routine operational envelope (defaults 30–92). Ordinary house coverage, solar and off-peak charging stay inside it
+- `bulk_floor_soc` / `bulk_ceiling_soc`: narrower envelope for planned bulk/priority operations (defaults 35–87)
+- The effective order is `min_discharge_percent <= buffer_floor <= bulk_floor < bulk_ceiling <= buffer_ceiling <= max_charge_percent`. Old `hard_floor_soc`, `absolute_min_soc_percent`, `conservative_soc_lower_limit`, `aggressive_soc_lower_limit`, `min_agile_discharge_soc` and `house_load_margin_percent` values are read as migration fallbacks; `hard_floor_soc` is dropped on the next save
 
 The web config groups the three SoC floors under **Battery and SoC floors** and hides sections that do not apply to the selected tariff: OCPP is shown only for Intelligent Octopus Go, the Cosy afternoon cap only for Cosy, Agile region/product settings only for Agile import/export, and fixed price/window fields only when the selected outgoing tariff uses them.
 
@@ -843,7 +862,7 @@ does not grid-charge while that surplus is being exported.
   is in the buffer zone: house and grid-load coverage are allowed with either
   conservative or aggressive bias, and the per-slot price gate chooses. Below
   `buffer_floor_soc` discretionary house discharge stops and the house
-  imports; below `hard_floor_soc` even committed exports are inhibited.
+  imports; below `min_discharge_percent` even committed exports are inhibited.
   Planned bulk and priority exports get first claim and stop at
   `bulk_floor_soc`. Conservative coverage comes next; surplus exports and
   aggressive discharge may use the buffer, but not spend below it.
@@ -1057,7 +1076,7 @@ marketing:
   asked for less grid demand. For a battery-backed installation the useful
   response is maximum export for the window, regardless of the quoted export
   price, down to
-  `hard_floor_soc` (25% by default). The supplier's reward is not a
+  `min_discharge_percent` (25% by default). The supplier's reward is not a
   price the tariff can see, so it is deliberately not modelled or booked; the
   dashboard says the request is the reason for exporting.
 - **EV Away** (`ev_away`): the EV is expected to be disconnected. These slots

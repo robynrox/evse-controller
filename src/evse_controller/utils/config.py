@@ -1,3 +1,4 @@
+import math
 import yaml
 import sys
 from pathlib import Path
@@ -60,7 +61,8 @@ class Config:
                             'evse': {'device': '', 'channel': None}
                         },
                         'charging': {
-                            'max_charge_percent': 90,
+                            'min_discharge_percent': 25,
+                            'max_charge_percent': 97,
                             'solar_period_max_charge': 80,
                             'startup_mode': 'FREERUN',
                             'startup_state': 'FREERUN'
@@ -81,9 +83,10 @@ class Config:
                                 'bulk_discharge_end_time': '19:00',
                                 'enable_bulk_discharge': True,
                                 'soc_threshold_for_strategy': 50,
-                                'hard_floor_soc': 25,
-                                'buffer_floor_soc': 45,
-                                'bulk_floor_soc': 50,
+                                'buffer_floor_soc': 30,
+                                'buffer_ceiling_soc': 92,
+                                'bulk_floor_soc': 35,
+                                'bulk_ceiling_soc': 87,
                                 'max_export_power_kw': 7.2,
                                 'export_slot_soc_loss_percent': 0,
                                 'non_export_slot_soc_loss_percent': 1.0,
@@ -101,7 +104,17 @@ class Config:
                         'octopus': {
                             'region': 'K',  # Southern Wales (default)
                             'agile_import_product': 'AGILE-24-10-01',
-                        }
+                        },
+                        'planner': {
+                            'soft_soc': {
+                                'enabled': False,
+                                'floor_percent': 50,
+                                'ceiling_percent': 80,
+                                'low_penalty_p_per_percent_per_slot': 0.1,
+                                'high_penalty_p_per_percent_per_slot': 0.1,
+                                'max_penalty_p_per_slot': 3.0,
+                            }
+                        },
                     }
             else:
                 self.CONFIG_FILE = get_config_file()
@@ -562,6 +575,14 @@ class Config:
         except (TypeError, ValueError):
             return default
 
+    @staticmethod
+    def _as_float(value: Any, default: float) -> float:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return default
+        return number if math.isfinite(number) else default
+
     def _get_config_int(self, section: str, key: str, default: int) -> int:
         """Read a whole-number setting, coercing a hand-edited float."""
         return self._as_int(self._get_config_value(section, key, default), default)
@@ -768,8 +789,12 @@ class Config:
     )
 
     MAX_CHARGE_PERCENT = property(
-        lambda self: self._get_config_int("charging", "max_charge_percent", 90),
-        lambda self, value: self._set_config_int("charging", "max_charge_percent", value, 90)
+        lambda self: self._get_config_int(
+            "charging", "max_charge_percent", 97
+        ),
+        lambda self, value: self._set_config_int(
+            "charging", "max_charge_percent", value, 97
+        )
     )
 
     SOLAR_PERIOD_MAX_CHARGE = property(
@@ -1084,15 +1109,52 @@ class Config:
         except (TypeError, ValueError):
             return None
 
-    def _hard_floor_soc(self) -> int:
-        raw = self._ioctgo_soc_setting("hard_floor_soc")
+    @staticmethod
+    def _hardware_min_discharge_percent() -> int:
+        """The hardware discharge floor, used as the default absolute floor."""
+        try:
+            from evse_controller.drivers.evse.hardware_limits import (
+                get_hardware_limits,
+            )
+
+            return int(
+                round(
+                    get_hardware_limits().min_discharge_soc_percent
+                )
+            )
+        except Exception:
+            return 25
+
+    @staticmethod
+    def _hardware_max_charge_percent() -> int:
+        """The hardware charge ceiling, used as the default absolute cap."""
+        try:
+            from evse_controller.drivers.evse.hardware_limits import (
+                get_hardware_limits,
+            )
+
+            return int(
+                round(
+                    get_hardware_limits().max_charge_soc_percent
+                )
+            )
+        except Exception:
+            return 97
+
+    def _min_discharge_percent(self) -> int:
+        raw = self._get_config_value(
+            "charging", "min_discharge_percent", None
+        )
+        if raw is None:
+            # Migration: the old key lived under tariffs.ioctgo.
+            raw = self._ioctgo_soc_setting("hard_floor_soc")
         if raw is None:
             raw = self._ioctgo_soc_setting("absolute_min_soc_percent")
         if raw is None:
-            raw = 25
+            raw = self._hardware_min_discharge_percent()
         return max(
-            25,
-            min(100, int(raw)),
+            self._hardware_min_discharge_percent(),
+            min(100, self._as_int(raw, 25)),
         )
 
     def _buffer_floor_soc(self) -> int:
@@ -1108,15 +1170,21 @@ class Config:
                     "aggressive_soc_lower_limit"
                 )
             if legacy_target is None:
-                legacy_target = 50
-            margin = self._as_int(
-                self._get_config_value(
-                    "tariffs.ioctgo", "house_load_margin_percent", 5
-                ),
-                5,
-            )
-            raw = legacy_target - max(0, margin)
-        return max(self.HARD_FLOOR_SOC, min(100, int(raw)))
+                raw = self.MIN_DISCHARGE_PERCENT + 5
+            else:
+                margin = self._as_int(
+                    self._get_config_value(
+                        "tariffs.ioctgo",
+                        "house_load_margin_percent",
+                        5,
+                    ),
+                    5,
+                )
+                raw = legacy_target - max(0, margin)
+        return max(
+            self.MIN_DISCHARGE_PERCENT,
+            min(self.MAX_CHARGE_PERCENT, self._as_int(raw, 30)),
+        )
 
     def _bulk_floor_soc(self) -> int:
         raw = self._ioctgo_soc_setting("bulk_floor_soc")
@@ -1125,20 +1193,54 @@ class Config:
         if raw is None:
             raw = self._ioctgo_soc_setting("min_agile_discharge_soc")
         if raw is None:
-            raw = 50
-        return max(self.BUFFER_FLOOR_SOC, min(100, int(raw)))
+            raw = self.BUFFER_FLOOR_SOC + 5
+        return max(
+            self.BUFFER_FLOOR_SOC,
+            min(self.MAX_CHARGE_PERCENT, self._as_int(raw, 35)),
+        )
 
-    HARD_FLOOR_SOC = property(
-        _hard_floor_soc,
+    def _bulk_ceiling_soc(self) -> int:
+        raw = self._get_config_value(
+            "tariffs.ioctgo", "bulk_ceiling_soc", None
+        )
+        if raw is None:
+            raw = self._hardware_max_charge_percent() - 10
+        return max(
+            self.BULK_FLOOR_SOC,
+            min(self.MAX_CHARGE_PERCENT, self._as_int(raw, 87)),
+        )
+
+    def _buffer_ceiling_soc(self) -> int:
+        raw = self._get_config_value(
+            "tariffs.ioctgo", "buffer_ceiling_soc", None
+        )
+        if raw is None:
+            raw = self._hardware_max_charge_percent() - 5
+        return max(
+            self.BULK_CEILING_SOC,
+            min(self.MAX_CHARGE_PERCENT, self._as_int(raw, 92)),
+        )
+
+    #: Absolute discharge floor for all discharge and export.  The old
+    #: ``tariffs.ioctgo.hard_floor_soc`` key is still read during migration.
+    MIN_DISCHARGE_PERCENT = property(
+        _min_discharge_percent,
         lambda self, value: self._set_config_int(
-            "tariffs.ioctgo",
-            "hard_floor_soc",
+            "charging",
+            "min_discharge_percent",
             max(
-                25,
+                self._hardware_min_discharge_percent(),
                 min(100, self._as_int(value, 25)),
             ),
             25,
         ),
+    )
+
+    #: Backwards-compatible Python alias.  Configuration is written only
+    #: under ``charging.min_discharge_percent``.
+    HARD_FLOOR_SOC = property(
+        lambda self: self.MIN_DISCHARGE_PERCENT,
+        lambda self, value: setattr(self, "MIN_DISCHARGE_PERCENT", value),
     )
 
     BUFFER_FLOOR_SOC = property(
@@ -1146,8 +1248,11 @@ class Config:
         lambda self, value: self._set_config_int(
             "tariffs.ioctgo",
             "buffer_floor_soc",
-            max(self.HARD_FLOOR_SOC, min(100, self._as_int(value, 45))),
-            self.HARD_FLOOR_SOC,
+            max(
+                self.MIN_DISCHARGE_PERCENT,
+                min(self.MAX_CHARGE_PERCENT, self._as_int(value, 30)),
+            ),
+            self.MIN_DISCHARGE_PERCENT,
         ),
     )
 
@@ -1156,8 +1261,112 @@ class Config:
         lambda self, value: self._set_config_int(
             "tariffs.ioctgo",
             "bulk_floor_soc",
-            max(self.BUFFER_FLOOR_SOC, min(100, self._as_int(value, 50))),
+            max(
+                self.BUFFER_FLOOR_SOC,
+                min(self.MAX_CHARGE_PERCENT, self._as_int(value, 35)),
+            ),
             self.BUFFER_FLOOR_SOC,
+        ),
+    )
+
+    BULK_CEILING_SOC = property(
+        _bulk_ceiling_soc,
+        lambda self, value: self._set_config_int(
+            "tariffs.ioctgo",
+            "bulk_ceiling_soc",
+            max(
+                self.BULK_FLOOR_SOC,
+                min(self.MAX_CHARGE_PERCENT, self._as_int(value, 87)),
+            ),
+            self.BULK_FLOOR_SOC,
+        ),
+    )
+
+    BUFFER_CEILING_SOC = property(
+        _buffer_ceiling_soc,
+        lambda self, value: self._set_config_int(
+            "tariffs.ioctgo",
+            "buffer_ceiling_soc",
+            max(
+                self.BULK_CEILING_SOC,
+                min(self.MAX_CHARGE_PERCENT, self._as_int(value, 92)),
+            ),
+            self.BULK_CEILING_SOC,
+        ),
+    )
+
+    #: Soft SoC comfort band for the DP.  Off by default.  The band is a
+    #: preference, not a constraint; penalties are linear in this version.
+    SOFT_SOC_ENABLED = property(
+        lambda self: bool(
+            self._get_config_value("planner.soft_soc", "enabled", False)
+        ),
+        lambda self, value: self._set_config_value(
+            "planner.soft_soc", "enabled", bool(value)
+        ),
+    )
+
+    SOFT_SOC_FLOOR_PERCENT = property(
+        lambda self: self._get_config_int(
+            "planner.soft_soc", "floor_percent", 50
+        ),
+        lambda self, value: self._set_config_int(
+            "planner.soft_soc", "floor_percent", value, 50
+        ),
+    )
+
+    SOFT_SOC_CEILING_PERCENT = property(
+        lambda self: self._get_config_int(
+            "planner.soft_soc", "ceiling_percent", 80
+        ),
+        lambda self, value: self._set_config_int(
+            "planner.soft_soc", "ceiling_percent", value, 80
+        ),
+    )
+
+    SOFT_SOC_LOW_PENALTY_P_PER_PERCENT_PER_SLOT = property(
+        lambda self: self._as_float(
+            self._get_config_value(
+                "planner.soft_soc",
+                "low_penalty_p_per_percent_per_slot",
+                0.1,
+            ),
+            0.1,
+        ),
+        lambda self, value: self._set_config_value(
+            "planner.soft_soc",
+            "low_penalty_p_per_percent_per_slot",
+            self._as_float(value, 0.1),
+        ),
+    )
+
+    SOFT_SOC_HIGH_PENALTY_P_PER_PERCENT_PER_SLOT = property(
+        lambda self: self._as_float(
+            self._get_config_value(
+                "planner.soft_soc",
+                "high_penalty_p_per_percent_per_slot",
+                0.1,
+            ),
+            0.1,
+        ),
+        lambda self, value: self._set_config_value(
+            "planner.soft_soc",
+            "high_penalty_p_per_percent_per_slot",
+            self._as_float(value, 0.1),
+        ),
+    )
+
+    SOFT_SOC_MAX_PENALTY_P_PER_SLOT = property(
+        lambda self: self._as_float(
+            self._get_config_value(
+                "planner.soft_soc", "max_penalty_p_per_slot", 3.0
+            ),
+            3.0,
+        ),
+        lambda self, value: self._set_config_value(
+            "planner.soft_soc",
+            "max_penalty_p_per_slot",
+            self._as_float(value, 3.0),
         ),
     )
 
@@ -1741,8 +1950,30 @@ class Config:
         if isinstance(container, dict):
             container.pop(key, None)
 
+    def _migrate_legacy_soc_keys(self) -> None:
+        """Move the old hard-floor key to charging.min_discharge_percent.
+
+        The legacy key is never written again.  If both keys are present the
+        new one wins; if only the old one is present it is copied across.
+        """
+        tariffs = self._config_data.get("tariffs")
+        ioctgo = tariffs.get("ioctgo") if isinstance(tariffs, dict) else None
+        legacy = None
+        if isinstance(ioctgo, dict):
+            legacy = ioctgo.get("hard_floor_soc")
+        if legacy is None:
+            return
+        charging = self._config_data.setdefault("charging", {})
+        if not isinstance(charging, dict):
+            charging = {}
+            self._config_data["charging"] = charging
+        if "min_discharge_percent" not in charging:
+            charging["min_discharge_percent"] = self.MIN_DISCHARGE_PERCENT
+        ioctgo.pop("hard_floor_soc", None)
+
     def save(self):
         """Save configuration to YAML file with backup."""
+        self._migrate_legacy_soc_keys()
         config_path = get_config_file()
         backup_path = config_path.with_suffix('.yaml.bak')
 
@@ -1839,6 +2070,7 @@ class Config:
                 'tls_enabled': self.MQTT_TLS_ENABLED
             },
             'charging': {
+                'min_discharge_percent': self.MIN_DISCHARGE_PERCENT,
                 'max_charge_percent': self.MAX_CHARGE_PERCENT,
                 'solar_period_max_charge': self.SOLAR_PERIOD_MAX_CHARGE,
                 'startup_mode': self.STARTUP_MODE
@@ -1854,9 +2086,10 @@ class Config:
                     'bulk_discharge_end_time': self.IOCTGO_BULK_DISCHARGE_END_TIME,
                     'enable_bulk_discharge': self.IOCTGO_ENABLE_BULK_DISCHARGE,
                     'soc_threshold_for_strategy': self.IOCTGO_SOC_THRESHOLD_FOR_STRATEGY,
-                    'hard_floor_soc': self.HARD_FLOOR_SOC,
                     'buffer_floor_soc': self.BUFFER_FLOOR_SOC,
+                    'buffer_ceiling_soc': self.BUFFER_CEILING_SOC,
                     'bulk_floor_soc': self.BULK_FLOOR_SOC,
+                    'bulk_ceiling_soc': self.BULK_CEILING_SOC,
                     'max_export_power_kw': self.MAX_EXPORT_POWER_KW,
                     'export_slot_soc_loss_percent': self.IOCTGO_EXPORT_SLOT_SOC_LOSS_PERCENT,
                     'non_export_slot_soc_loss_percent': self.IOCTGO_NON_EXPORT_SLOT_SOC_LOSS_PERCENT,
@@ -1893,6 +2126,22 @@ class Config:
                 'enabled': self.LOCAL_WEATHER_ENABLED,
                 'ingest_token': self.LOCAL_WEATHER_INGEST_TOKEN,
                 'timezone': self.LOCAL_WEATHER_TIMEZONE,
+            },
+            'planner': {
+                'soft_soc': {
+                    'enabled': self.SOFT_SOC_ENABLED,
+                    'floor_percent': self.SOFT_SOC_FLOOR_PERCENT,
+                    'ceiling_percent': self.SOFT_SOC_CEILING_PERCENT,
+                    'low_penalty_p_per_percent_per_slot': (
+                        self.SOFT_SOC_LOW_PENALTY_P_PER_PERCENT_PER_SLOT
+                    ),
+                    'high_penalty_p_per_percent_per_slot': (
+                        self.SOFT_SOC_HIGH_PENALTY_P_PER_PERCENT_PER_SLOT
+                    ),
+                    'max_penalty_p_per_slot': (
+                        self.SOFT_SOC_MAX_PENALTY_P_PER_SLOT
+                    ),
+                },
             },
             'logging': {
                 'file_level': self.FILE_LOGGING,

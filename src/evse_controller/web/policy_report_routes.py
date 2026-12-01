@@ -532,6 +532,9 @@ def _combine_policies(
         total_cost_p=sum(
             policy.total_cost_p for _s, _p, policy in phases
         ),
+        comfort_cost_p=sum(
+            policy.comfort_cost_p for _s, _p, policy in phases
+        ),
     )
 
 
@@ -860,7 +863,8 @@ def _heatmap(ctx: RunContext, states, view: str) -> str:
                     f"{_fmt_action_current(action.kind, action.current_a, action.current_min_a, action.current_max_a)} · "
                     f"immediate {action.immediate_cost_p:.1f}p · "
                     f"future {action.future_cost_p:.1f}p · "
-                    f"total {action.total_cost_p:.1f}p{margin}{target}"
+                    f"total {action.total_cost_p:.1f}p · "
+                    f"comfort {action.comfort_cost_p:.1f}p{margin}{target}"
                 )
             x = left + column * cell_w
             y = top + row_index * cell_h

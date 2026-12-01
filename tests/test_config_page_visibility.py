@@ -131,10 +131,24 @@ def test_ev_consumption_fields_are_visible(app):
 def test_soc_floors_are_visible_and_populated(app):
     body = _render(app, "iog_agile")
 
-    assert "Battery and SoC floors" in body
-    assert _field_value(body, "hard_floor_soc") == "25"
-    assert _field_value(body, "buffer_floor_soc") == "45"
-    assert _field_value(body, "bulk_floor_soc") == "50"
+    assert "Battery and SoC limits" in body
+    assert _field_value(body, "min_discharge_percent") == "25"
+    assert _field_value(body, "max_charge_percent") == "97"
+    assert _field_value(body, "buffer_floor_soc") == "30"
+    assert _field_value(body, "buffer_ceiling_soc") == "92"
+    assert _field_value(body, "bulk_floor_soc") == "35"
+    assert _field_value(body, "bulk_ceiling_soc") == "87"
+
+
+def test_soft_soc_band_is_only_shown_for_dp_control(app, monkeypatch):
+    monkeypatch.setattr(config, "LEARNING_MODE", "preview")
+    assert 'id="soft_soc_enabled"' not in _render(app, "iog_agile")
+
+    monkeypatch.setattr(config, "LEARNING_MODE", "control_hist")
+    body = _render(app, "iog_agile")
+    assert 'id="soft_soc_enabled"' in body
+    assert 'id="soft_soc_floor_percent"' in body
+    assert 'id="soft_soc_ceiling_percent"' in body
 
 
 def test_legacy_bulk_and_grid_settings_are_gone(app):

@@ -868,7 +868,12 @@ def config_page():
             config.MQTT_CLIENT_ID = request.form.get('mqtt[client_id]', 'wbquasar')
             config.MQTT_TLS_ENABLED = request.form.get('mqtt[tls_enabled]') == "true"
 
-            # Update charging settings
+            # Update charging settings.  Set the absolute floor before the
+            # ceiling so the operational bands clamp in the right order.
+            config.MIN_DISCHARGE_PERCENT = _form_int(
+                request.form.get('charging[min_discharge_percent]'),
+                config.MIN_DISCHARGE_PERCENT,
+            )
             config.MAX_CHARGE_PERCENT = _form_int(
                 request.form.get('charging[max_charge_percent]'),
                 config.MAX_CHARGE_PERCENT,
@@ -954,19 +959,22 @@ def config_page():
             # clamp the effective order to hard <= buffer <= bulk.  Accept the
             # old form field names too so a stale browser tab cannot silently
             # discard the setting.
-            hard_soc = _form_int(
-                request.form.get('tariffs.ioctgo[hard_floor_soc]'),
-                None,
-            )
-            if hard_soc is None:
+            if 'charging[min_discharge_percent]' not in request.form:
+                # Compatibility for an old tab that still submits the
+                # tariffs.ioctgo key.  The new key always wins when present.
                 hard_soc = _form_int(
-                    request.form.get(
-                        'tariffs.ioctgo[absolute_min_soc_percent]'
-                    ),
+                    request.form.get('tariffs.ioctgo[hard_floor_soc]'),
                     None,
                 )
-            if hard_soc is not None:
-                config.HARD_FLOOR_SOC = hard_soc
+                if hard_soc is None:
+                    hard_soc = _form_int(
+                        request.form.get(
+                            'tariffs.ioctgo[absolute_min_soc_percent]'
+                        ),
+                        None,
+                    )
+                if hard_soc is not None:
+                    config.MIN_DISCHARGE_PERCENT = hard_soc
 
             buffer_soc = _form_int(
                 request.form.get('tariffs.ioctgo[buffer_floor_soc]'),
@@ -1002,6 +1010,63 @@ def config_page():
                 )
             if bulk_soc is not None:
                 config.BULK_FLOOR_SOC = bulk_soc
+
+            bulk_ceiling = _form_int(
+                request.form.get('tariffs.ioctgo[bulk_ceiling_soc]'),
+                None,
+            )
+            if bulk_ceiling is not None:
+                config.BULK_CEILING_SOC = bulk_ceiling
+
+            buffer_ceiling = _form_int(
+                request.form.get('tariffs.ioctgo[buffer_ceiling_soc]'),
+                None,
+            )
+            if buffer_ceiling is not None:
+                config.BUFFER_CEILING_SOC = buffer_ceiling
+
+            # Soft goldilocks band (DP-only, off by default).
+            if 'planner.soft_soc[enabled]' in request.form or request.form.get(
+                'planner.soft_soc[floor_percent]'
+            ) is not None:
+                config.SOFT_SOC_ENABLED = (
+                    request.form.get('planner.soft_soc[enabled]') == 'on'
+                )
+                config.SOFT_SOC_FLOOR_PERCENT = _form_int(
+                    request.form.get('planner.soft_soc[floor_percent]'),
+                    config.SOFT_SOC_FLOOR_PERCENT,
+                )
+                config.SOFT_SOC_CEILING_PERCENT = _form_int(
+                    request.form.get('planner.soft_soc[ceiling_percent]'),
+                    config.SOFT_SOC_CEILING_PERCENT,
+                )
+                low = request.form.get(
+                    'planner.soft_soc[low_penalty_p_per_percent_per_slot]'
+                )
+                if low is not None:
+                    config.SOFT_SOC_LOW_PENALTY_P_PER_PERCENT_PER_SLOT = (
+                        _form_float(
+                            low,
+                            config.SOFT_SOC_LOW_PENALTY_P_PER_PERCENT_PER_SLOT,
+                        )
+                    )
+                high = request.form.get(
+                    'planner.soft_soc[high_penalty_p_per_percent_per_slot]'
+                )
+                if high is not None:
+                    config.SOFT_SOC_HIGH_PENALTY_P_PER_PERCENT_PER_SLOT = (
+                        _form_float(
+                            high,
+                            config.SOFT_SOC_HIGH_PENALTY_P_PER_PERCENT_PER_SLOT,
+                        )
+                    )
+                cap = request.form.get(
+                    'planner.soft_soc[max_penalty_p_per_slot]'
+                )
+                if cap is not None:
+                    config.SOFT_SOC_MAX_PENALTY_P_PER_SLOT = _form_float(
+                        cap, config.SOFT_SOC_MAX_PENALTY_P_PER_SLOT
+                    )
 
             # Handle channel configuration for both devices
             devices = ['primary']

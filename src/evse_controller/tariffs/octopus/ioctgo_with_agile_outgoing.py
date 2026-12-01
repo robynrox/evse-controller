@@ -2418,16 +2418,61 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         target_soc_percent: Optional[float] = None,
         discharge_floor_percent: Optional[float] = None,
         max_charge_below_percent: Optional[float] = None,
+        charge_cap_percent: Optional[float] = None,
     ) -> DpPlanner:
         floor = self._normal_discharge_floor()
         if discharge_floor_percent is not None:
             floor = max(floor, float(discharge_floor_percent))
+        if charge_cap_percent is None:
+            if (
+                target_soc_percent is not None
+                or ev_readiness_store.active() is not None
+            ):
+                # A target may need the absolute cap.
+                charge_cap_percent = self.charge_cap_percent()
+            else:
+                # Routine DP charging stays inside the buffer envelope.
+                charge_cap_percent = self.buffer_charge_cap_percent()
+        soft_floor = None
+        soft_ceiling = None
+        low_penalty = 0.0
+        high_penalty = 0.0
+        max_penalty = 0.0
+        if config.SOFT_SOC_ENABLED:
+            soft_floor = max(
+                float(config.BUFFER_FLOOR_SOC),
+                min(
+                    float(config.SOFT_SOC_FLOOR_PERCENT),
+                    float(config.BUFFER_CEILING_SOC),
+                ),
+            )
+            soft_ceiling = min(
+                float(config.BUFFER_CEILING_SOC),
+                max(
+                    float(config.SOFT_SOC_CEILING_PERCENT),
+                    soft_floor + 1.0,
+                ),
+            )
+            low_penalty = (
+                config.SOFT_SOC_LOW_PENALTY_P_PER_PERCENT_PER_SLOT
+            )
+            high_penalty = (
+                config.SOFT_SOC_HIGH_PENALTY_P_PER_PERCENT_PER_SLOT
+            )
+            if (
+                target_soc_percent is not None
+                or ev_readiness_store.active() is not None
+            ):
+                # A target may require charging above the comfort band.  Do
+                # not charge a comfort penalty for doing what it asks.
+                high_penalty = 0.0
+            max_penalty = config.SOFT_SOC_MAX_PENALTY_P_PER_SLOT
         return DpPlanner(
             efficiency_model=self.EFFICIENCY_MODEL,
             capacity_kwh=self.SOC_CAPACITY_KWH,
             soc_step_percent=self.SHADOW_SOC_STEP_PERCENT,
             min_current_a=float(self.MIN_DISCHARGE_CURRENT),
-            charge_cap_percent=self.charge_cap_percent(),
+            charge_cap_percent=float(charge_cap_percent),
             protection_floor_percent=self.hard_floor_soc(),
             discharge_floor_percent=floor,
             target_soc_percent=target_soc_percent,
@@ -2440,6 +2485,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             hybrid_unconditional=(
                 self._hybrid_discharge_mode == "aggressive"
             ),
+            soft_soc_floor_percent=soft_floor,
+            soft_soc_ceiling_percent=soft_ceiling,
+            soft_soc_low_penalty_p_per_percent=low_penalty,
+            soft_soc_high_penalty_p_per_percent=high_penalty,
+            soft_soc_max_penalty_p_per_slot=max_penalty,
         )
 
     @staticmethod
@@ -2590,6 +2640,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             success=result_one.success and result_two.success,
             relaxed=result_one.relaxed or result_two.relaxed,
             message=message,
+            comfort_cost_p=(
+                result_one.comfort_cost_p + result_two.comfort_cost_p
+            ),
         )
         return (
             replace(
@@ -2601,7 +2654,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             info,
         )
 
-    def _plan_input(self, planner_input, target):
+    def _plan_input(
+        self, planner_input, target, *, charge_cap_percent=None
+    ):
         """Plan an input, applying an active readiness target when present."""
         if target is not None:
             planned_input, result, info = self._readiness_plan(
@@ -2609,7 +2664,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             )
             if result is not None:
                 return planned_input, result, info
-        result = self._make_shadow_planner().plan(
+        result = self._make_shadow_planner(
+            charge_cap_percent=charge_cap_percent
+        ).plan(
             planner_input.slots, planner_input.initial_soc
         )
         return planner_input, result, {}
@@ -2794,8 +2851,16 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     planner_input = self._with_follow_gates(
                         planner_input, hybrid_floors=hybrid_floors
                     )
+            dp_charge_cap = (
+                self.charge_cap_percent()
+                if any(
+                    slot.forced == "charge_max"
+                    for slot in planner_input.slots
+                )
+                else None
+            )
             planner_input, result, readiness_info = self._plan_input(
-                planner_input, target
+                planner_input, target, charge_cap_percent=dp_charge_cap
             )
             component_input = self._component_planner_input(planner_input)
             run = self._shadow_run_dict(
@@ -2828,7 +2893,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                         component_input,
                         component_result,
                         component_readiness,
-                    ) = self._plan_input(component_input, target)
+                    ) = self._plan_input(
+                        component_input,
+                        target,
+                        charge_cap_percent=dp_charge_cap,
+                    )
                     component_run = self._shadow_run_dict(
                         now,
                         current_slot,
@@ -2941,6 +3010,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             "relaxed": result.relaxed,
             "final_soc": result.final_soc,
             "total_cost_p": result.total_cost_p,
+            "comfort_cost_p": result.comfort_cost_p,
             "planner": self.shadow_planner_spec(
                 load_fallback_kw=planner_input.load_fallback_kw
             ),
@@ -4103,6 +4173,24 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         ):
             cap = min(cap, config.SOLAR_PERIOD_MAX_CHARGE)
         return cap
+
+    def buffer_charge_cap_percent(
+        self, day_minute: Optional[int] = None
+    ) -> float:
+        """Routine charge ceiling, capped by the absolute charge cap."""
+        return min(
+            self.charge_cap_percent(day_minute),
+            float(config.BUFFER_CEILING_SOC),
+        )
+
+    def bulk_charge_cap_percent(
+        self, day_minute: Optional[int] = None
+    ) -> float:
+        """Planned bulk/priority charge ceiling."""
+        return min(
+            self.charge_cap_percent(day_minute),
+            float(config.BULK_CEILING_SOC),
+        )
 
     def solar_export_round_trip(self, harvest_current_a: float | None = None) -> float:
         """Round trip for solar harvest -> later export.
@@ -9712,7 +9800,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         battery_level = state.battery_level
         current_slot = dayMinute // 30
         target_soc = config.BULK_FLOOR_SOC
-        charge_cap = self.charge_cap_percent()
+        absolute_charge_cap = self.charge_cap_percent()
+        # Routine heuristic charging stays within the buffer envelope.  Free
+        # import sessions use the absolute cap below; planned export recharge
+        # uses the narrower bulk ceiling.
+        charge_cap = self.buffer_charge_cap_percent()
         now = self.get_current_datetime()
 
         # Keep the continuous SoC estimate warm even when the DP is only
@@ -9789,7 +9881,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     self.GRID_CHARGE_REFERENCE_CURRENT
                 ) * 100
             )
-            if battery_level < charge_cap:
+            if battery_level < absolute_charge_cap:
                 self._record_decision(
                     mode=(
                         f"Free energy {session.start:%H:%M}–{session.end:%H:%M}"
@@ -9798,14 +9890,14 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     reason=(
                         f"{session.label} — your supplier is offering free "
                         f"energy; charging at {self.MAX_CHARGE_CURRENT:.0f} A "
-                        f"to the {charge_cap:.0f}% cap"
+                        f"to the {absolute_charge_cap:.0f}% cap"
                     ),
                     soc_percent=battery_level,
                     detail=(
                         f"Import is 0p for {session.start:%H:%M}–"
                         f"{session.end:%H:%M}, so the pack is filled regardless "
                         f"of the normal price comparison. SoC {battery_level}%, "
-                        f"cap {charge_cap:.0f}%, charge efficiency "
+                        f"cap {absolute_charge_cap:.0f}%, charge efficiency "
                         f"{charge_efficiency:.0f}% at "
                         f"{self.GRID_CHARGE_REFERENCE_CURRENT:.0f} A. The "
                         "ledger books this energy at 0p."
@@ -9819,7 +9911,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     charge_activation_w=0,
                     decision_tier="free",
                     import_rate_p=0.0,
-                    charge_cap_percent=charge_cap,
+                    charge_cap_percent=absolute_charge_cap,
                 )
                 return (
                     ControlState.CHARGE,
@@ -9830,22 +9922,22 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             self._record_decision(
                 mode=(
                     f"Free energy {session.start:%H:%M}–{session.end:%H:%M}"
-                    f" · SoC at {charge_cap:.0f}% cap"
+                    f" · SoC at {absolute_charge_cap:.0f}% cap"
                 ),
                 reason=(
                     f"{session.label} — free import, but SoC {battery_level}% "
-                    f"is at the {charge_cap:.0f}% cap"
+                    f"is at the {absolute_charge_cap:.0f}% cap"
                 ),
                 soc_percent=battery_level,
                 detail=(
                     f"Import is 0p for {session.start:%H:%M}–"
                     f"{session.end:%H:%M}, but the pack is already at its "
-                    f"{charge_cap:.0f}% charge cap, so no energy is taken."
+                    f"{absolute_charge_cap:.0f}% charge cap, so no energy is taken."
                 ),
                 current_rate_p=0.0,
                 decision_tier="free",
                 import_rate_p=0.0,
-                charge_cap_percent=charge_cap,
+                charge_cap_percent=absolute_charge_cap,
             )
             return (
                 ControlState.DORMANT,
@@ -9857,7 +9949,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         # OFF-PEAK CHARGING HAS ABSOLUTE PRIORITY (the preset's cheap windows)
         # Charge at max rate regardless of SoC or other states
         if self.is_off_peak(dayMinute):
-            cap = self.charge_cap_percent(dayMinute)
+            cap = self.buffer_charge_cap_percent(dayMinute)
             off_peak_price_p = self._current_import_rate_p(dayMinute)
             charge_efficiency = (
                 self.EFFICIENCY_MODEL.charge_efficiency(
@@ -9950,7 +10042,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         # spread covers the round trip and margin.
         slot_action = self._planned_slot_actions.get(current_slot)
         if slot_action == "charge":
-            if battery_level < charge_cap:
+            recharge_cap = self.bulk_charge_cap_percent()
+            if battery_level < recharge_cap:
                 import_price_p = self._current_import_rate_p(dayMinute)
                 target_rate_p = max(
                     (
@@ -9972,7 +10065,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     detail=(
                         f"The export plan needs more stored energy than the "
                         f"pack currently holds. SoC {battery_level}%, charge "
-                        f"cap {charge_cap:.0f}%, import "
+                        f"cap {recharge_cap:.0f}%, import "
                         f"{import_price_p:.1f}p/kWh, later export up to "
                         f"{target_rate_p:.1f}p/kWh. The spread covers the "
                         "measured round trip and margin."
@@ -9990,7 +10083,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     charge_activation_w=0,
                     decision_tier="export_recharge",
                     import_rate_p=import_price_p,
-                    charge_cap_percent=charge_cap,
+                    charge_cap_percent=recharge_cap,
                 )
                 return (
                     ControlState.CHARGE,
@@ -9999,17 +10092,17 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     "IOCTGO_AGILEOUT Export recharge: CHARGE AT MAX RATE",
                 )
             self._record_decision(
-                mode=f"Idle — SoC at {charge_cap:.0f}% cap",
+                mode=f"Idle — SoC at {recharge_cap:.0f}% cap",
                 reason="export recharge planned, but the pack is at its cap",
                 soc_percent=battery_level,
                 detail=(
                     f"An export recharge slot is planned, but SoC "
-                    f"{battery_level}% is at or above the {charge_cap:.0f}% "
+                    f"{battery_level}% is at or above the {recharge_cap:.0f}% "
                     "charge cap."
                 ),
                 decision_tier="export_recharge",
                 import_rate_p=self._current_import_rate_p(dayMinute),
-                charge_cap_percent=charge_cap,
+                charge_cap_percent=recharge_cap,
             )
             return (
                 ControlState.DORMANT,
@@ -11014,7 +11107,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         # At or above the effective ceiling the pack must not accept charge from
         # any source, including surplus solar.  Outside off-peak/export slots
         # that means a zero charge range rather than the usual 3 A floor.
-        charge_at_cap = battery_level >= self.charge_cap_percent()
+        charge_at_cap = battery_level >= self.buffer_charge_cap_percent()
 
         # Supplier-requested sessions command a single fixed mode, so
         # load-follow ranges must not be configured on top of them.

@@ -67,7 +67,8 @@ DEFAULT_CONFIG = {
         "enabled": False,
     },
     "charging": {
-        "max_charge_percent": 90,
+        "min_discharge_percent": 25,
+        "max_charge_percent": 97,
         "solar_period_max_charge": 80,
         "startup_mode": "FREERUN",
         "startup_state": "FREERUN",
@@ -78,9 +79,20 @@ DEFAULT_CONFIG = {
     },
     "tariffs": {
         "ioctgo": {
-            "hard_floor_soc": 25,
-            "buffer_floor_soc": 45,
-            "bulk_floor_soc": 50,
+            "buffer_floor_soc": 30,
+            "buffer_ceiling_soc": 92,
+            "bulk_floor_soc": 35,
+            "bulk_ceiling_soc": 87,
+        }
+    },
+    "planner": {
+        "soft_soc": {
+            "enabled": False,
+            "floor_percent": 50,
+            "ceiling_percent": 80,
+            "low_penalty_p_per_percent_per_slot": 0.1,
+            "high_penalty_p_per_percent_per_slot": 0.1,
+            "max_penalty_p_per_slot": 3.0,
         }
     },
     "octopus": {

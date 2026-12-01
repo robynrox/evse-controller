@@ -487,34 +487,45 @@
         </section>
 
         <section class="setup-step" data-step="3">
-            <h2>3. Battery and SoC floors</h2>
+            <h2>3. Battery and SoC limits</h2>
             <p>
-                These are the limits the controller must respect. The hard
-                floor protects the pack; the buffer floor is where normal house
-                coverage stops; the bulk floor is where planned exports stop.
+                Reasonable defaults are already in place. You can accept them
+                now and change them later once you have seen how the system
+                behaves.
+            </p>
+            <p>
+                The absolute limits apply to all charging and discharging.
+                The buffer and bulk bands are narrower operational envelopes
+                inside them.
             </p>
             <div class="form-row">
                 <div>
-                    <label for="max_charge_percent">Charge cap (%)</label>
+                    <label for="min_discharge_percent">Absolute discharge floor (%)</label>
+                    <input type="number" id="min_discharge_percent"
+                           name="min_discharge_percent" min="25" max="100"
+                           value="{{ values.min_discharge_percent }}">
+                </div>
+                <div>
+                    <label for="max_charge_percent">Absolute charge cap (%)</label>
                     <input type="number" id="max_charge_percent"
                            name="max_charge_percent" min="1" max="100"
                            value="{{ values.max_charge_percent }}">
-                    <small>The tariff controller also hard-limits the top to 97%.</small>
+                    <small>The Wallbox hardware ceiling is 97%.</small>
                 </div>
+            </div>
+            <div class="form-row">
                 {% for key, label, _attribute in floor_fields %}
                 <div>
                     <label for="{{ key }}">{{ label }} (%)</label>
                     <input type="number" id="{{ key }}" name="{{ key }}"
-                           min="{% if key == 'hard_floor_soc' %}25{% else %}0{% endif %}" max="100"
-                           value="{{ values[key] }}">
+                           min="0" max="100" value="{{ values[key] }}">
                 </div>
                 {% endfor %}
             </div>
             <p><small>
-                Example: hard 25% (protection), buffer 45% (house coverage),
-                bulk 50% (planned export). The hard floor has a 25% minimum.
-                They must be ordered hard ≤ buffer ≤ bulk, and the bulk floor
-                cannot exceed the charge cap.
+                The bands must be ordered: absolute floor ≤ buffer floor ≤
+                bulk floor &lt; bulk ceiling ≤ buffer ceiling ≤ absolute
+                charge cap. The defaults are 25/30/35/87/92/97.
             </small></p>
         </section>
 
@@ -677,21 +688,29 @@
             }
         }
         if (step === 3) {
+            const min = setupNumber('min_discharge_percent');
             const cap = setupNumber('max_charge_percent');
-            const hard = setupNumber('hard_floor_soc');
-            const buffer = setupNumber('buffer_floor_soc');
-            const bulk = setupNumber('bulk_floor_soc');
-            if (![cap, hard, buffer, bulk].every(Number.isFinite)) {
-                return 'Enter the charge cap and all three floors.';
+            const bufferFloor = setupNumber('buffer_floor_soc');
+            const bufferCeiling = setupNumber('buffer_ceiling_soc');
+            const bulkFloor = setupNumber('bulk_floor_soc');
+            const bulkCeiling = setupNumber('bulk_ceiling_soc');
+            const numbers = [
+                min, cap, bufferFloor, bufferCeiling, bulkFloor, bulkCeiling
+            ];
+            if (!numbers.every(Number.isFinite)) {
+                return 'Enter the absolute limits and both SoC bands.';
             }
             if (!(1 <= cap && cap <= 100)) {
-                return 'The charge cap must be between 1 and 100%.';
+                return 'The absolute charge cap must be between 1 and 100%.';
             }
-            if (!(25 <= hard && hard <= buffer && buffer <= bulk && bulk <= 100)) {
-                return 'The floors must be ordered hard ≤ buffer ≤ bulk, with hard at least 25% and bulk at most 100%.';
-            }
-            if (bulk > cap) {
-                return 'The bulk floor cannot be above the charge cap.';
+            if (!(
+                25 <= min && min <= bufferFloor &&
+                bufferFloor <= bulkFloor &&
+                bulkFloor < bulkCeiling &&
+                bulkCeiling <= bufferCeiling &&
+                bufferCeiling <= cap
+            )) {
+                return 'Use the order: absolute floor ≤ buffer floor ≤ bulk floor < bulk ceiling ≤ buffer ceiling ≤ absolute cap.';
             }
         }
         if (step === 4) {
@@ -759,10 +778,10 @@
             const value = setupValue(key);
             add(label, value !== '' ? `${value}p/kWh` : '');
         }
-        add('Charge cap', `${setupValue('max_charge_percent')}%`);
-        add('Hard floor', `${setupValue('hard_floor_soc')}%`);
-        add('Buffer floor', `${setupValue('buffer_floor_soc')}%`);
-        add('Bulk floor', `${setupValue('bulk_floor_soc')}%`);
+        add('Absolute floor', `${setupValue('min_discharge_percent')}%`);
+        add('Absolute cap', `${setupValue('max_charge_percent')}%`);
+        add('Buffer', `${setupValue('buffer_floor_soc')}–${setupValue('buffer_ceiling_soc')}%`);
+        add('Bulk', `${setupValue('bulk_floor_soc')}–${setupValue('bulk_ceiling_soc')}%`);
         const selectedMode = document.querySelector(
             'input[name="control_mode"]:checked'
         );

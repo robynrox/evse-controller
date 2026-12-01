@@ -238,7 +238,7 @@ class TestConfig:
 
         # Test initial values
         assert config.STARTUP_STATE == "FREERUN"
-        assert config.MAX_CHARGE_PERCENT == 90
+        assert config.MAX_CHARGE_PERCENT == 97
         assert config.SOLAR_PERIOD_MAX_CHARGE == 80
 
         # Test setting new values
@@ -340,11 +340,13 @@ class TestConfig:
         assert config_dict["tariffs"]["ioctgo"]["bulk_discharge_end_time"] == "19:00"
         assert config_dict["tariffs"]["ioctgo"]["enable_bulk_discharge"] is True
         assert config_dict["tariffs"]["ioctgo"]["min_profit_margin_p_per_kwh"] == 0.3
-        assert config_dict["tariffs"]["ioctgo"]["hard_floor_soc"] == 25
-        assert config_dict["tariffs"]["ioctgo"]["buffer_floor_soc"] == 45
-        assert config_dict["tariffs"]["ioctgo"]["bulk_floor_soc"] == 50
+        assert config_dict["charging"]["min_discharge_percent"] == 25
+        assert config_dict["tariffs"]["ioctgo"]["buffer_floor_soc"] == 30
+        assert config_dict["tariffs"]["ioctgo"]["buffer_ceiling_soc"] == 92
+        assert config_dict["tariffs"]["ioctgo"]["bulk_floor_soc"] == 35
+        assert config_dict["tariffs"]["ioctgo"]["bulk_ceiling_soc"] == 87
         assert (
-            config_dict["tariffs"]["ioctgo"]["hard_floor_soc"]
+            config_dict["charging"]["min_discharge_percent"]
             <= config_dict["tariffs"]["ioctgo"]["buffer_floor_soc"]
             <= config_dict["tariffs"]["ioctgo"]["bulk_floor_soc"]
         )
@@ -1117,6 +1119,89 @@ class TestExplicitSocFloors:
 
         assert config.BUFFER_FLOOR_SOC == 60
         assert config.BULK_FLOOR_SOC == 60
+
+    def test_charging_min_discharge_wins_over_the_legacy_key(self):
+        config = self._config()
+        config._config_data.setdefault("charging", {})[
+            "min_discharge_percent"
+        ] = 55
+        config._config_data.setdefault("tariffs", {})["ioctgo"] = {
+            "hard_floor_soc": 40,
+        }
+
+        assert config.MIN_DISCHARGE_PERCENT == 55
+
+    def test_save_moves_the_legacy_floor_to_charging(self, tmp_path):
+        config = self._config()
+        config._config_data.pop("charging", None)
+        config._config_data.setdefault("tariffs", {})["ioctgo"] = {
+            "hard_floor_soc": 40,
+        }
+        target = tmp_path / "config.yaml"
+
+        with patch(
+            "evse_controller.utils.config.get_config_file",
+            return_value=target,
+        ):
+            config.save()
+
+        saved = yaml.safe_load(target.read_text())
+        assert saved["charging"]["min_discharge_percent"] == 40
+        assert "hard_floor_soc" not in saved["tariffs"]["ioctgo"]
+
+    def test_save_drops_the_legacy_key_when_both_exist(self, tmp_path):
+        config = self._config()
+        config._config_data.setdefault("charging", {})[
+            "min_discharge_percent"
+        ] = 55
+        config._config_data.setdefault("tariffs", {})["ioctgo"] = {
+            "hard_floor_soc": 40,
+        }
+        target = tmp_path / "config.yaml"
+
+        with patch(
+            "evse_controller.utils.config.get_config_file",
+            return_value=target,
+        ):
+            config.save()
+
+        saved = yaml.safe_load(target.read_text())
+        assert saved["charging"]["min_discharge_percent"] == 55
+        assert "hard_floor_soc" not in saved["tariffs"]["ioctgo"]
+
+    def test_default_ceilings_follow_the_hardware_maximum(self):
+        config = self._config()
+
+        assert config.BUFFER_FLOOR_SOC == 30
+        assert config.BULK_FLOOR_SOC == 35
+        assert config.BULK_CEILING_SOC == 87
+        assert config.BUFFER_CEILING_SOC == 92
+
+    def test_lowering_the_cap_clamps_the_ceilings(self):
+        config = self._config()
+
+        config.MAX_CHARGE_PERCENT = 90
+
+        assert config.BUFFER_CEILING_SOC == 90
+        assert config.BULK_CEILING_SOC == 87
+
+    def test_soft_soc_defaults_are_off_and_linear(self):
+        config = self._config()
+
+        assert config.SOFT_SOC_ENABLED is False
+        assert config.SOFT_SOC_FLOOR_PERCENT == 50
+        assert config.SOFT_SOC_CEILING_PERCENT == 80
+        assert (
+            config.SOFT_SOC_LOW_PENALTY_P_PER_PERCENT_PER_SLOT == 0.1
+        )
+        assert (
+            config.SOFT_SOC_HIGH_PENALTY_P_PER_PERCENT_PER_SLOT == 0.1
+        )
+        assert config.SOFT_SOC_MAX_PENALTY_P_PER_SLOT == 3.0
+        soft = config.as_dict()["planner"]["soft_soc"]
+        assert soft["enabled"] is False
+        assert soft["floor_percent"] == 50
+        assert soft["ceiling_percent"] == 80
 
 
 class TestWeatherConfig:
