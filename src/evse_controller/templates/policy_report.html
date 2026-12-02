@@ -259,8 +259,11 @@
             from a recorded <strong>Learning mode preview</strong> run.
             Learning mode uses dynamic programming (DP). The black line is the
             run's own planned path; the dashed orange line is the SoC estimate
-            that actually happened. Hover a cell for its action, cost and
-            decision margin.
+            that actually happened. Each heatmap cell is the best action from
+            that starting SoC, which can differ from the action taken along the
+            recorded path. The decision-path table below lists the recorded
+            plan directly. Hover a cell for its action, cost and decision
+            margin.
         </p>
     </div>
 
@@ -465,6 +468,61 @@
                 <div class="value">{{ context.slots|length }} × {{ (context.cap - context.floor) / step + 1 }}</div>
                 <div class="note">slots × displayed SoC rows</div>
             </div>
+        </div>
+
+        <h2>Decision path</h2>
+        <p style="font-size:12px;color:#555;margin:0 0 10px;">
+            The recorded plan slot by slot. <strong>Net value</strong> is the
+            negative of the DP slot cost: positive means the slot earns or
+            saves money, negative means it costs money. The comfort column is
+            the soft-band deduction for the end-of-slot SoC; it is zero when
+            the band is off or the slot is a forced/session slot.
+        </p>
+        <div class="table-wrap">
+            <table class="detail">
+                <thead>
+                    <tr>
+                        <th>Slot</th>
+                        <th>SoC start</th>
+                        <th>DP decision</th>
+                        <th>Current</th>
+                        <th>SoC end</th>
+                        <th>Import</th>
+                        <th>Export</th>
+                        <th>House load</th>
+                        <th>Net value</th>
+                        <th>Comfort</th>
+                        <th>Context</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for row in path_rows %}
+                    <tr>
+                        <td>{{ row.start.strftime('%d %b %H:%M') }}</td>
+                        <td>{{ fmt_pct(row.soc_before) }}</td>
+                        <td class="action-{{ row.kind }}">
+                            {{ mode_label(row.kind) }}
+                        </td>
+                        <td>
+                            {{ fmt_action_current(row.kind, row.current_a, row.current_min_a, row.current_max_a) }}
+                        </td>
+                        <td>{{ fmt_pct(row.soc_after) }}</td>
+                        <td>{{ '%.2f'|format(row.import_p) }}p</td>
+                        <td>{{ '%.2f'|format(row.export_p) }}p</td>
+                        <td>{{ '%.2f'|format(row.load_kw) }} kW</td>
+                        <td>{{ fmt_pence(row.value_p) }}</td>
+                        <td>{{ fmt_pence(row.comfort_p) }}</td>
+                        <td>
+                            {% if row.forced %}
+                                forced {{ row.forced }}
+                            {% elif row.session %}
+                                {{ row.session }}
+                            {% else %}—{% endif %}
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
         </div>
 
         <h2>Policy surface</h2>

@@ -2786,6 +2786,18 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             else:
                 planner["target_soc_percent"] = float(target)
 
+    def _planned_charge_cap(
+        self, target, slots
+    ) -> float:
+        """The charge cap the DP plan should use and record."""
+        if (
+            target is not None
+            or ev_readiness_store.active() is not None
+            or any(slot.forced == "charge_max" for slot in slots)
+        ):
+            return self.charge_cap_percent()
+        return self.buffer_charge_cap_percent()
+
     def _shadow_plan(self, state, current_slot: int, now) -> None:
         """Run the DP as an observer and record its plan.  Never actuate it."""
         if not self._shadow_enabled:
@@ -2885,6 +2897,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             planner_input, result, readiness_info = self._plan_input(
                 planner_input, target, charge_cap_percent=dp_charge_cap
             )
+            recorded_cap = self._planned_charge_cap(
+                target, planner_input.slots
+            )
             component_input = self._component_planner_input(planner_input)
             run = self._shadow_run_dict(
                 now,
@@ -2892,6 +2907,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 battery,
                 planner_input,
                 result,
+                charge_cap_percent=recorded_cap,
             )
             run["solver_mode"] = (
                 "control_hist"
@@ -2927,6 +2943,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                         battery,
                         component_input,
                         component_result,
+                        charge_cap_percent=recorded_cap,
                     )
                     component_run["solver_mode"] = (
                         "control_comp"
@@ -2962,14 +2979,21 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             warning(f"IOCTGO_AGILEOUT: Shadow DP plan failed: {exc}")
 
     def shadow_planner_spec(
-        self, *, load_fallback_kw: Optional[float] = None
+        self,
+        *,
+        load_fallback_kw: Optional[float] = None,
+        charge_cap_percent: Optional[float] = None,
     ) -> dict:
         """Current planner parameters, for replay and backtest jobs."""
         return {
             "capacity_kwh": self.SOC_CAPACITY_KWH,
             "soc_step_percent": self.SHADOW_SOC_STEP_PERCENT,
             "min_current_a": float(self.MIN_DISCHARGE_CURRENT),
-            "charge_cap_percent": self.charge_cap_percent(),
+            "charge_cap_percent": (
+                self.buffer_charge_cap_percent()
+                if charge_cap_percent is None
+                else float(charge_cap_percent)
+            ),
             "protection_floor_percent": self.hard_floor_soc(),
             "target_soc_percent": None,
             "terminal_energy_value_p_per_kwh": (
@@ -2997,6 +3021,36 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             "hybrid_unconditional": (
                 self._hybrid_discharge_mode == "aggressive"
             ),
+            "soft_soc_enabled": bool(config.SOFT_SOC_ENABLED),
+            "soft_soc_floor_percent": (
+                float(config.SOFT_SOC_FLOOR_PERCENT)
+                if config.SOFT_SOC_ENABLED
+                else None
+            ),
+            "soft_soc_ceiling_percent": (
+                float(config.SOFT_SOC_CEILING_PERCENT)
+                if config.SOFT_SOC_ENABLED
+                else None
+            ),
+            "soft_soc_low_penalty_p_per_percent": (
+                float(
+                    config.SOFT_SOC_LOW_PENALTY_P_PER_PERCENT_PER_SLOT
+                )
+                if config.SOFT_SOC_ENABLED
+                else 0.0
+            ),
+            "soft_soc_high_penalty_p_per_percent": (
+                float(
+                    config.SOFT_SOC_HIGH_PENALTY_P_PER_PERCENT_PER_SLOT
+                )
+                if config.SOFT_SOC_ENABLED
+                else 0.0
+            ),
+            "soft_soc_max_penalty_p_per_slot": (
+                float(config.SOFT_SOC_MAX_PENALTY_P_PER_SLOT)
+                if config.SOFT_SOC_ENABLED
+                else 0.0
+            ),
             "efficiency_model": self.EFFICIENCY_MODEL.as_dict(),
         }
 
@@ -3007,6 +3061,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         reported_soc: float,
         planner_input,
         result,
+        *,
+        charge_cap_percent: Optional[float] = None,
     ) -> dict:
         return {
             "ts": now.isoformat(),
@@ -3035,7 +3091,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             "total_cost_p": result.total_cost_p,
             "comfort_cost_p": result.comfort_cost_p,
             "planner": self.shadow_planner_spec(
-                load_fallback_kw=planner_input.load_fallback_kw
+                load_fallback_kw=planner_input.load_fallback_kw,
+                charge_cap_percent=charge_cap_percent,
             ),
             "actions": [
                 {

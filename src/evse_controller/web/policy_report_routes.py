@@ -257,6 +257,21 @@ def _build_context(run: dict) -> RunContext:
     max_charge_below = _number(
         params.get("max_charge_below_percent")
     )
+    soft_floor = _number(params.get("soft_soc_floor_percent"))
+    soft_ceiling = _number(params.get("soft_soc_ceiling_percent"))
+    soft_low = _number(
+        params.get("soft_soc_low_penalty_p_per_percent"), 0.0
+    ) or 0.0
+    soft_high = _number(
+        params.get("soft_soc_high_penalty_p_per_percent"), 0.0
+    ) or 0.0
+    soft_max = _number(
+        params.get("soft_soc_max_penalty_p_per_slot"), 0.0
+    ) or 0.0
+    if target is not None:
+        # The live plan disables the high-side comfort penalty while a
+        # readiness target is active.
+        soft_high = 0.0
 
     efficiency_payload = params.get("efficiency_model")
     if isinstance(efficiency_payload, dict):
@@ -366,6 +381,11 @@ def _build_context(run: dict) -> RunContext:
             hybrid_unconditional=bool(
                 params.get("hybrid_unconditional", False)
             ),
+            soft_soc_floor_percent=soft_floor,
+            soft_soc_ceiling_percent=soft_ceiling,
+            soft_soc_low_penalty_p_per_percent=soft_low,
+            soft_soc_high_penalty_p_per_percent=soft_high,
+            soft_soc_max_penalty_p_per_slot=soft_max,
         )
 
     initial_soc = _number(
@@ -604,6 +624,82 @@ def _run_action_slot_index(ctx: RunContext, action: dict) -> int:
     except (TypeError, ValueError):
         absolute = 0
     return _slot_index_for_absolute(ctx, absolute)
+
+
+def _path_rows(ctx: RunContext) -> list[dict]:
+    """One row per slot in the recorded plan, with decision and value."""
+    rows: list[dict] = []
+    recorded = ctx.run.get("actions") or []
+    if recorded:
+        for action in recorded:
+            index = _run_action_slot_index(ctx, action)
+            if index >= len(ctx.slots):
+                continue
+            slot = ctx.slots[index]
+            soc_after = _number(
+                action.get("soc_after"),
+                _number(action.get("soc_before"), 0.0),
+            )
+            cost = _number(action.get("cost_p"), 0.0)
+            state = ctx.planner._clamp_state(
+                int(round(soc_after / ctx.step))
+            )
+            rows.append(
+                {
+                    "start": slot.start,
+                    "slot": slot.slot,
+                    "soc_before": _number(action.get("soc_before"), 0.0),
+                    "soc_after": soc_after,
+                    "kind": action.get("kind") or "idle",
+                    "current_a": _number(action.get("current_a"), 0.0),
+                    "current_min_a": _number(
+                        action.get("current_min_a")
+                    ),
+                    "current_max_a": _number(
+                        action.get("current_max_a")
+                    ),
+                    "import_p": slot.import_p,
+                    "export_p": slot.export_p,
+                    "load_kw": slot.load_kw,
+                    "cost_p": cost,
+                    "value_p": -cost,
+                    "comfort_p": ctx.planner._soft_soc_penalty(
+                        state, slot
+                    ),
+                    "session": slot.session,
+                    "forced": slot.forced,
+                }
+            )
+        return rows
+
+    for action in ctx.policy.actions:
+        index = _slot_index_for_action(ctx, action)
+        if index >= len(ctx.slots):
+            continue
+        slot = ctx.slots[index]
+        rows.append(
+            {
+                "start": action.start,
+                "slot": action.slot,
+                "soc_before": action.soc_before,
+                "soc_after": action.soc_after,
+                "kind": action.kind,
+                "current_a": action.current_a,
+                "current_min_a": action.current_min_a,
+                "current_max_a": action.current_max_a,
+                "import_p": slot.import_p,
+                "export_p": slot.export_p,
+                "load_kw": slot.load_kw,
+                "cost_p": action.cost_p,
+                "value_p": -action.cost_p,
+                "comfort_p": ctx.planner._soft_soc_penalty(
+                    int(round(action.soc_after / ctx.step)), slot
+                ),
+                "session": slot.session,
+                "forced": slot.forced,
+            }
+        )
+    return rows
 
 
 def _selected_slot(ctx: RunContext, requested: Optional[str]) -> int:
@@ -1314,6 +1410,7 @@ def _render(history: PlannerHistory):
             heatmap="",
             bands=[],
             options=[],
+            path_rows=[],
             follow_notes=[],
             hedge_note="",
             selected_slot=None,
@@ -1350,6 +1447,7 @@ def _render(history: PlannerHistory):
             heatmap="",
             bands=[],
             options=[],
+            path_rows=[],
             follow_notes=[],
             hedge_note="",
             selected_slot=None,
@@ -1404,6 +1502,7 @@ def _render(history: PlannerHistory):
         heatmap=_heatmap(ctx, states, view),
         bands=bands,
         options=options,
+        path_rows=_path_rows(ctx),
         follow_notes=follow_notes,
         hedge_note=_hedge_note(ctx.slots[slot_index]),
         selected_slot=ctx.slots[slot_index],

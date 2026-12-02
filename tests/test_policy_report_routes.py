@@ -15,6 +15,7 @@ from evse_controller.web.policy_report_routes import (
     _fmt_action_current,
     _fmt_gate,
     _hedge_note,
+    _path_rows,
     _sample_lookup,
     register_policy_report_routes,
 )
@@ -27,6 +28,21 @@ TEMPLATES = (
     / "evse_controller"
     / "templates"
 )
+
+
+def test_path_rows_include_soc_decision_prices_and_value():
+    ctx = _build_context(_run())
+
+    rows = _path_rows(ctx)
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["soc_before"] == 55.0
+    assert row["kind"] == "idle"
+    assert row["import_p"] == 10.0
+    assert row["export_p"] == 0.0
+    assert row["value_p"] == 0.0
+    assert row["comfort_p"] == 0.0
 
 
 def test_sample_lookup_does_not_collide_across_midnight():
