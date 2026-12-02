@@ -5,10 +5,12 @@ from datetime import date, timedelta
 import pytest
 
 from evse_controller.planner.backtest import (
+    SlotOutcome,
     backtest_days,
     day_backtest_to_dict,
     first_run,
     simulate_run,
+    soft_band_excursions,
     summarise,
 )
 
@@ -100,6 +102,49 @@ def test_replays_house_load_and_frozen_prices():
     assert result.actual_cost_gbp == pytest.approx(0.30)
     assert result.delta_gbp == pytest.approx(-0.10)
     assert result.end_soc == pytest.approx(61.0)
+
+
+def _slot_outcome(slot, soc_after):
+    return SlotOutcome(
+        slot=slot,
+        planned_kind="idle",
+        planned_ac_kw=0.0,
+        actual_kind=None,
+        house_kw=0.0,
+        dp_import_kwh=0.0,
+        dp_export_kwh=0.0,
+        dp_cost_gbp=0.0,
+        actual_cost_gbp=0.0,
+        planned_soc=soc_after,
+        planned_soc_after=soc_after,
+        estimated_soc=None,
+    )
+
+
+def test_soft_band_excursions_count_time_and_runs_outside():
+    rows = [
+        _slot_outcome(0, 40.0),
+        _slot_outcome(1, 34.0),
+        _slot_outcome(2, 33.0),
+        _slot_outcome(3, 45.0),
+        _slot_outcome(4, 82.0),
+        _slot_outcome(5, 88.0),
+        _slot_outcome(6, 90.0),
+        _slot_outcome(7, 87.0),
+    ]
+
+    result = soft_band_excursions(rows, 35.0, 87.0)
+
+    assert result.slots == 8
+    assert result.slots_below == 2
+    assert result.slots_above == 2
+    assert result.slots_outside == 4
+    assert result.share_outside == pytest.approx(4 / 8)
+    assert result.max_low_excursion_pp == pytest.approx(2.0)
+    assert result.max_high_excursion_pp == pytest.approx(3.0)
+    assert result.max_excursion_pp == pytest.approx(3.0)
+    assert result.longest_run_slots == 2
+    assert result.excursion_pp_slots == pytest.approx(7.0)
 
 
 def test_comfort_cost_is_carried_into_the_backtest():

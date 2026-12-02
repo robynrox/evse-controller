@@ -129,7 +129,15 @@ Always read the grid result together with the comfort cost. The backtest's
 grid improvement does not include the soft-band penalty, so a stronger penalty
 can appear cheaper simply because it trades comfort for a different dispatch.
 The backtest page now reports the re-solved plan's comfort cost and a
-comfort-adjusted improvement.
+comfort-adjusted improvement. It also reports the planned share of slots
+outside the band, the maximum low/high excursion, and the longest consecutive
+run outside. Those are the direct measures of whether the band actually keeps
+the plan from lingering at the extremes.
+
+A reasonable first live trial is a 35-87 band at 0.1p with the existing 30-92
+hard envelope. That gives only 5pp of paid excursion on each side, so it is a
+mild preference rather than a wall; the 3p cap cannot bind unless the plan
+goes 30pp outside the band.
 
 ### First-plan result, 2 Dec 2026
 

@@ -422,6 +422,21 @@ def test_job_ab_view_shows_heuristic_and_vehicle_columns(
                         "paired_days": 1,
                     },
                     "improvement_gbp": 0.20,
+                    "soft_band": {
+                        "floor_percent": 35.0,
+                        "ceiling_percent": 87.0,
+                        "days": 1,
+                        "slots": 48,
+                        "slots_below": 2,
+                        "slots_above": 1,
+                        "slots_outside": 3,
+                        "share_outside": 3 / 48,
+                        "max_low_excursion_pp": 2.0,
+                        "max_high_excursion_pp": 1.0,
+                        "max_excursion_pp": 2.0,
+                        "longest_run_slots": 2,
+                        "mean_longest_run_slots": 2.0,
+                    },
                     "days_skipped": 0,
                 },
             }
@@ -434,6 +449,13 @@ def test_job_ab_view_shows_heuristic_and_vehicle_columns(
                 "baseline": {
                     "dp_cost_gbp": 1.0,
                     "delta_gbp": 0.20,
+                },
+                "soft_band": {
+                    "slots": 48,
+                    "slots_outside": 3,
+                    "share_outside": 3 / 48,
+                    "max_excursion_pp": 2.0,
+                    "longest_run_slots": 2,
                 },
                 "resolved": {
                     "dp_cost_gbp": 0.8,
@@ -460,6 +482,9 @@ def test_job_ab_view_shows_heuristic_and_vehicle_columns(
     assert "SoC-adjusted improvement" in body
     assert "Comfort cost" in body
     assert "Comfort-adjusted improvement" in body
+    assert "Planned time outside soft band" in body
+    assert "Maximum soft-band excursion" in body
+    assert "Longest run outside soft band" in body
     assert "Mean planned SoC Δ" in body
     assert "Planned end SoC" in body
     assert "Plan in force" in body

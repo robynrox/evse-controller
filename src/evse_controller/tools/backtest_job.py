@@ -29,6 +29,7 @@ from evse_controller.planner.backtest import (
     day_backtest_to_dict,
     first_run,
     simulate_run,
+    soft_band_excursions,
     summarise,
 )
 from evse_controller.planner.dp import DpPlanner
@@ -230,6 +231,67 @@ def _terminal_value_adjustment(
     }
 
 
+def _soft_band_day(result, planner_params: dict) -> Optional[dict]:
+    """Excursion metrics for one planned SoC path, if a band is recorded."""
+    floor = planner_params.get("soft_soc_floor_percent")
+    ceiling = planner_params.get("soft_soc_ceiling_percent")
+    if floor is None or ceiling is None:
+        return None
+    try:
+        floor = float(floor)
+        ceiling = float(ceiling)
+    except (TypeError, ValueError):
+        return None
+    if floor >= ceiling:
+        return None
+    return soft_band_excursions(
+        result.rows, floor, ceiling
+    ).as_dict()
+
+
+def _soft_band_summary(resolved: list, planner_params: dict) -> Optional[dict]:
+    """Aggregate the per-day soft-band excursions for a job summary."""
+    days = [
+        metrics
+        for result in resolved
+        if (metrics := _soft_band_day(result, planner_params)) is not None
+    ]
+    if not days:
+        return None
+    slots = sum(item["slots"] for item in days)
+    outside = sum(item["slots_outside"] for item in days)
+    return {
+        "floor_percent": float(planner_params["soft_soc_floor_percent"]),
+        "ceiling_percent": float(
+            planner_params["soft_soc_ceiling_percent"]
+        ),
+        "days": len(days),
+        "slots": slots,
+        "slots_below": sum(item["slots_below"] for item in days),
+        "slots_above": sum(item["slots_above"] for item in days),
+        "slots_outside": outside,
+        "share_outside": outside / slots if slots else None,
+        "max_low_excursion_pp": max(
+            item["max_low_excursion_pp"] for item in days
+        ),
+        "max_high_excursion_pp": max(
+            item["max_high_excursion_pp"] for item in days
+        ),
+        "max_excursion_pp": max(
+            item["max_excursion_pp"] for item in days
+        ),
+        "longest_run_slots": max(
+            item["longest_run_slots"] for item in days
+        ),
+        "mean_longest_run_slots": (
+            sum(item["longest_run_slots"] for item in days) / len(days)
+        ),
+        "excursion_pp_slots": sum(
+            item["excursion_pp_slots"] for item in days
+        ),
+    }
+
+
 def _summary(
     baseline: list,
     resolved: list,
@@ -266,6 +328,9 @@ def _summary(
             None
             if improvement is None or comfort_gbp is None
             else improvement - comfort_gbp
+        ),
+        "soft_band": _soft_band_summary(
+            resolved, planner_params or {}
         ),
         "terminal_value_gbp": terminal.get("terminal_value_gbp"),
         "improvement_after_terminal_gbp": terminal.get(
@@ -483,6 +548,9 @@ def run_job(job_dir: Path) -> int:
                         improvement_after_terminal_gbp
                     ),
                     "resolved_comfort_gbp": resolved.comfort_cost_gbp,
+                    "soft_band": _soft_band_day(
+                        resolved, planner_params
+                    ),
                     "improvement_after_comfort_gbp": (
                         None
                         if resolved.dp_cost_gbp is None

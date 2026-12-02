@@ -434,6 +434,36 @@
             <div class="value">{{ fmt_money(job_summary.get('improvement_after_comfort_gbp')) }}</div>
             <div class="note">grid improvement minus the re-solved plan's comfort cost</div>
         </div>
+        {% set band = job_summary.get('soft_band') %}
+        {% if band %}
+        <div class="card">
+            <div class="label">Planned time outside soft band</div>
+            <div class="value">{{ fmt_pct(band.get('share_outside')) }}</div>
+            <div class="note">
+                {{ band.get('slots_outside', 0) }} of {{ band.get('slots', 0) }}
+                slots · {{ band.get('slots_below', 0) }} below
+                {{ band.get('floor_percent')|round(0)|int }}%,
+                {{ band.get('slots_above', 0) }} above
+                {{ band.get('ceiling_percent')|round(0)|int }}%
+            </div>
+        </div>
+        <div class="card">
+            <div class="label">Maximum soft-band excursion</div>
+            <div class="value">{{ '%.1f'|format(band.get('max_excursion_pp', 0.0)) }}pp</div>
+            <div class="note">
+                {{ '%.1f'|format(band.get('max_low_excursion_pp', 0.0)) }}pp below ·
+                {{ '%.1f'|format(band.get('max_high_excursion_pp', 0.0)) }}pp above
+            </div>
+        </div>
+        <div class="card">
+            <div class="label">Longest run outside soft band</div>
+            <div class="value">{{ band.get('longest_run_slots', 0) }} slots</div>
+            <div class="note">
+                average longest run {{ '%.1f'|format(band.get('mean_longest_run_slots', 0.0)) }}
+                · one slot is 30 minutes
+            </div>
+        </div>
+        {% endif %}
         <div class="card">
             <div class="label">Mean planned SoC Δ</div>
             <div class="value">{{ fmt_pp(job_summary.get('soc_delta_pp')) }}</div>
@@ -482,6 +512,9 @@
                     <th>SoC-adjusted gain</th>
                     <th>Comfort</th>
                     <th>Comfort-adjusted gain</th>
+                    <th>Outside band</th>
+                    <th>Max excursion</th>
+                    <th>Longest run</th>
                     <th>Baseline delta</th>
                     <th>Re-solved delta</th>
                     <th>Vehicle</th>
@@ -492,6 +525,7 @@
                 {% for item in job_days %}
                 {% set baseline = item.get('baseline', {}) %}
                 {% set resolved = item.get('resolved', {}) %}
+                {% set band = item.get('soft_band') %}
                 <tr>
                     <td>{{ item.get('day') }}</td>
                     <td>{{ fmt_money(baseline.get('dp_cost_gbp')) }}</td>
@@ -511,6 +545,22 @@
                     <td>{{ fmt_money(item.get('improvement_after_terminal_gbp')) }}</td>
                     <td>{{ fmt_money(item.get('resolved_comfort_gbp')) }}</td>
                     <td>{{ fmt_money(item.get('improvement_after_comfort_gbp')) }}</td>
+                    <td>
+                        {% if band and band.get('share_outside') is not none %}
+                            {{ fmt_pct(band.get('share_outside')) }}
+                            ({{ band.get('slots_outside') }})
+                        {% else %}—{% endif %}
+                    </td>
+                    <td>
+                        {% if band %}
+                            {{ '%.1f'|format(band.get('max_excursion_pp')) }}pp
+                        {% else %}—{% endif %}
+                    </td>
+                    <td>
+                        {% if band %}
+                            {{ band.get('longest_run_slots') }}
+                        {% else %}—{% endif %}
+                    </td>
                     <td>{{ fmt_money(baseline.get('delta_gbp')) }}</td>
                     <td>{{ fmt_money(resolved.get('delta_gbp')) }}</td>
                     <td title="Away slots: {{ item.get('disconnected_slots', [])|join(', ') }}">

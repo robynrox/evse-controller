@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta
-from typing import Optional
+from typing import Optional, Sequence
 
 from evse_controller.daily_report import daily_log
 from evse_controller.planner.history import planner_history
@@ -92,6 +92,7 @@ class SlotOutcome:
     dp_cost_gbp: Optional[float]
     actual_cost_gbp: Optional[float]
     planned_soc: Optional[float]
+    planned_soc_after: Optional[float]
     estimated_soc: Optional[float]
 
 
@@ -140,6 +141,106 @@ class DayBacktest:
         if self.action_slots == 0:
             return None
         return self.action_matches / self.action_slots
+
+
+@dataclass(frozen=True)
+class SoftBandExcursions:
+    """How far a planned SoC path goes outside a soft band."""
+
+    slots: int
+    slots_below: int
+    slots_above: int
+    max_low_excursion_pp: float
+    max_high_excursion_pp: float
+    longest_run_slots: int
+    excursion_pp_slots: float
+
+    @property
+    def slots_outside(self) -> int:
+        return self.slots_below + self.slots_above
+
+    @property
+    def share_outside(self) -> Optional[float]:
+        if self.slots == 0:
+            return None
+        return self.slots_outside / self.slots
+
+    @property
+    def max_excursion_pp(self) -> float:
+        return max(self.max_low_excursion_pp, self.max_high_excursion_pp)
+
+    def as_dict(self) -> dict:
+        return {
+            "slots": self.slots,
+            "slots_below": self.slots_below,
+            "slots_above": self.slots_above,
+            "slots_outside": self.slots_outside,
+            "share_outside": self.share_outside,
+            "max_low_excursion_pp": self.max_low_excursion_pp,
+            "max_high_excursion_pp": self.max_high_excursion_pp,
+            "max_excursion_pp": self.max_excursion_pp,
+            "longest_run_slots": self.longest_run_slots,
+            "excursion_pp_slots": self.excursion_pp_slots,
+        }
+
+
+def soft_band_excursions(
+    rows: Sequence[SlotOutcome],
+    floor_percent: float,
+    ceiling_percent: float,
+) -> SoftBandExcursions:
+    """Measure planned end-of-slot SoC outside the soft band.
+
+    A slot counts once if its end SoC is below the floor or above the
+    ceiling.  Runs are consecutive planned slots; a missing action or a gap
+    in slot numbers breaks the run.
+    """
+    slots = 0
+    below = 0
+    above = 0
+    max_low = 0.0
+    max_high = 0.0
+    longest = 0
+    current_run = 0
+    excursion_pp_slots = 0.0
+    previous_slot: Optional[int] = None
+
+    for row in rows:
+        soc = row.planned_soc_after
+        if soc is None:
+            current_run = 0
+            previous_slot = None
+            continue
+        slots += 1
+        contiguous = (
+            previous_slot is not None and row.slot == previous_slot + 1
+        )
+        previous_slot = row.slot
+        if soc < floor_percent:
+            distance = floor_percent - soc
+            below += 1
+            max_low = max(max_low, distance)
+            excursion_pp_slots += distance
+            current_run = current_run + 1 if contiguous else 1
+        elif soc > ceiling_percent:
+            distance = soc - ceiling_percent
+            above += 1
+            max_high = max(max_high, distance)
+            excursion_pp_slots += distance
+            current_run = current_run + 1 if contiguous else 1
+        else:
+            current_run = 0
+        longest = max(longest, current_run)
+
+    return SoftBandExcursions(
+        slots=slots,
+        slots_below=below,
+        slots_above=above,
+        max_low_excursion_pp=max_low,
+        max_high_excursion_pp=max_high,
+        longest_run_slots=longest,
+        excursion_pp_slots=excursion_pp_slots,
+    )
 
 
 def day_backtest_to_dict(result: DayBacktest) -> dict:
@@ -304,6 +405,11 @@ def simulate_run(
                 dp_cost_gbp=dp_cost,
                 actual_cost_gbp=actual_cost,
                 planned_soc=planned_soc,
+                planned_soc_after=(
+                    _number(action.get("soc_after"))
+                    if action is not None
+                    else None
+                ),
                 estimated_soc=estimated_soc,
             )
         )

@@ -6,7 +6,7 @@ import json
 import pytest
 
 from evse_controller.forecasting.component import MissingForecastWeather
-from evse_controller.planner.backtest import DayBacktest
+from evse_controller.planner.backtest import DayBacktest, SlotOutcome
 from evse_controller.tools import backtest_job
 
 
@@ -296,7 +296,12 @@ def test_worker_skips_a_day_without_forecast_weather(
 
 
 def _day_result(
-    *, end_soc, dp_cost, actual_cost, comfort_cost_gbp=None
+    *,
+    end_soc,
+    dp_cost,
+    actual_cost,
+    comfort_cost_gbp=None,
+    rows=(),
 ):
     return DayBacktest(
         day=DAY,
@@ -314,7 +319,7 @@ def _day_result(
         soc_abs_error_sum=0.0,
         soc_error_sum=0.0,
         end_soc=end_soc,
-        rows=(),
+        rows=rows,
         comfort_cost_gbp=comfort_cost_gbp,
     )
 
@@ -362,6 +367,52 @@ def test_summary_deducts_resolved_comfort_from_grid_improvement():
     assert summary["resolved_comfort_gbp"] == pytest.approx(0.05)
     assert summary["comfort_days"] == 1
     assert summary["improvement_after_comfort_gbp"] == pytest.approx(0.15)
+
+
+def _slot(slot, soc_after):
+    return SlotOutcome(
+        slot=slot,
+        planned_kind="idle",
+        planned_ac_kw=0.0,
+        actual_kind=None,
+        house_kw=0.0,
+        dp_import_kwh=0.0,
+        dp_export_kwh=0.0,
+        dp_cost_gbp=0.0,
+        actual_cost_gbp=0.0,
+        planned_soc=soc_after,
+        planned_soc_after=soc_after,
+        estimated_soc=None,
+    )
+
+
+def test_summary_reports_soft_band_excursions():
+    baseline = _day_result(end_soc=50.0, dp_cost=1.0, actual_cost=1.0)
+    resolved = _day_result(
+        end_soc=30.0,
+        dp_cost=0.8,
+        actual_cost=1.0,
+        rows=(_slot(0, 34.0), _slot(1, 33.0), _slot(2, 50.0)),
+    )
+
+    summary = backtest_job._summary(
+        [baseline],
+        [resolved],
+        days_skipped=0,
+        runtime_seconds=0.1,
+        planner_params={
+            "soft_soc_floor_percent": 35.0,
+            "soft_soc_ceiling_percent": 87.0,
+        },
+    )
+
+    band = summary["soft_band"]
+    assert band["slots"] == 3
+    assert band["slots_outside"] == 2
+    assert band["slots_below"] == 2
+    assert band["share_outside"] == pytest.approx(2 / 3)
+    assert band["max_excursion_pp"] == pytest.approx(2.0)
+    assert band["longest_run_slots"] == 2
 
 
 def test_worker_runs_a_rolling_scope(tmp_path, monkeypatch):

@@ -3022,15 +3022,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 self._hybrid_discharge_mode == "aggressive"
             ),
             "soft_soc_enabled": bool(config.SOFT_SOC_ENABLED),
-            "soft_soc_floor_percent": (
-                float(config.SOFT_SOC_FLOOR_PERCENT)
-                if config.SOFT_SOC_ENABLED
-                else None
-            ),
-            "soft_soc_ceiling_percent": (
-                float(config.SOFT_SOC_CEILING_PERCENT)
-                if config.SOFT_SOC_ENABLED
-                else None
+            # Record the configured band even when the penalty is disabled,
+            # so an off run can be measured against the same band.
+            "soft_soc_floor_percent": float(config.SOFT_SOC_FLOOR_PERCENT),
+            "soft_soc_ceiling_percent": float(
+                config.SOFT_SOC_CEILING_PERCENT
             ),
             "soft_soc_low_penalty_p_per_percent": (
                 float(
