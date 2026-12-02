@@ -1547,8 +1547,17 @@ class EvseController(PowerMonitorObserver):
                 # Add common measurements
                 point = point.field("voltage", float(power.voltage))
                 point = point.field("evseTargetCurrent", self.evseCurrent)
-                point = point.field("evseDesiredCurrent", desiredEvseCurrent)
-                point = point.field("batteryChargeLevel", self.evse.get_state().battery_level)
+                # The existing InfluxDB schema stores this field as float.
+                # Commanded currents are integer-valued but must keep the
+                # established field type or InfluxDB rejects the whole point
+                # with a 422 field-type conflict.
+                point = point.field(
+                    "evseDesiredCurrent", float(desiredEvseCurrent)
+                )
+                point = point.field(
+                    "batteryChargeLevel",
+                    self.evse.get_state().battery_level,
+                )
 
                 # Add Wallbox efficiency monitoring data
                 point = point.field("ac_power", float(ac_power))
