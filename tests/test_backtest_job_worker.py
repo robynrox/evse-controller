@@ -141,6 +141,27 @@ def _job():
     }
 
 
+def test_build_planner_passes_the_soft_soc_band():
+    planner = backtest_job._build_planner(
+        {
+            "capacity_kwh": 36.0,
+            "charge_cap_percent": 92.0,
+            "protection_floor_percent": 25.0,
+            "soft_soc_floor_percent": 50.0,
+            "soft_soc_ceiling_percent": 80.0,
+            "soft_soc_low_penalty_p_per_percent": 0.1,
+            "soft_soc_high_penalty_p_per_percent": 0.2,
+            "soft_soc_max_penalty_p_per_slot": 3.0,
+        }
+    )
+
+    assert planner.soft_soc_floor_percent == 50.0
+    assert planner.soft_soc_ceiling_percent == 80.0
+    assert planner.soft_soc_low_penalty_p_per_percent == 0.1
+    assert planner.soft_soc_high_penalty_p_per_percent == 0.2
+    assert planner.soft_soc_max_penalty_p_per_slot == 3.0
+
+
 def test_worker_progress_does_not_lose_a_cancel_request(tmp_path):
     job_path = tmp_path / "job.json"
     job_path.write_text(json.dumps({"cancel_requested": True}))

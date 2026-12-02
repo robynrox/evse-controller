@@ -91,6 +91,8 @@ def _build_planner(params: dict) -> DpPlanner:
             )
         )
     discharge_floor = params.get("discharge_floor_percent")
+    soft_floor = params.get("soft_soc_floor_percent")
+    soft_ceiling = params.get("soft_soc_ceiling_percent")
     return DpPlanner(
         efficiency_model=efficiency_model,
         capacity_kwh=float(
@@ -114,6 +116,25 @@ def _build_planner(params: dict) -> DpPlanner:
             params.get("terminal_energy_value_p_per_kwh", 0.0)
         ),
         voltage_v=float(params.get("voltage_v", 240.0)),
+        hybrid_penalty_p=float(params.get("hybrid_penalty_p", 0.0)),
+        hybrid_unconditional=bool(
+            params.get("hybrid_unconditional", False)
+        ),
+        soft_soc_floor_percent=(
+            None if soft_floor is None else float(soft_floor)
+        ),
+        soft_soc_ceiling_percent=(
+            None if soft_ceiling is None else float(soft_ceiling)
+        ),
+        soft_soc_low_penalty_p_per_percent=float(
+            params.get("soft_soc_low_penalty_p_per_percent", 0.0)
+        ),
+        soft_soc_high_penalty_p_per_percent=float(
+            params.get("soft_soc_high_penalty_p_per_percent", 0.0)
+        ),
+        soft_soc_max_penalty_p_per_slot=float(
+            params.get("soft_soc_max_penalty_p_per_slot", 0.0)
+        ),
     )
 
 
