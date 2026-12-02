@@ -654,6 +654,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._shadow_force_replan = False
         self._last_component_shadow_run = None
         self._last_dp_action = None
+        self._last_dp_blocked = False
         self._last_live_override = None
         self._follow_gate_voltage = 240.0
         self._component_model = None
@@ -798,6 +799,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             self._last_shadow_run = None
             self._last_component_shadow_run = None
             self._last_dp_action = None
+            self._last_dp_blocked = False
             # A changed arc set changes the selected plan.  Give the control
             # loop time to rebuild it before an idle OCPP handoff can arm.
             self._mode_changed_at = self.get_current_datetime()
@@ -843,6 +845,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             self._last_shadow_run = None
             self._last_component_shadow_run = None
         self._last_dp_action = None
+        self._last_dp_blocked = False
         self._last_live_override = None
         info(f"IOCTGO_AGILEOUT: Learning mode set to {value}")
         return value
@@ -861,6 +864,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._last_plan_soc = -1
         self._prev_battery_level = -1
         self._last_dp_action = None
+        self._last_dp_blocked = False
         # Do not retain a pre-trip DP run for this forced replan.
         self._last_shadow_run = None
         self._last_component_shadow_run = None
@@ -1116,8 +1120,19 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         """Return True when a DP action would cross a hard SoC guard."""
         kind = str(action.get("kind") or "")
         battery_level = getattr(state, "battery_level", -1)
-        charge_blocked = battery_level >= self.charge_cap_percent()
-        discharge_blocked = self._discharge_inhibited
+        # Check the actual reported SoC, not only the projection-derived
+        # ``_discharge_inhibited`` flag.  A retained or estimator-based DP
+        # plan can otherwise command discharge while the pack is already at
+        # or below the absolute floor.
+        charge_blocked = (
+            battery_level < 0
+            or battery_level >= self.charge_cap_percent()
+        )
+        discharge_blocked = (
+            battery_level < 0
+            or battery_level <= self.hard_floor_soc()
+            or self._discharge_inhibited
+        )
         if kind in ("charge", "follow_solar"):
             return charge_blocked
         if kind in (
@@ -1470,6 +1485,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         if self._dp_control_enabled:
             if self._last_live_override is not None:
                 return f"Live: {self._last_live_override.reason}"
+            if self._last_dp_blocked:
+                return "Heuristic fallback for this slot"
             run = self._selected_dp_run()
             if run is None:
                 return "No DP plan — heuristic fallback"
@@ -9721,6 +9738,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         # A missing or failed DP plan must leave no stale action behind for
         # set_home_demand_levels(); the heuristic result is the fallback.
         self._last_dp_action = None
+        self._last_dp_blocked = False
         try:
             current_slot = int(dayMinute) // 30
             self._shadow_plan(state, current_slot, now)
@@ -9730,11 +9748,13 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 "IOCTGO_AGILEOUT: DP control failed; using the heuristic: "
                 f"{exc}"
             )
+            self._last_dp_blocked = True
             return result
         if dp_result is None:
             debug(
                 "IOCTGO_AGILEOUT: DP action unavailable; using the heuristic"
             )
+            self._last_dp_blocked = True
             return result
         action = self._last_dp_action
         if action and self._dp_action_blocked(state, action):
@@ -9743,6 +9763,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 "using the heuristic"
             )
             self._last_dp_action = None
+            self._last_dp_blocked = True
             return result
         if self._readiness_floor_blocks(state, now, dp_result):
             self._last_dp_action = None

@@ -6906,6 +6906,78 @@ class TestShadowPlannerAndEstimator:
         assert not str(result[3]).startswith("DP:")
         assert tariff._last_dp_action is None
 
+    def test_dp_discharge_is_blocked_by_the_actual_floor_without_the_flag(
+        self, tmp_path, monkeypatch
+    ):
+        """A retained/estimator plan must not discharge a pack at 16% SoC."""
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_hist")
+        today = tariff.get_current_datetime().date().isoformat()
+        tariff._last_shadow_slot = 24
+        tariff._last_shadow_run = {
+            "day": today,
+            "slot": 24,
+            "actions": [
+                {
+                    "slot": 24,
+                    "kind": "discharge",
+                    "current_a": -16.0,
+                    "commanded_current_a": 16,
+                }
+            ],
+            "inputs": [{"slot": 24}],
+        }
+        tariff._discharge_inhibited = False
+        monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
+
+        result = tariff.get_control_state(create_test_state(16), 12 * 60)
+
+        assert not str(result[3]).startswith("DP:")
+        assert tariff._last_dp_action is None
+        assert (
+            tariff.learning_preview_label()
+            == "Heuristic fallback for this slot"
+        )
+
+    def test_dp_charge_is_blocked_at_the_actual_ceiling(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_hist")
+        today = tariff.get_current_datetime().date().isoformat()
+        tariff._last_shadow_slot = 24
+        tariff._last_shadow_run = {
+            "day": today,
+            "slot": 24,
+            "actions": [
+                {
+                    "slot": 24,
+                    "kind": "charge",
+                    "current_a": 16.0,
+                    "commanded_current_a": 16,
+                }
+            ],
+            "inputs": [{"slot": 24}],
+        }
+        monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
+
+        result = tariff.get_control_state(create_test_state(97), 12 * 60)
+
+        assert not str(result[3]).startswith("DP:")
+        assert tariff._last_dp_action is None
+
     def test_control_comp_uses_the_component_run(self, tmp_path, monkeypatch):
         monkeypatch.setattr(
             IOctGoWithAgileOutgoingTariff,
