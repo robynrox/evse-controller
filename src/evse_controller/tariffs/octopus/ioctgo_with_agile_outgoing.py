@@ -865,6 +865,12 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._prev_battery_level = -1
         self._last_dp_action = None
         self._last_dp_blocked = False
+        # Re-anchor the estimator to the measured return SoC; do not plan
+        # from a pre-trip estimate.
+        self._soc_estimator = None
+        self._last_reported_soc = None
+        self._last_estimator_at = None
+        self._last_soc_history_slot = -1
         # Do not retain a pre-trip DP run for this forced replan.
         self._last_shadow_run = None
         self._last_component_shadow_run = None
@@ -4871,23 +4877,14 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._ledger_direction = 0
         self._ledger_settle_until = None
 
-        estimator_payload = data.get("soc_estimator")
-        if isinstance(estimator_payload, dict):
-            try:
-                self._soc_estimator = SocEstimator.from_dict(
-                    estimator_payload,
-                    capacity_kwh=self.SOC_CAPACITY_KWH,
-                )
-                self._last_reported_soc = (
-                    self._soc_estimator.state.last_reported_soc
-                )
-                self._last_estimator_at = self.get_current_datetime()
-            except (TypeError, ValueError) as exc:
-                warning(
-                    f"IOCTGO_AGILEOUT: Ignoring invalid SoC estimator "
-                    f"state in {path}: {exc}"
-                )
-                self._soc_estimator = None
+        # The SoC estimator is deliberately not restored across a process
+        # restart.  The pack may have changed while the controller was
+        # offline, and carrying a stale estimate made the DP plan from an old
+        # SoC.  Seed it from the first reported SoC instead.
+        self._soc_estimator = None
+        self._last_reported_soc = None
+        self._last_estimator_at = None
+        self._last_soc_history_slot = -1
 
         info(
             f"IOCTGO_AGILEOUT: Restored tariff state from {path} "
@@ -11502,9 +11499,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         * ``control_hist`` / ``control_comp`` use the selected DP run.  A
           slot is idle only when the DP would actually leave the Wallbox
           idle.  The previous plan is retained while a new one is computed,
-          so a slot boundary does not release and re-arm OCPP.  If there is
-          no action for the current slot, or the retained plan is too old,
-          the window is ``None`` and no handoff arms.
+          so a slot boundary does not release and re-arm OCPP.  If the DP
+          action is rejected and the heuristic is actually driving the slot,
+          the heuristic's idle plan is used instead.  If neither plan has an
+          idle action for the current slot, the window is ``None``.
         * ``off`` / ``preview`` use the heuristic export plan, which is what
           the live heuristic executes.
 
@@ -11519,7 +11517,17 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         if self.idle_ocpp_settle_remaining(now) > 0:
             return None
         if self._dp_control_enabled:
-            return self._dp_idle_window(now)
+            window = self._dp_idle_window(now)
+            if window is not None:
+                return window
+            # If the DP action was rejected and the controller is actually
+            # running the heuristic for this slot, the heuristic decision is
+            # the effective actuator owner.  Allow an idle run on that plan
+            # too, rather than suppressing OCPP merely because the DP could
+            # not provide an action.
+            if self._last_dp_blocked:
+                return self._export_plan_idle_window(now)
+            return None
         return self._export_plan_idle_window(now)
 
     @staticmethod

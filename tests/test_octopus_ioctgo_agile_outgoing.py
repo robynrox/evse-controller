@@ -8148,6 +8148,28 @@ class TestIdleOcppWindow:
 
         assert agile_tariff.idle_ocpp_window(now) is None
 
+    def test_dp_fallback_uses_the_heuristic_idle_window(
+        self, agile_tariff, monkeypatch
+    ):
+        monkeypatch.setattr(config, "OCPP_IDLE_ENABLED", True)
+        agile_tariff._learning_mode = "control_hist"
+        agile_tariff._last_dp_blocked = True
+        agile_tariff._last_shadow_run = None
+        agile_tariff._planned_slot_actions = {
+            24: "idle",
+            25: "idle",
+            26: "export",
+        }
+        now = agile_tariff.get_current_datetime().replace(
+            hour=12, minute=5, second=0, microsecond=0
+        )
+
+        window = agile_tariff.idle_ocpp_window(now)
+
+        assert window is not None
+        assert window[0].strftime("%H:%M") == "12:00"
+        assert window[1].strftime("%H:%M") == "13:00"
+
     def test_dp_mode_does_not_hand_off_a_non_idle_action(
         self, agile_tariff, monkeypatch
     ):
