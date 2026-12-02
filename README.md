@@ -1136,7 +1136,8 @@ disconnected every few polls and start a SoC probe each time. Once the
 reconnect is confirmed, control returns straight to SMART if the reported SoC
 is already valid. If it is still below the 5% valid floor or unknown, a
 maximum-charge SoC probe runs until a valid reading appears, with a 30-minute
-safety cap. The probe ends on the next one-second watcher tick once the SoC is
+safety cap. The same probe is armed once after a process restart if the first
+connected poll reports an invalid or unknown SoC. The probe ends on the next one-second watcher tick once the SoC is
 valid; it does not wait for the value to change or for a normal timeout. While
 the reconnect is still settling and the SoC is unknown, the controller holds
 the charger rather than letting the tariff start its 3 A unknown-SoC fallback.

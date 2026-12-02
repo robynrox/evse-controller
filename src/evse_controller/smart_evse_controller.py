@@ -95,6 +95,9 @@ _last_evse_state: Optional[EvseState] = None
 _reconnect_candidate_since: Optional[datetime] = None
 #: True after a disconnect until the car is seen again.
 _awaiting_reconnect = False
+#: Check an invalid SoC once after a process restart, even though there is no
+#: reconnect event to arm the usual post-reconnect probe.
+_startup_soc_check_pending = True
 #: The max-charge post-reconnect SoC probe, if one is running.
 _soc_probe_started_at: Optional[datetime] = None
 _soc_probe_start_soc: Optional[int] = None
@@ -618,6 +621,7 @@ def _check_evse_transition() -> None:
     global _reconnect_candidate_since
     global _soc_probe_max_raw
     global _soc_probe_started_at
+    global _startup_soc_check_pending
 
     try:
         state = evseController.getEvseState()
@@ -759,6 +763,25 @@ def _check_evse_transition() -> None:
             _note_vehicle_returned(datetime.now())
             _finish_soc_probe("SoC probe complete")
         return
+
+    if _startup_soc_check_pending:
+        if active_override is not None or disconnected:
+            _startup_soc_check_pending = False
+        elif state in (EvseState.UNKNOWN, EvseState.NO_COMMS):
+            # Wait for the first meaningful poll before deciding.
+            return
+        elif execState == ExecState.SMART:
+            _startup_soc_check_pending = False
+            raw_soc = evseController.getRawBatteryChargeLevel()
+            if raw_soc is None or raw_soc < VALID_SOC_FLOOR_PERCENT:
+                info(
+                    "CONTROL SOC PROBE: starting after restart because the "
+                    f"reported SoC is {raw_soc}%"
+                )
+                _begin_soc_probe()
+                return
+        else:
+            _startup_soc_check_pending = False
 
     if active_override is not None or execState != ExecState.SMART:
         return
