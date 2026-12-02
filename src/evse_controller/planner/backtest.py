@@ -113,6 +113,9 @@ class DayBacktest:
     soc_error_sum: float
     end_soc: Optional[float]
     rows: tuple[SlotOutcome, ...]
+    #: Soft-band comfort cost carried by the re-solved plan, in pounds.
+    #: ``None`` when the run does not record one.
+    comfort_cost_gbp: Optional[float] = None
 
     @property
     def delta_gbp(self) -> Optional[float]:
@@ -161,6 +164,7 @@ def day_backtest_to_dict(result: DayBacktest) -> dict:
         "soc_bias": result.soc_bias,
         "action_match_rate": result.action_match_rate,
         "end_soc": result.end_soc,
+        "comfort_cost_gbp": result.comfort_cost_gbp,
         "rows": [asdict(row) for row in result.rows],
     }
 
@@ -304,6 +308,7 @@ def simulate_run(
             )
         )
 
+    comfort_p = _number(run.get("comfort_cost_p"))
     return DayBacktest(
         day=day,
         start_slot=start_slot,
@@ -321,6 +326,9 @@ def simulate_run(
         soc_error_sum=soc_sum,
         end_soc=end_soc,
         rows=tuple(rows),
+        comfort_cost_gbp=(
+            None if comfort_p is None else comfort_p / 100.0
+        ),
     )
 
 

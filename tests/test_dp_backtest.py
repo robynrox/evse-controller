@@ -6,6 +6,7 @@ import pytest
 
 from evse_controller.planner.backtest import (
     backtest_days,
+    day_backtest_to_dict,
     first_run,
     simulate_run,
     summarise,
@@ -99,6 +100,18 @@ def test_replays_house_load_and_frozen_prices():
     assert result.actual_cost_gbp == pytest.approx(0.30)
     assert result.delta_gbp == pytest.approx(-0.10)
     assert result.end_soc == pytest.approx(61.0)
+
+
+def test_comfort_cost_is_carried_into_the_backtest():
+    run = _run()
+    run["comfort_cost_p"] = 12.5
+
+    result = simulate_run(DAY, run, _snapshot(), _samples())
+
+    assert result.comfort_cost_gbp == pytest.approx(0.125)
+    assert day_backtest_to_dict(result)["comfort_cost_gbp"] == pytest.approx(
+        0.125
+    )
 
 
 def test_soc_and_action_comparisons_use_matched_slots_only():

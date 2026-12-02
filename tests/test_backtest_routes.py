@@ -458,6 +458,8 @@ def test_job_ab_view_shows_heuristic_and_vehicle_columns(
     assert "Solver improvement" in body
     assert "Terminal value adjustment" in body
     assert "SoC-adjusted improvement" in body
+    assert "Comfort cost" in body
+    assert "Comfort-adjusted improvement" in body
     assert "Mean planned SoC Δ" in body
     assert "Planned end SoC" in body
     assert "Plan in force" in body

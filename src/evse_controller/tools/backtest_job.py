@@ -250,10 +250,23 @@ def _summary(
     terminal = _terminal_value_adjustment(
         baseline, resolved, planner_params or {}
     )
+    comfort_values = [
+        item.comfort_cost_gbp
+        for item in resolved
+        if item.comfort_cost_gbp is not None
+    ]
+    comfort_gbp = sum(comfort_values) if comfort_values else None
     return {
         "baseline": baseline_summary,
         "resolved": resolved_summary,
         "improvement_gbp": improvement,
+        "resolved_comfort_gbp": comfort_gbp,
+        "comfort_days": len(comfort_values),
+        "improvement_after_comfort_gbp": (
+            None
+            if improvement is None or comfort_gbp is None
+            else improvement - comfort_gbp
+        ),
         "terminal_value_gbp": terminal.get("terminal_value_gbp"),
         "improvement_after_terminal_gbp": terminal.get(
             "adjusted_improvement_gbp"
@@ -468,6 +481,18 @@ def run_job(job_dir: Path) -> int:
                     "terminal_value_gbp": terminal_value_gbp,
                     "improvement_after_terminal_gbp": (
                         improvement_after_terminal_gbp
+                    ),
+                    "resolved_comfort_gbp": resolved.comfort_cost_gbp,
+                    "improvement_after_comfort_gbp": (
+                        None
+                        if resolved.dp_cost_gbp is None
+                        or baseline.dp_cost_gbp is None
+                        or resolved.comfort_cost_gbp is None
+                        else (
+                            baseline.dp_cost_gbp
+                            - resolved.dp_cost_gbp
+                            - resolved.comfort_cost_gbp
+                        )
                     ),
                     "baseline": day_backtest_to_dict(baseline),
                     "resolved": day_backtest_to_dict(resolved),

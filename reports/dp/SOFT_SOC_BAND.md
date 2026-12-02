@@ -125,6 +125,32 @@ Compare net earnings, time spent outside the band, SoC distribution, readiness
 success and the number of blocked profitable cycles. The policy map should show
 the comfort cost so a surprising decision can be explained.
 
+Always read the grid result together with the comfort cost. The backtest's
+grid improvement does not include the soft-band penalty, so a stronger penalty
+can appear cheaper simply because it trades comfort for a different dispatch.
+The backtest page now reports the re-solved plan's comfort cost and a
+comfort-adjusted improvement.
+
+### First-plan result, 2 Dec 2026
+
+26 paired days, band 50-80, cap `3p/slot`, equal low/high scales:
+
+| Variant | Grid improvement | Comfort cost | Comfort-adjusted |
+| --- | ---: | ---: | ---: |
+| off | £16.33 | £0.00 | £16.33 |
+| 0.05p | £16.29 | £2.06 | £14.23 |
+| 0.1p | £16.02 | £3.98 | £12.04 |
+| 0.2p | £17.17 | £6.86 | £10.31 |
+
+The 0.2p case initially looked best on grid cost. Almost all of its advantage
+came from two days: 23 Nov saved about £0.68 and 2 Dec about £0.18; most other
+days were slightly worse. The stronger penalty changed the dispatch towards
+more discharge and less time above 80%, which happened to earn more on those
+days, but the plan paid more comfort cost. Once comfort is deducted the result
+is monotonic and the case for a large penalty is much weaker.
+
+
+
 ## Non-goals
 
 - no claim that mid-SoC is universally best for battery health;

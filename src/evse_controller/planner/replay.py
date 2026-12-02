@@ -151,6 +151,7 @@ def resolved_run_dict(
     resolved["relaxed"] = result.relaxed
     resolved["final_soc"] = result.final_soc
     resolved["total_cost_p"] = result.total_cost_p
+    resolved["comfort_cost_p"] = result.comfort_cost_p
     return resolved
 
 
@@ -477,6 +478,9 @@ def rolling_resolve(
     away = disconnected_slots(intervals)
     reconnect_deltas = soc_deltas_by_slot(intervals)
     actions: list[dict] = []
+    comfort_p = 0.0
+    soft_penalty = getattr(planner, "_soft_soc_penalty", None)
+    soc_step = float(getattr(planner, "soc_step_percent", 0.1) or 0.1)
 
     for slot in range(start_slot, 48):
         if cancel_check is not None and cancel_check():
@@ -540,6 +544,21 @@ def rolling_resolve(
             )
             if action is not None:
                 action_dict = action_to_dict(action)
+                if soft_penalty is not None:
+                    slot_input = next(
+                        (
+                            item
+                            for item in slots
+                            if item.slot == action.slot
+                            and item.horizon_index
+                            == action.horizon_index
+                        ),
+                        None,
+                    )
+                    comfort_p += soft_penalty(
+                        int(round(action.soc_after / soc_step)),
+                        slot_input,
+                    )
         except Exception:
             action_dict = None
 
@@ -568,4 +587,5 @@ def rolling_resolve(
     rolling["solver_mode"] = "rolling"
     rolling["resolved_from_ts"] = first.get("ts")
     rolling["resolved_from_slot"] = first.get("slot")
+    rolling["comfort_cost_p"] = comfort_p
     return rolling

@@ -194,6 +194,10 @@ def test_worker_writes_an_ab_row_and_summary(tmp_path, monkeypatch):
     assert job["days_done"] == 1
     assert job["summary"]["baseline"]["days"] == 1
     assert job["summary"]["resolved"]["days"] == 1
+    assert job["summary"]["resolved_comfort_gbp"] == pytest.approx(0.0)
+    assert job["summary"]["improvement_after_comfort_gbp"] == pytest.approx(
+        job["summary"]["improvement_gbp"]
+    )
     rows = [
         json.loads(line)
         for line in (job_dir / "days.jsonl").read_text().splitlines()
@@ -291,7 +295,9 @@ def test_worker_skips_a_day_without_forecast_weather(
     assert not (job_dir / "days.jsonl").exists()
 
 
-def _day_result(*, end_soc, dp_cost, actual_cost):
+def _day_result(
+    *, end_soc, dp_cost, actual_cost, comfort_cost_gbp=None
+):
     return DayBacktest(
         day=DAY,
         start_slot=0,
@@ -309,6 +315,7 @@ def _day_result(*, end_soc, dp_cost, actual_cost):
         soc_error_sum=0.0,
         end_soc=end_soc,
         rows=(),
+        comfort_cost_gbp=comfort_cost_gbp,
     )
 
 
@@ -331,6 +338,30 @@ def test_terminal_value_adjustment_credits_extra_end_soc():
     # Raw grid improvement is −£0.20; the extra 10 pp of stored energy
     # is worth £0.10, so the adjusted result is −£0.10.
     assert result["adjusted_improvement_gbp"] == pytest.approx(-0.10)
+
+
+def test_summary_deducts_resolved_comfort_from_grid_improvement():
+    baseline = _day_result(
+        end_soc=50.0, dp_cost=1.0, actual_cost=1.0
+    )
+    resolved = _day_result(
+        end_soc=50.0,
+        dp_cost=0.8,
+        actual_cost=1.0,
+        comfort_cost_gbp=0.05,
+    )
+
+    summary = backtest_job._summary(
+        [baseline],
+        [resolved],
+        days_skipped=0,
+        runtime_seconds=0.1,
+    )
+
+    assert summary["improvement_gbp"] == pytest.approx(0.20)
+    assert summary["resolved_comfort_gbp"] == pytest.approx(0.05)
+    assert summary["comfort_days"] == 1
+    assert summary["improvement_after_comfort_gbp"] == pytest.approx(0.15)
 
 
 def test_worker_runs_a_rolling_scope(tmp_path, monkeypatch):

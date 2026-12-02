@@ -355,7 +355,9 @@
             {{ selected_job.solver_version }}.
         {% endif %}
         Positive improvement means the re-solved plan was cheaper on grid
-        cost.
+        cost. Grid cost does not include the soft SoC band's comfort
+        deduction, so the comfort and comfort-adjusted columns show what the
+        plan gives up outside the band and the net effect after that cost.
     </p>
     {% if selected_job.load_source == 'component' %}
     <p>
@@ -418,6 +420,21 @@
             <div class="note">resolved improvement plus terminal energy value</div>
         </div>
         <div class="card">
+            <div class="label">Comfort cost</div>
+            <div class="value">{{ fmt_money(job_summary.get('resolved_comfort_gbp')) }}</div>
+            <div class="note">
+                soft-band deduction in the re-solved plan
+                {% if job_summary.get('comfort_days') %}
+                    · {{ job_summary.get('comfort_days') }} days
+                {% endif %}
+            </div>
+        </div>
+        <div class="card">
+            <div class="label">Comfort-adjusted improvement</div>
+            <div class="value">{{ fmt_money(job_summary.get('improvement_after_comfort_gbp')) }}</div>
+            <div class="note">grid improvement minus the re-solved plan's comfort cost</div>
+        </div>
+        <div class="card">
             <div class="label">Mean planned SoC Δ</div>
             <div class="value">{{ fmt_pp(job_summary.get('soc_delta_pp')) }}</div>
             <div class="note">re-solved minus baseline, average per paired day</div>
@@ -463,6 +480,8 @@
                     <th>Planned end SoC</th>
                     <th>SoC Δ</th>
                     <th>SoC-adjusted gain</th>
+                    <th>Comfort</th>
+                    <th>Comfort-adjusted gain</th>
                     <th>Baseline delta</th>
                     <th>Re-solved delta</th>
                     <th>Vehicle</th>
@@ -490,6 +509,8 @@
                     </td>
                     <td>{{ fmt_pp(item.get('soc_delta_pp')) }}</td>
                     <td>{{ fmt_money(item.get('improvement_after_terminal_gbp')) }}</td>
+                    <td>{{ fmt_money(item.get('resolved_comfort_gbp')) }}</td>
+                    <td>{{ fmt_money(item.get('improvement_after_comfort_gbp')) }}</td>
                     <td>{{ fmt_money(baseline.get('delta_gbp')) }}</td>
                     <td>{{ fmt_money(resolved.get('delta_gbp')) }}</td>
                     <td title="Away slots: {{ item.get('disconnected_slots', [])|join(', ') }}">
