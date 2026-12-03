@@ -73,6 +73,9 @@ from evse_controller.web.backtest_routes import (
 from evse_controller.web.policy_report_routes import (
     register_policy_report_routes,
 )
+from evse_controller.web.battery_telemetry_routes import (
+    register_battery_telemetry_routes,
+)
 from evse_controller.web.discovery_routes import (
     register_discovery_routes,
 )
@@ -1920,6 +1923,7 @@ register_export_report_routes(app)
 register_data_quality_routes(app)
 register_backtest_routes(app)
 register_policy_report_routes(app)
+register_battery_telemetry_routes(app)
 register_discovery_routes(app)
 register_setup_routes(app)
 

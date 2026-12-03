@@ -191,6 +191,12 @@ class Config:
         return get_data_dir() / "state" / "backtest_jobs"
 
     @property
+    def BATTERY_TELEMETRY_DIR(self):
+        """Passive power and SoC-step telemetry for later calibration."""
+        self._ensure_initialized()
+        return get_data_dir() / "state" / "battery_telemetry"
+
+    @property
     def WEATHER_CACHE_FILE(self):
         """Cached Open-Meteo snapshot, or absent until the first fetch."""
         self._ensure_initialized()

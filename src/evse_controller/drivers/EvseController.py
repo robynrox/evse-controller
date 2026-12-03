@@ -2,7 +2,13 @@ from enum import Enum
 from datetime import datetime
 import math
 import time
-from evse_controller.drivers.evse.async_interface import EvseState, EvseThreadInterface, EvseCommand, EvseCommandData
+from evse_controller.drivers.evse.async_interface import (
+    DISCONNECTED_STATES,
+    EvseState,
+    EvseThreadInterface,
+    EvseCommand,
+    EvseCommandData,
+)
 from evse_controller.drivers.PowerMonitorInterface import PowerMonitorObserver, PowerMonitorPollingThread
 from evse_controller.drivers.Power import Power
 from evse_controller.drivers.evse.SimpleEvseModel import SimpleEvseModel
@@ -18,6 +24,7 @@ from evse_controller.device_address import DeviceAddress, FallbackThrottle, veri
 from evse_controller.drivers.Shelly import PowerMonitorShelly
 from evse_controller.utils.config import config
 from evse_controller.history_store import HistoryStore
+from evse_controller.battery_telemetry import BatteryTelemetryRecorder
 from evse_controller.drivers.evse.wallbox.wallbox_api_with_ocpp import WallboxAPIWithOCPP
 from evse_controller.event_bus import EventBus, EventType
             
@@ -137,6 +144,11 @@ class EvseController(PowerMonitorObserver):
         except Exception as e:
             error(f"Failed to initialize Wallbox: {e}")
             raise
+
+        # Passive calibration data for the planner's battery model.  This
+        # never changes a control decision; failures are contained inside the
+        # recorder and leave the charger running normally.
+        self.battery_telemetry = BatteryTelemetryRecorder()
 
         # Publish the device's capability envelope before the power-monitor
         # threads (and therefore the control path) start using it.  The tariff
@@ -1534,7 +1546,37 @@ class EvseController(PowerMonitorObserver):
         dc_current = evse_state.dc_current
         dc_power = dc_voltage * dc_current
         efficiency = evse_state.efficiency
-        
+
+        # Passive battery telemetry: record the operating point and integrate
+        # DC energy between reported SoC changes.  This is deliberately
+        # separate from InfluxDB and must never affect control.
+        try:
+            telemetry_soc = (
+                evse_state.battery_level
+                if self._is_valid_soc(evse_state.battery_level)
+                else None
+            )
+            self.battery_telemetry.observe(
+                soc=telemetry_soc,
+                setpoint_a=self.evseCurrent,
+                desired_a=desiredEvseCurrent,
+                state_current_a=evse_state.current,
+                ac_current_a=ac_current,
+                ac_power_w=ac_power,
+                dc_power_w=dc_power,
+                ac_voltage_v=ac_voltage,
+                dc_voltage_v=dc_voltage,
+                dc_current_a=dc_current,
+                efficiency_pct=efficiency,
+                state=evse_state.evse_state.name,
+                connected=(
+                    self._evse_is_fresh(evse_state)
+                    and evse_state.evse_state not in DISCONNECTED_STATES
+                ),
+            )
+        except Exception as exc:
+            debug(f"Battery telemetry skipped this sample: {exc}")
+
         # Log efficiency data with raw register values
         if efficiency > 0:
             mode = "CHARGE" if ac_power > 0 else "DISCHARGE"

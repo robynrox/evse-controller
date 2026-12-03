@@ -72,6 +72,7 @@ All variable data (configuration, logs, and state) is stored in a `data` directo
 - `data/config/` - Configuration files including `config.yaml`
 - `data/logs/` - Log files
 - `data/state/` - State files including schedule, supplier energy sessions and EV-availability windows, EVSE state, EV readiness targets and the recurring readiness schedule, and the Agile rate cache
+- `data/state/battery_telemetry/` - Append-only daily JSONL files for passive SoC-step and power/current telemetry
 - `data/reports/daily/` - One JSON half-hour energy report per day
 
 You can override the data directory location by setting the `EVSE_DATA_DIR` environment variable:
@@ -1926,6 +1927,29 @@ is displayed but not scored. Missing measurements are never counted as zero,
 so a broken day cannot look like a cheap day. CSV is at
 `/reports/data-quality.csv?days=30` and JSON at
 `/api/reports/data-quality?days=30`.
+
+##### Battery telemetry (`/reports/battery-telemetry`)
+
+The **Battery telemetry** page is a passive calibration view. It records the
+reported SoC, the DC energy flowing into or out of the pack, the commanded
+current setpoint and the measured AC/DC power. Nothing on this page changes a
+control decision.
+
+Two tables are built from the local daily JSONL files:
+
+- **Energy per one-point SoC step** — the mean measured DC energy for a 1%
+  charge or discharge step, with sample count and standard deviation. This is
+  intended to replace the planner's linear fraction of pack capacity once
+  enough data has accumulated.
+- **Power by SoC and current setpoint** — mean AC power in each SoC/current
+  cell, plus DC power and efficiency in the hover text. A separate summary by
+  current setpoint makes it easier to spot a sustained fall in power at a
+  familiar current, which is the pattern expected from thermal throttling.
+
+Data lives under `data/state/battery_telemetry/` as one `.power.jsonl` and one
+`.soc_steps.jsonl` file per local day. InfluxDB is not required. There is no
+temperature sensor in the controller, so throttling must currently be inferred
+from power loss rather than measured directly.
 
 #### Logging Section
 - `file_level`: Logging level for file output (DEBUG, INFO, WARNING, ERROR, CRITICAL)

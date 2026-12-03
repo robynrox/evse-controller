@@ -123,6 +123,22 @@ def isolated_daily_report(tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def isolated_battery_telemetry(tmp_path, monkeypatch):
+    """Keep passive battery telemetry out of the live data directory."""
+    from evse_controller.battery_telemetry import BatteryTelemetryStore
+
+    def temp_directory(self):
+        if self._dir_override is not None:
+            return self._dir_override
+        return tmp_path / "battery_telemetry"
+
+    monkeypatch.setattr(
+        BatteryTelemetryStore, "directory", property(temp_directory)
+    )
+    yield
+
+
+@pytest.fixture(autouse=True)
 def isolated_price_book(tmp_path, monkeypatch):
     """Keep the Agile rate cache local and never hit the network in tests."""
     from evse_controller import slot_prices
