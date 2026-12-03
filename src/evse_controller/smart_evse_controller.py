@@ -56,7 +56,11 @@ from evse_controller.energy_sessions import (
 )
 from evse_controller.ev_readiness_schedule import ev_readiness_scheduler
 from evse_controller.ocpp_auto import maybe_schedule_auto_ocpp
-from evse_controller.ocpp_timing import OcppSwitchWindow, switch_window
+from evse_controller.ocpp_timing import (
+    OcppSwitchWindow,
+    idle_run_key,
+    switch_window,
+)
 from evse_controller.ocpp_slot import (
     OcppChargeTracker,
     should_flag_ocpp_slot,
@@ -78,10 +82,10 @@ active_override: Optional[ControlOverride] = None
 #: skipped until its window ends, so the manual command really does win.
 _dismissed_session_id: Optional[str] = None
 _idle_ocpp_window: Optional[OcppSwitchWindow] = None
-_idle_ocpp_key: Optional[tuple[datetime, datetime]] = None
+_idle_ocpp_key: Optional[datetime] = None
 _idle_ocpp_rng = random.Random()
 _idle_ocpp_retry_after: Optional[datetime] = None
-_idle_ocpp_dismissed_key: Optional[tuple[datetime, datetime]] = None
+_idle_ocpp_dismissed_key: Optional[datetime] = None
 _session_ocpp_windows: dict[str, OcppSwitchWindow] = {}
 
 #: Deadline for the post-OCPP unplug settle.  While set and in the future,
@@ -886,7 +890,8 @@ def _check_idle_ocpp(now: Optional[datetime] = None) -> None:
     if _idle_ocpp_retry_after is not None and now < _idle_ocpp_retry_after:
         return
 
-    key = (window[0], window[1])
+    key = idle_run_key(window)
+    previous_window = _idle_ocpp_window
     if key != _idle_ocpp_key:
         _idle_ocpp_key = key
         if _idle_ocpp_dismissed_key != key:
@@ -913,6 +918,20 @@ def _check_idle_ocpp(now: Optional[datetime] = None) -> None:
     if _idle_ocpp_window is None:
         return
     if active_override is not None:
+        if active_override.source == "idle_ocpp":
+            continued = (
+                previous_window is not None
+                and previous_window.continues_into(
+                    _idle_ocpp_window, now
+                )
+            )
+            if _idle_ocpp_window.active(now) or continued:
+                # Keep the handoff through a slot-boundary rebuild of the
+                # same idle run, and track the latest randomised switch-out.
+                active_override.expires_at = (
+                    _idle_ocpp_window.switch_out
+                )
+                return
         if not _idle_ocpp_window.active(now):
             _release_idle_ocpp("idle OCPP switch-out")
         return

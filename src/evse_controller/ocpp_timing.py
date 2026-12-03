@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import random
-from typing import Optional, Sequence
+from typing import Optional, Sequence, Tuple
 
 
 @dataclass(frozen=True)
@@ -17,6 +17,33 @@ class OcppSwitchWindow:
 
     def active(self, when: datetime) -> bool:
         return self.switch_in <= when < self.switch_out
+
+    def continues_into(
+        self, other: "OcppSwitchWindow", when: datetime
+    ) -> bool:
+        """Whether *other* is a later view of this active idle run.
+
+        The tariff rebuilds the idle-run window at each slot boundary, and
+        its start advances with the slot.  That changes the window key even
+        though the plan is still one continuous idle run.  Treating the new
+        window's randomised switch-in as a fresh handoff would switch OCPP
+        off and immediately back on at every boundary.
+        """
+        return (
+            self.active(when)
+            and other.start <= when < other.switch_out
+        )
+
+
+def idle_run_key(window: Tuple[datetime, datetime]) -> datetime:
+    """Stable identity for a contiguous idle run.
+
+    The tariff's window start advances with the current slot because a new
+    plan only contains the remaining horizon.  The end is the part that
+    identifies the run, so keying on it avoids treating every slot boundary
+    as a fresh OCPP handoff.
+    """
+    return window[1]
 
 
 def switch_window(
