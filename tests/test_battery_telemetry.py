@@ -181,6 +181,25 @@ def test_soc_steps_split_jumps_and_reject_implausible_energy():
     assert result["discharge"][70].mean == pytest.approx(480.0)
 
 
+def test_two_point_soc_jump_is_split_across_both_steps():
+    result = aggregate_soc_steps(
+        [
+            {
+                "start_soc": 50,
+                "end_soc": 52,
+                "energy_wh": 1000.0,
+                "duration_s": 600.0,
+                "avg_dc_power_w": 6000.0,
+            }
+        ]
+    )
+
+    assert result["charge"][50].mean == pytest.approx(500.0)
+    assert result["charge"][51].mean == pytest.approx(500.0)
+    assert result["charge"][50].samples == 1
+    assert result["charge"][51].samples == 1
+
+
 def test_power_aggregation_splits_direction_and_setpoint():
     samples = [
         {

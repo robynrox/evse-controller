@@ -221,6 +221,13 @@
         and standard deviation alongside. Short transitions, large SoC jumps
         and intervals without meaningful DC power are excluded.
     </p>
+    <p class="legend">
+        The reported SoC is not always continuous. A jump of 2–5 points is
+        accepted, and its measured energy is split evenly across the missing
+        one-point steps. A jump larger than 5 points is ignored because it is
+        more likely to be a BMS recalibration or a missed reading; the raw
+        transition is still stored for later analysis.
+    </p>
     {% if charge_soc_count == 0 and discharge_soc_count == 0 %}
         <div class="empty">
             No SoC-step data yet. Leave the controller running through a few
