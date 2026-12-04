@@ -66,12 +66,14 @@ from evse_controller.ocpp_slot import (
     should_flag_ocpp_slot,
 )
 from evse_controller.live_model_fit import live_model_fit
+from evse_controller.build_info import current_build_info
 from evse_controller.planner.history import planner_history
 from evse_controller.weather import weather_refresher
 
 # Setup logging
 logger = setup_logging()
 info("Starting EVSE controller...")
+info(f"BUILD {current_build_info().summary()}")
 
 info(f"Using config file: {config.CONFIG_FILE}")
 

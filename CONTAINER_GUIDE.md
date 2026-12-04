@@ -185,6 +185,14 @@ start period. A stalled control loop therefore becomes visible to
 `docker compose ps` and can be restarted by the runtime. The normal
 `CONTROL LOOP STALLED` stack dump is still written to the log for diagnosis.
 
+The health response also includes a `build` object with the running commit,
+ref, dirty state, build time and solver version. The same identity is logged
+once at startup as `BUILD commit=...`. A bare-metal checkout resolves it from
+Git; a container can provide `BUILD_INFO.json` or the matching
+`EVSE_BUILD_COMMIT`, `EVSE_BUILD_REF`, `EVSE_BUILD_TIME` and
+`EVSE_BUILD_DIRTY` environment variables at image-build time. No manual
+version bump is required.
+
 ## Everyday commands
 
 ```bash

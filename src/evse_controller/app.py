@@ -103,6 +103,7 @@ from evse_controller.energy_sessions import (
 from evse_controller.ev_readiness import ev_readiness_store
 from evse_controller.price_tiers import PRESETS
 from evse_controller.planner.version import SOLVER_VERSION
+from evse_controller.build_info import current_build_info
 from evse_controller.tariffs.octopus.battery_efficiency import (
     DASHBOARD_SOC_CAPACITY_KWH,
 )
@@ -1785,6 +1786,7 @@ def healthz():
     control loop returns 503 so the container runtime can restart it.
     """
     health = control_loop_health()
+    health["build"] = current_build_info().as_dict()
     return jsonify(health), 200 if health.get("ok") else 503
 
 
@@ -1821,6 +1823,7 @@ def get_status():
     return jsonify({
         'current_state': current_state,
         'battery_soc': battery_soc,
+        'build': current_build_info().as_dict(),
         'next_event': {
             'timestamp': next_event.timestamp.isoformat(),
             'state': next_event.state

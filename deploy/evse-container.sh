@@ -136,7 +136,24 @@ wait_for_health() {
     return 1
 }
 
+set_build_env() {
+    EVSE_BUILD_COMMIT="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || true)"
+    EVSE_BUILD_REF="$(git -C "$ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+    EVSE_BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    if [ -n "$EVSE_BUILD_COMMIT" ]; then
+        if [ -n "$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null || true)" ]; then
+            EVSE_BUILD_DIRTY=true
+        else
+            EVSE_BUILD_DIRTY=false
+        fi
+    else
+        EVSE_BUILD_DIRTY=""
+    fi
+    export EVSE_BUILD_COMMIT EVSE_BUILD_REF EVSE_BUILD_TIME EVSE_BUILD_DIRTY
+}
+
 pull_or_build() {
+    set_build_env
     local force_build="${1:-0}"
     if [ "$force_build" = "1" ]; then
         echo "Building the image from source."
@@ -270,6 +287,7 @@ EOF
 
 update_cmd() {
     local old_image="" mode
+    set_build_env
     old_image="$(compose images -q controller 2>/dev/null | head -n 1 || true)"
     mode="$(get_env EVSE_IMAGE_MODE pull)"
 
@@ -404,7 +422,7 @@ main() {
         status) compose ps ;;
         logs) compose logs -f --tail 200 controller ;;
         pull) compose pull controller ;;
-        build) compose build ;;
+        build) set_build_env; compose build ;;
         backup) backup_cmd "$@" ;;
         restore) restore_cmd "$@" ;;
         *) usage; die "unknown command: $command" ;;

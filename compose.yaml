@@ -5,7 +5,13 @@ services:
     # The published multi-arch image is the normal path.  The build block is
     # a fallback for a source checkout before an image is available.
     image: ${EVSE_IMAGE:-ghcr.io/robynrox/evse-controller:latest}
-    build: .
+    build:
+      context: .
+      args:
+        GIT_COMMIT: ${EVSE_BUILD_COMMIT:-}
+        GIT_REF: ${EVSE_BUILD_REF:-}
+        BUILD_TIME: ${EVSE_BUILD_TIME:-}
+        GIT_DIRTY: ${EVSE_BUILD_DIRTY:-}
     restart: unless-stopped
     init: true
     # host is useful on a dedicated Pi/laptop (mDNS and device discovery);

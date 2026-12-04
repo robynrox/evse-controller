@@ -1,10 +1,18 @@
 FROM python:3.12-slim
 
 ARG DEBIAN_FRONTEND=noninteractive
+ARG GIT_COMMIT=
+ARG GIT_REF=
+ARG BUILD_TIME=
+ARG GIT_DIRTY=
 ENV POETRY_VIRTUALENVS_CREATE=false \
     POETRY_NO_INTERACTION=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+    PIP_NO_CACHE_DIR=1 \
+    EVSE_BUILD_COMMIT=${GIT_COMMIT} \
+    EVSE_BUILD_REF=${GIT_REF} \
+    EVSE_BUILD_TIME=${BUILD_TIME} \
+    EVSE_BUILD_DIRTY=${GIT_DIRTY}
 
 # gcc is only needed to build the netifaces extension for evse-discovery.
 # Install the dependencies and remove the compiler in the same layer so the
