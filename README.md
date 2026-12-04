@@ -126,7 +126,9 @@ Python 3.12 and Poetry are only needed for the development/source path.
 
    This pulls the published multi-arch image, or builds locally if no image is
    available, starts the service with a restart policy and healthcheck, and
-   keeps the data in a persistent volume. Useful options:
+   keeps the data in a persistent volume. If the default host port is already
+   in use, the installer chooses a free primary/fallback pair and prints the
+   URL. Useful options:
 
    ```bash
    # Dedicated Pi/laptop: host networking, data on an SSD
@@ -171,9 +173,10 @@ Python 3.12 and Poetry are only needed for the development/source path.
   to configure the application:
 
   A. Web Interface (recommended):
-  Start the controller, then open http://localhost:5000/config (or the port
-  chosen with `--port`). The setup wizard covers device discovery, tariff and
-  SoC floors, and the main control options. In a default container install the
+  Start the controller, then open the URL printed by the installer (normally
+  http://localhost:5000/config, or a free port if 5000 was already in use).
+  The setup wizard covers device discovery, tariff and SoC floors, and the main
+  control options. In a default container install the
   config file lives in the named data volume; use the web interface, or install
   with `--data-dir /path/to/data` if you want to edit it on the host.
 
@@ -304,7 +307,8 @@ Python 3.12 and Poetry are only needed for the development/source path.
 4. **Start the Application**
 
    If you used the container install above, it is already running. Access the
-   web interface at http://localhost:5000 (or the port chosen with `--port`).
+   web interface at the URL printed by the installer (normally
+   http://localhost:5000, or a free port if 5000 was already in use).
 
    Otherwise use the source/Poetry path below.
 

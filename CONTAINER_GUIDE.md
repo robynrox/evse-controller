@@ -97,9 +97,11 @@ The installer:
 3. waits for `/healthz` to report healthy;
 4. prints the configuration URL and data location.
 
-Open <http://localhost:5000/config> and complete the web wizard. A fresh
-install writes a default config with the simulator enabled, so the UI is
-available before any hardware is configured.
+If no port is supplied and the default host port is already in use, the
+installer chooses the first free primary and fallback ports, writes them to
+`.env`, and prints the resulting URL. Open that URL and complete the web
+wizard. A fresh install writes a default config with the simulator enabled, so
+the UI is available before any hardware is configured.
 
 The image is published as `ghcr.io/robynrox/evse-controller`. Anonymous pulls
 work when the GHCR package is public; if it is still private, run
@@ -121,15 +123,20 @@ Pass options to `install.sh` or `deploy/evse-container.sh install`:
 |---|---|
 | `--data-dir PATH` | Bind-mount this directory at `/c/data` instead of using the named volume |
 | `--host-network` | Use host networking (recommended on a dedicated Pi or laptop) |
-| `--port PORT` | Publish the web UI on `PORT` instead of 5000 (bridge only) |
-| `--fallback-port PORT` | Publish the app's 5001 fallback port |
+| `--port PORT` | Publish the web UI on `PORT` instead of the first free port (bridge only) |
+| `--fallback-port PORT` | Publish the app's fallback port instead of the next free port |
 | `--tag TAG` | Pull a specific image tag |
 | `--timezone TZ` | Set the container time zone |
 | `--build` | Build from the current source tree instead of pulling |
 
 The installer writes the chosen values to `.env` in the project root. Compose
 reads that file on every command. Edit it directly if you prefer, or delete it
-to return to the defaults.
+to let the installer choose free host ports again.
+
+The host ports do not have to match the ports inside the container: the app
+still listens on 5000, or its 5001 fallback, and the published host ports are
+mapped to those. On macOS, AirPlay Receiver often occupies 5000; the installer
+will normally select 5001 and 5002 instead.
 
 ### Host networking or bridge?
 
@@ -286,6 +293,9 @@ cd evse-controller
 - **Synology/QNAP port conflicts:** many NAS web UIs already use 5000/5001.
   Map the controller somewhere else, as above, then use
   `http://nas-address:5055/config`.
+- **macOS port 5000:** AirPlay Receiver commonly listens on 5000. Either disable
+  AirPlay Receiver in System Settings or leave the port unspecified and let the
+  installer choose a free pair; the chosen URL is printed at the end.
 - **Prefer a bind mount:** NAS snapshot and backup tools can then see the data.
 - **Expect slower planning:** a low-power NAS may be closer to a Pi 4 than a
   laptop. Let it run and check the logs before relying on frequent DP planning.
