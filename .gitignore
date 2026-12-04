@@ -57,6 +57,7 @@ schedules.json
 evse_state.json
 data/
 backups/
+tmp/
 
 # System-specific
 .DS_Store
@@ -72,3 +73,7 @@ kotlin-poc/bin/
 kotlin-poc/build/
 kotlin-poc/.gradle/
 kotlin-poc/.kotlin/
+
+# Private directories not to be committed
+prod/
+
