@@ -44,6 +44,17 @@ def _fmt_pct(value) -> str:
     return "—" if value is None else f"{value:.1f}%"
 
 
+def _fmt_duration(value) -> str:
+    if value is None:
+        return "—"
+    seconds = float(value)
+    if seconds < 90:
+        return f"{seconds:.0f}s"
+    if seconds < 5400:
+        return f"{seconds / 60:.0f} min"
+    return f"{seconds / 3600:.1f} h"
+
+
 def _fmt_int(value) -> str:
     return "—" if value is None else f"{value:,}"
 
@@ -76,7 +87,7 @@ def register_battery_telemetry_routes(app, store=None) -> None:
     @app.route("/reports/battery-telemetry")
     def battery_telemetry_page():
         days, window_label = _requested_window()
-        samples = telemetry.power_samples(days=days)
+        segments = telemetry.power_segments(days=days)
         transitions = telemetry.soc_transitions(days=days)
         steps = aggregate_soc_steps(transitions)
         available = telemetry.available_days()
@@ -85,20 +96,20 @@ def register_battery_telemetry_routes(app, store=None) -> None:
         else:
             visible_days = available[:days]
 
-        charge_power = aggregate_power(samples, "charge")
-        discharge_power = aggregate_power(samples, "discharge")
-        charge_current = aggregate_power_by_current(samples, "charge")
-        discharge_current = aggregate_power_by_current(samples, "discharge")
+        charge_power = aggregate_power(segments, "charge")
+        discharge_power = aggregate_power(segments, "discharge")
+        charge_current = aggregate_power_by_current(segments, "charge")
+        discharge_current = aggregate_power_by_current(segments, "discharge")
         current_rows = [
             {"direction": "Charge", **row} for row in charge_current
         ] + [
             {"direction": "Discharge", **row}
             for row in discharge_current
         ]
-        latest_sample = max(
+        latest_segment = max(
             (
                 str(item.get("ts"))
-                for item in samples
+                for item in segments
                 if item.get("ts")
             ),
             default=None,
@@ -118,8 +129,8 @@ def register_battery_telemetry_routes(app, store=None) -> None:
             window_choices=WINDOW_CHOICES,
             date_range=_date_range(visible_days),
             days_available=len(visible_days),
-            sample_count=len(samples),
-            latest_sample=latest_sample,
+            segment_count=len(segments),
+            latest_segment=latest_segment,
             transition_count=len(transitions),
             charge_soc_count=len(steps["charge"]),
             discharge_soc_count=len(steps["discharge"]),
@@ -131,5 +142,6 @@ def register_battery_telemetry_routes(app, store=None) -> None:
             fmt_w=_fmt_w,
             fmt_wpa=_fmt_wpa,
             fmt_pct=_fmt_pct,
+            fmt_duration=_fmt_duration,
             fmt_int=_fmt_int,
         )

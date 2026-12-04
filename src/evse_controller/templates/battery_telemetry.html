@@ -147,14 +147,15 @@
             discharging. It records the reported SoC, the DC energy flowing
             into or out of the pack, and the commanded current setpoint so the
             planner's linear SoC model can later be replaced with measured
-            values.
+            values. Power is averaged over settled charge/discharge segments:
+            the first 30 seconds of every run are ignored.
         </p>
         <p class="muted">
-            The power tables are averaged samples; a cell is only shown once
-            there is data for that SoC and current pair. There is currently no
-            temperature sensor in the controller, so thermal throttling must
-            be inferred from an unexplained fall in power at a familiar
-            setpoint and SoC.
+            A power cell is only shown once there is settled data for that
+            SoC and current pair. Each cell is a time-weighted average, not a
+            count of instant samples. There is currently no temperature sensor
+            in the controller, so thermal throttling must be inferred from an
+            unexplained fall in power at a familiar setpoint and SoC.
         </p>
     </div>
 
@@ -192,9 +193,9 @@
             <div class="note">{{ date_range }}</div>
         </div>
         <div class="card">
-            <div class="label">Power samples</div>
-            <div class="value">{{ fmt_int(sample_count) }}</div>
-            <div class="note">active setpoint or power</div>
+            <div class="label">Power segments</div>
+            <div class="value">{{ fmt_int(segment_count) }}</div>
+            <div class="note">settled, time-weighted</div>
         </div>
         <div class="card">
             <div class="label">SoC transitions</div>
@@ -202,8 +203,8 @@
             <div class="note">one record per observed SoC change</div>
         </div>
         <div class="card">
-            <div class="label">Latest power sample</div>
-            <div class="value" style="font-size:14px;">{{ latest_sample or '—' }}</div>
+            <div class="label">Latest power segment</div>
+            <div class="value" style="font-size:14px;">{{ latest_segment or '—' }}</div>
             <div class="note">local time</div>
         </div>
         <div class="card">
@@ -270,8 +271,11 @@
     ] %}
     <h2 class="{{ css }}">{{ title }}</h2>
     <p class="legend">
-        Mean absolute AC power in each SoC/current cell. Hover a cell for the
-        sample count, mean DC power, efficiency and watts per amp.
+        Time-weighted mean absolute AC power in each SoC/current cell. A
+        current-setpoint or direction change starts a new run and another
+        30-second settling period; a SoC change starts a new row without
+        restarting that delay. Hover a cell for the segment count, settled
+        time, mean DC power, efficiency and watts per amp.
     </p>
     {% if data.rows %}
     <div class="table-wrap">
@@ -290,9 +294,9 @@
                     <th>{{ row.soc }}%</th>
                     {% for cell in row.cells %}
                         {% if cell %}
-                        <td title="{{ cell.ac_w.samples }} samples · DC {{ fmt_w(cell.dc_w.mean) }} · {{ fmt_pct(cell.efficiency.mean) }} · {{ fmt_wpa(cell.w_per_a.mean) }}">
+                        <td title="{{ cell.ac_w.segments }} segments · {{ fmt_duration(cell.ac_w.duration_s) }} · DC {{ fmt_w(cell.dc_w.mean) }} · {{ fmt_pct(cell.efficiency.mean) }} · {{ fmt_wpa(cell.w_per_a.mean) }}">
                             {{ fmt_w(cell.ac_w.mean) }}
-                            <div class="sub">{{ cell.ac_w.samples }}×</div>
+                            <div class="sub">{{ fmt_duration(cell.ac_w.duration_s) }}</div>
                         </td>
                         {% else %}
                         <td>—</td>
@@ -305,7 +309,7 @@
     </div>
     {% else %}
         <div class="empty">
-            No {{ 'charge' if css == 'dir-charge' else 'discharge' }} power samples yet.
+            No settled {{ 'charge' if css == 'dir-charge' else 'discharge' }} power segments yet.
             The table fills in as the car runs at different currents and SoCs.
         </div>
     {% endif %}
@@ -313,10 +317,10 @@
 
     <h2>Power by current setpoint</h2>
     <p class="legend">
-        The same samples averaged across all SoC values. A healthy charge or
-        discharge current should settle near its usual W/A ratio; a sustained
-        drop at the same setpoint is the pattern to investigate for thermal
-        throttling or a vehicle limit.
+        The same settled segments averaged across all SoC values. A healthy
+        charge or discharge current should settle near its usual W/A ratio; a
+        sustained drop at the same setpoint is the pattern to investigate for
+        thermal throttling or a vehicle limit.
     </p>
     {% if current_rows %}
     <div class="table-wrap">
@@ -329,7 +333,8 @@
                     <th>W/A</th>
                     <th>Mean DC</th>
                     <th>Efficiency</th>
-                    <th>Samples</th>
+                    <th>Segments</th>
+                    <th>Settled time</th>
                 </tr>
             </thead>
             <tbody>
@@ -341,19 +346,21 @@
                     <td>{{ fmt_wpa(row.w_per_a.mean) }}</td>
                     <td>{{ fmt_w(row.dc_w.mean) }}</td>
                     <td>{{ fmt_pct(row.efficiency.mean) }}</td>
-                    <td>{{ fmt_int(row.ac_w.samples) }}</td>
+                    <td>{{ fmt_int(row.ac_w.segments) }}</td>
+                    <td>{{ fmt_duration(row.ac_w.duration_s) }}</td>
                 </tr>
                 {% endfor %}
             </tbody>
         </table>
     </div>
     {% else %}
-        <div class="empty">No current-setpoint samples yet.</div>
+        <div class="empty">No current-setpoint segments yet.</div>
     {% endif %}
 
     <p class="muted">
         Data is stored under <code>state/battery_telemetry/</code> as one
-        append-only JSONL file per local day. Nothing is uploaded.
+        append-only JSONL file per local day. Power records are settled
+        segment averages; nothing is uploaded.
     </p>
 </div>
 {% endblock %}

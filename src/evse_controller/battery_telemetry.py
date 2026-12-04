@@ -10,10 +10,11 @@ planner's battery model:
 This module records them locally, without InfluxDB and without changing any
 control decision.  Two datasets are kept:
 
-``YYYY-MM-DD.power.jsonl``
-    Periodic samples of SoC, setpoint, AC/DC power and efficiency.  They are
-    used to build a power-vs-SoC-vs-current table and to spot unexplained
-    power loss (for example, thermal throttling).
+``YYYY-MM-DD.power_segments.jsonl``
+    One settled operating-point record each time a charge or discharge run
+    ends at a stable SoC and current setpoint.  The first 30 seconds are
+    discarded so the Wallbox startup knee and state transitions do not pull
+    the average down.  The remaining samples are integrated over time.
 
 ``YYYY-MM-DD.soc_steps.jsonl``
     One record each time the reported SoC changes, with the integrated DC
@@ -43,11 +44,11 @@ from evse_controller.utils.config import config
 from evse_controller.utils.logging_config import warning
 
 
-POWER_SUFFIX = ".power.jsonl"
+POWER_SUFFIX = ".power_segments.jsonl"
 SOC_STEP_SUFFIX = ".soc_steps.jsonl"
 
-#: A sample is written at most this often while the charger is active.
-DEFAULT_SAMPLE_INTERVAL_S = 30.0
+#: Discard this much of the start of every charge/discharge run.
+DEFAULT_SETTLE_SECONDS = 30.0
 #: A gap longer than this is treated as a restart and is not integrated.
 MAX_INTEGRATION_GAP_S = 300.0
 #: Transitions shorter than this are more likely to be a BMS artefact.
@@ -58,26 +59,41 @@ MAX_TRANSITION_DELTA_SOC = 5
 MIN_WH_PER_STEP = 20.0
 #: Ignore transitions that happened with almost no DC power.
 MIN_ABS_DC_POWER_W = 50.0
+#: A power segment must have at least this much settled data.
+MIN_SETTLED_DURATION_S = 1.0
+#: Treat very small currents as idle rather than as a direction.
+MIN_ACTIVE_CURRENT_A = 0.5
+#: Treat very small power as idle rather than as a charge/discharge segment.
+MIN_ACTIVE_POWER_W = 50.0
 
 
 @dataclass(frozen=True)
-class PowerSample:
-    """One periodic operating-point sample."""
+class PowerSegment:
+    """A time-weighted operating point at one SoC and current setpoint."""
 
     ts: str
+    started_ts: str
     soc: int
+    direction: str
     setpoint_a: float
     desired_a: float
-    state_current_a: float
-    ac_current_a: float
+    duration_s: float
+    settle_s: float
+    samples: int
     ac_power_w: float
     dc_power_w: float
+    ac_current_a: float
+    dc_current_a: float
     ac_voltage_v: float
     dc_voltage_v: float
-    dc_current_a: float
     efficiency_pct: float
+    ac_energy_wh: float
+    dc_energy_wh: float
     state: str
-    interval_s: float = 0.0
+    ac_power_min_w: float = 0.0
+    ac_power_max_w: float = 0.0
+    dc_power_min_w: float = 0.0
+    dc_power_max_w: float = 0.0
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -109,7 +125,7 @@ class SocTransition:
 
 @dataclass(frozen=True)
 class Stat:
-    """Mean and spread for one aggregated cell."""
+    """Mean and spread for one aggregated SoC-step cell."""
 
     samples: int
     mean: float
@@ -127,6 +143,26 @@ class Stat:
         }
 
 
+@dataclass(frozen=True)
+class WeightedStat:
+    """Time-weighted mean for one power cell."""
+
+    segments: int
+    duration_s: float
+    mean: float
+    minimum: float
+    maximum: float
+
+    def as_dict(self) -> dict:
+        return {
+            "segments": self.segments,
+            "duration_s": self.duration_s,
+            "mean": self.mean,
+            "minimum": self.minimum,
+            "maximum": self.maximum,
+        }
+
+
 def _stats(values: Iterable[float]) -> Optional[Stat]:
     data = [float(value) for value in values]
     if not data:
@@ -137,6 +173,28 @@ def _stats(values: Iterable[float]) -> Optional[Stat]:
         stdev=statistics.stdev(data) if len(data) > 1 else None,
         minimum=min(data),
         maximum=max(data),
+    )
+
+
+def _weighted_stat(pairs: Iterable[tuple[float, float]]) -> Optional[WeightedStat]:
+    """Mean of values weighted by seconds; each pair is (value, weight)."""
+    data = [
+        (float(value), float(weight))
+        for value, weight in pairs
+        if weight > 0 and math.isfinite(float(value))
+    ]
+    if not data:
+        return None
+    duration = sum(weight for _value, weight in data)
+    if duration <= 0:
+        return None
+    values = [value for value, _weight in data]
+    return WeightedStat(
+        segments=len(data),
+        duration_s=duration,
+        mean=sum(value * weight for value, weight in data) / duration,
+        minimum=min(values),
+        maximum=max(values),
     )
 
 
@@ -175,8 +233,8 @@ class BatteryTelemetryStore:
     def set_directory(self, directory) -> None:
         self._dir_override = Path(directory) if directory else None
 
-    def record_power(self, sample: PowerSample) -> None:
-        self._append(POWER_SUFFIX, sample.ts, sample.as_dict())
+    def record_power_segment(self, segment: PowerSegment) -> None:
+        self._append(POWER_SUFFIX, segment.ts, segment.as_dict())
 
     def record_soc_transition(self, transition: SocTransition) -> None:
         self._append(
@@ -200,7 +258,7 @@ class BatteryTelemetryStore:
             return []
         return sorted(days, reverse=True)
 
-    def power_samples(
+    def power_segments(
         self,
         days: Optional[int] = 30,
         *,
@@ -282,47 +340,364 @@ class BatteryTelemetryStore:
 
 
 class BatteryTelemetryRecorder:
-    """Integrate DC energy between SoC changes and write periodic samples."""
+    """Record settled power segments and integrated SoC-step energy."""
 
     def __init__(
         self,
         store: Optional[BatteryTelemetryStore] = None,
         *,
-        sample_interval_s: float = DEFAULT_SAMPLE_INTERVAL_S,
+        settle_seconds: float = DEFAULT_SETTLE_SECONDS,
         max_gap_s: float = MAX_INTEGRATION_GAP_S,
     ):
         self.store = store or BatteryTelemetryStore()
-        self.sample_interval_s = max(1.0, float(sample_interval_s))
+        self.settle_seconds = max(0.0, float(settle_seconds))
         self.max_gap_s = max(1.0, float(max_gap_s))
         self._lock = threading.Lock()
         self._last_ts: Optional[float] = None
-        self._last_soc: Optional[int] = None
-        self._transition_started: Optional[float] = None
-        self._dc_energy_wh = 0.0
-        self._ac_energy_wh = 0.0
-        self._dc_power_dt = 0.0
-        self._ac_power_dt = 0.0
-        self._setpoint_dt = 0.0
-        self._duration_s = 0.0
-        self._samples = 0
-        self._last_power_sample: Optional[float] = None
+
+        # Accumulators for the SoC-step table.  These run independently of
+        # the 30-second power-settling window.
+        self._soc_started: Optional[float] = None
+        self._soc_value: Optional[int] = None
+        self._soc_energy_wh = 0.0
+        self._soc_ac_energy_wh = 0.0
+        self._soc_dc_power_dt = 0.0
+        self._soc_ac_power_dt = 0.0
+        self._soc_setpoint_dt = 0.0
+        self._soc_duration_s = 0.0
+        self._soc_samples = 0
+
+        # Current settled power segment.
+        self._run_key: Optional[tuple[str, int]] = None
+        self._run_started: Optional[float] = None
+        self._settle_until: Optional[float] = None
+        self._segment_soc: Optional[int] = None
+        self._segment_started: Optional[float] = None
+        self._segment_direction: Optional[str] = None
+        self._segment_setpoint = 0.0
+        self._segment_desired = 0.0
+        self._segment_duration_s = 0.0
+        self._segment_samples = 0
+        self._segment_ac_energy_wh = 0.0
+        self._segment_dc_energy_wh = 0.0
+        self._segment_ac_power_dt = 0.0
+        self._segment_dc_power_dt = 0.0
+        self._segment_ac_current_dt = 0.0
+        self._segment_dc_current_dt = 0.0
+        self._segment_ac_voltage_dt = 0.0
+        self._segment_dc_voltage_dt = 0.0
+        self._segment_efficiency_dt = 0.0
+        self._segment_setpoint_dt = 0.0
+        self._segment_desired_dt = 0.0
+        self._segment_ac_min: Optional[float] = None
+        self._segment_ac_max: Optional[float] = None
+        self._segment_dc_min: Optional[float] = None
+        self._segment_dc_max: Optional[float] = None
+
+        # The observation at the start of the current interval.  A step change
+        # is observed at the end of an interval, so the interval belongs to
+        # the previous setpoint/Soc, not the new one.
+        self._last_ac_power = 0.0
+        self._last_dc_power = 0.0
+        self._last_ac_current = 0.0
+        self._last_dc_current = 0.0
+        self._last_ac_voltage = 0.0
+        self._last_dc_voltage = 0.0
+        self._last_efficiency = 0.0
+        self._last_setpoint = 0.0
+        self._last_desired = 0.0
 
     def reset(self) -> None:
-        """Forget the current interval, e.g. after a disconnect or restart."""
+        """Forget the current intervals, e.g. after a disconnect or restart."""
         with self._lock:
-            self._reset_locked()
+            self._flush_power_segment(self._last_ts)
+            self._reset_all_locked()
 
-    def _reset_locked(self) -> None:
+    def _reset_all_locked(self) -> None:
         self._last_ts = None
-        self._last_soc = None
-        self._transition_started = None
-        self._dc_energy_wh = 0.0
-        self._ac_energy_wh = 0.0
-        self._dc_power_dt = 0.0
-        self._ac_power_dt = 0.0
-        self._setpoint_dt = 0.0
-        self._duration_s = 0.0
-        self._samples = 0
+        self._last_ac_power = 0.0
+        self._last_dc_power = 0.0
+        self._last_ac_current = 0.0
+        self._last_dc_current = 0.0
+        self._last_ac_voltage = 0.0
+        self._last_dc_voltage = 0.0
+        self._last_efficiency = 0.0
+        self._last_setpoint = 0.0
+        self._last_desired = 0.0
+        self._reset_soc_interval_locked(None, None)
+        self._reset_power_run_locked()
+
+    def _remember_locked(
+        self,
+        *,
+        ac_power: float,
+        dc_power: float,
+        ac_current: float,
+        dc_current: float,
+        ac_voltage: float,
+        dc_voltage: float,
+        efficiency: float,
+        setpoint: float,
+        desired: float,
+    ) -> None:
+        self._last_ac_power = ac_power
+        self._last_dc_power = dc_power
+        self._last_ac_current = ac_current
+        self._last_dc_current = dc_current
+        self._last_ac_voltage = ac_voltage
+        self._last_dc_voltage = dc_voltage
+        self._last_efficiency = efficiency
+        self._last_setpoint = setpoint
+        self._last_desired = desired
+
+    def _reset_soc_interval_locked(
+        self, timestamp: Optional[float], soc: Optional[int]
+    ) -> None:
+        self._soc_started = timestamp
+        self._soc_value = soc
+        self._soc_energy_wh = 0.0
+        self._soc_ac_energy_wh = 0.0
+        self._soc_dc_power_dt = 0.0
+        self._soc_ac_power_dt = 0.0
+        self._soc_setpoint_dt = 0.0
+        self._soc_duration_s = 0.0
+        self._soc_samples = 0
+
+    def _reset_power_accumulators_locked(self) -> None:
+        self._segment_duration_s = 0.0
+        self._segment_samples = 0
+        self._segment_ac_energy_wh = 0.0
+        self._segment_dc_energy_wh = 0.0
+        self._segment_ac_power_dt = 0.0
+        self._segment_dc_power_dt = 0.0
+        self._segment_ac_current_dt = 0.0
+        self._segment_dc_current_dt = 0.0
+        self._segment_ac_voltage_dt = 0.0
+        self._segment_dc_voltage_dt = 0.0
+        self._segment_efficiency_dt = 0.0
+        self._segment_setpoint_dt = 0.0
+        self._segment_desired_dt = 0.0
+        self._segment_ac_min = None
+        self._segment_ac_max = None
+        self._segment_dc_min = None
+        self._segment_dc_max = None
+
+    def _reset_power_run_locked(self) -> None:
+        self._run_key = None
+        self._run_started = None
+        self._settle_until = None
+        self._segment_soc = None
+        self._segment_started = None
+        self._segment_direction = None
+        self._segment_setpoint = 0.0
+        self._segment_desired = 0.0
+        self._reset_power_accumulators_locked()
+
+    def _start_power_run_locked(
+        self,
+        timestamp: float,
+        soc: int,
+        direction: str,
+        setpoint: float,
+        desired: float,
+    ) -> None:
+        self._run_key = (direction, int(round(abs(setpoint))))
+        self._run_started = timestamp
+        self._settle_until = timestamp + self.settle_seconds
+        self._start_power_segment_locked(
+            timestamp, soc, direction, setpoint, desired
+        )
+
+    def _start_power_segment_locked(
+        self,
+        timestamp: float,
+        soc: int,
+        direction: str,
+        setpoint: float,
+        desired: float,
+    ) -> None:
+        self._reset_power_accumulators_locked()
+        self._segment_soc = soc
+        self._segment_started = timestamp
+        self._segment_direction = direction
+        self._segment_setpoint = setpoint
+        self._segment_desired = desired
+
+    def _accumulate_soc_interval_locked(
+        self,
+        dt: float,
+        *,
+        ac_power: float,
+        dc_power: float,
+        setpoint: float,
+    ) -> None:
+        self._soc_energy_wh += dc_power * dt / 3600.0
+        self._soc_ac_energy_wh += ac_power * dt / 3600.0
+        self._soc_dc_power_dt += dc_power * dt
+        self._soc_ac_power_dt += ac_power * dt
+        self._soc_setpoint_dt += setpoint * dt
+        self._soc_duration_s += dt
+        self._soc_samples += 1
+
+    def _accumulate_power_locked(
+        self,
+        timestamp: float,
+        *,
+        ac_power: float,
+        dc_power: float,
+        ac_current: float,
+        dc_current: float,
+        ac_voltage: float,
+        dc_voltage: float,
+        efficiency: float,
+        setpoint: float,
+        desired: float,
+    ) -> None:
+        if (
+            self._segment_soc is None
+            or self._settle_until is None
+            or self._last_ts is None
+        ):
+            return
+        start = max(self._last_ts, self._settle_until)
+        if timestamp <= start:
+            return
+        dt = timestamp - start
+        self._segment_duration_s += dt
+        self._segment_samples += 1
+        self._segment_ac_energy_wh += ac_power * dt / 3600.0
+        self._segment_dc_energy_wh += dc_power * dt / 3600.0
+        self._segment_ac_power_dt += ac_power * dt
+        self._segment_dc_power_dt += dc_power * dt
+        self._segment_ac_current_dt += ac_current * dt
+        self._segment_dc_current_dt += dc_current * dt
+        self._segment_ac_voltage_dt += ac_voltage * dt
+        self._segment_dc_voltage_dt += dc_voltage * dt
+        self._segment_efficiency_dt += efficiency * dt
+        self._segment_setpoint_dt += setpoint * dt
+        self._segment_desired_dt += desired * dt
+        self._segment_ac_min = (
+            ac_power
+            if self._segment_ac_min is None
+            else min(self._segment_ac_min, ac_power)
+        )
+        self._segment_ac_max = (
+            ac_power
+            if self._segment_ac_max is None
+            else max(self._segment_ac_max, ac_power)
+        )
+        self._segment_dc_min = (
+            dc_power
+            if self._segment_dc_min is None
+            else min(self._segment_dc_min, dc_power)
+        )
+        self._segment_dc_max = (
+            dc_power
+            if self._segment_dc_max is None
+            else max(self._segment_dc_max, dc_power)
+        )
+
+    def _flush_power_segment(self, timestamp: Optional[float]) -> None:
+        duration = self._segment_duration_s
+        if (
+            self._segment_soc is None
+            or self._segment_started is None
+            or duration < MIN_SETTLED_DURATION_S
+        ):
+            self._reset_power_accumulators_locked()
+            self._segment_soc = None
+            self._segment_started = None
+            return
+        ended = timestamp if timestamp is not None else self._segment_started
+        ac_power = self._segment_ac_power_dt / duration
+        dc_power = self._segment_dc_power_dt / duration
+        if self._segment_ac_energy_wh > 0 and self._segment_dc_energy_wh > 0:
+            efficiency = (
+                self._segment_dc_energy_wh
+                / self._segment_ac_energy_wh
+                * 100.0
+            )
+        elif (
+            self._segment_ac_energy_wh < 0
+            and self._segment_dc_energy_wh < 0
+        ):
+            efficiency = (
+                abs(self._segment_ac_energy_wh)
+                / abs(self._segment_dc_energy_wh)
+                * 100.0
+            )
+        else:
+            efficiency = self._segment_efficiency_dt / duration
+        segment = PowerSegment(
+            ts=_iso(datetime.fromtimestamp(ended)),
+            started_ts=_iso(
+                datetime.fromtimestamp(self._segment_started)
+            ),
+            soc=int(self._segment_soc),
+            direction=str(self._segment_direction or ""),
+            setpoint_a=self._segment_setpoint_dt / duration,
+            desired_a=self._segment_desired_dt / duration,
+            duration_s=duration,
+            settle_s=max(
+                0.0,
+                max(
+                    self._segment_started,
+                    self._settle_until or self._segment_started,
+                )
+                - self._segment_started,
+            ),
+            samples=self._segment_samples,
+            ac_power_w=ac_power,
+            dc_power_w=dc_power,
+            ac_current_a=self._segment_ac_current_dt / duration,
+            dc_current_a=self._segment_dc_current_dt / duration,
+            ac_voltage_v=self._segment_ac_voltage_dt / duration,
+            dc_voltage_v=self._segment_dc_voltage_dt / duration,
+            efficiency_pct=efficiency,
+            ac_energy_wh=self._segment_ac_energy_wh,
+            dc_energy_wh=self._segment_dc_energy_wh,
+            state=str(self._segment_direction or ""),
+            ac_power_min_w=self._segment_ac_min or 0.0,
+            ac_power_max_w=self._segment_ac_max or 0.0,
+            dc_power_min_w=self._segment_dc_min or 0.0,
+            dc_power_max_w=self._segment_dc_max or 0.0,
+        )
+        self.store.record_power_segment(segment)
+        self._reset_power_accumulators_locked()
+        self._segment_soc = None
+        self._segment_started = None
+
+    def _record_soc_transition(
+        self, timestamp: float, end_soc: int
+    ) -> None:
+        if (
+            self._soc_value is None
+            or self._soc_started is None
+            or self._soc_duration_s <= 0
+        ):
+            return
+        transition = SocTransition(
+            ts=_iso(datetime.fromtimestamp(timestamp)),
+            started_ts=_iso(
+                datetime.fromtimestamp(self._soc_started)
+            ),
+            start_soc=int(self._soc_value),
+            end_soc=int(end_soc),
+            energy_wh=self._soc_energy_wh,
+            ac_energy_wh=self._soc_ac_energy_wh,
+            duration_s=self._soc_duration_s,
+            avg_dc_power_w=(
+                self._soc_dc_power_dt / self._soc_duration_s
+            ),
+            avg_ac_power_w=(
+                self._soc_ac_power_dt / self._soc_duration_s
+            ),
+            avg_setpoint_a=(
+                self._soc_setpoint_dt / self._soc_duration_s
+            ),
+            samples=self._soc_samples,
+        )
+        self.store.record_soc_transition(transition)
 
     def observe(
         self,
@@ -351,16 +726,19 @@ class BatteryTelemetryRecorder:
         timestamp = float(now if now is not None else time.time())
         soc_value = _number(soc)
         if not connected or soc_value is None:
-            self.reset()
+            with self._lock:
+                self._flush_power_segment(self._last_ts)
+                self._reset_all_locked()
             return
         soc_int = int(round(soc_value))
         if soc_int < 0 or soc_int > 100:
-            self.reset()
+            with self._lock:
+                self._flush_power_segment(self._last_ts)
+                self._reset_all_locked()
             return
 
         setpoint = _number(setpoint_a) or 0.0
         desired = _number(desired_a) or 0.0
-        state_current = _number(state_current_a) or 0.0
         ac_current = _number(ac_current_a) or 0.0
         ac_power = _number(ac_power_w) or 0.0
         dc_power = _number(dc_power_w) or 0.0
@@ -368,181 +746,135 @@ class BatteryTelemetryRecorder:
         dc_voltage = _number(dc_voltage_v) or 0.0
         dc_current = _number(dc_current_a) or 0.0
         efficiency = _number(efficiency_pct) or 0.0
+        direction = (
+            "charge"
+            if setpoint > MIN_ACTIVE_CURRENT_A
+            else "discharge"
+            if setpoint < -MIN_ACTIVE_CURRENT_A
+            else None
+        )
+        active = direction is not None and (
+            abs(ac_power) >= MIN_ACTIVE_POWER_W
+            or abs(dc_power) >= MIN_ACTIVE_POWER_W
+        )
 
         with self._lock:
             if self._last_ts is None:
                 self._last_ts = timestamp
-                self._last_soc = soc_int
-                self._transition_started = timestamp
-                self._maybe_power_sample(
-                    timestamp,
-                    soc_int,
-                    setpoint,
-                    desired,
-                    state_current,
-                    ac_current,
-                    ac_power,
-                    dc_power,
-                    ac_voltage,
-                    dc_voltage,
-                    dc_current,
-                    efficiency,
-                    state,
+                self._remember_locked(
+                    ac_power=ac_power,
+                    dc_power=dc_power,
+                    ac_current=ac_current,
+                    dc_current=dc_current,
+                    ac_voltage=ac_voltage,
+                    dc_voltage=dc_voltage,
+                    efficiency=efficiency,
+                    setpoint=setpoint,
+                    desired=desired,
                 )
+                self._reset_soc_interval_locked(timestamp, soc_int)
+                if active:
+                    self._start_power_run_locked(
+                        timestamp, soc_int, direction, setpoint, desired
+                    )
+                else:
+                    self._reset_power_run_locked()
                 return
 
             dt = timestamp - self._last_ts
             if dt <= 0:
                 return
             if dt > self.max_gap_s:
-                self._reset_locked()
+                self._flush_power_segment(self._last_ts)
+                self._reset_all_locked()
                 self._last_ts = timestamp
-                self._last_soc = soc_int
-                self._transition_started = timestamp
-                self._maybe_power_sample(
-                    timestamp,
-                    soc_int,
-                    setpoint,
-                    desired,
-                    state_current,
-                    ac_current,
-                    ac_power,
-                    dc_power,
-                    ac_voltage,
-                    dc_voltage,
-                    dc_current,
-                    efficiency,
-                    state,
+                self._remember_locked(
+                    ac_power=ac_power,
+                    dc_power=dc_power,
+                    ac_current=ac_current,
+                    dc_current=dc_current,
+                    ac_voltage=ac_voltage,
+                    dc_voltage=dc_voltage,
+                    efficiency=efficiency,
+                    setpoint=setpoint,
+                    desired=desired,
                 )
+                self._reset_soc_interval_locked(timestamp, soc_int)
+                if active:
+                    self._start_power_run_locked(
+                        timestamp, soc_int, direction, setpoint, desired
+                    )
                 return
 
-            self._dc_energy_wh += dc_power * dt / 3600.0
-            self._ac_energy_wh += ac_power * dt / 3600.0
-            self._dc_power_dt += dc_power * dt
-            self._ac_power_dt += ac_power * dt
-            self._setpoint_dt += setpoint * dt
-            self._duration_s += dt
-            self._samples += 1
-
-            if soc_int != self._last_soc:
-                self._record_transition_locked(timestamp, soc_int)
-                self._last_soc = soc_int
-                self._transition_started = timestamp
-                self._dc_energy_wh = 0.0
-                self._ac_energy_wh = 0.0
-                self._dc_power_dt = 0.0
-                self._ac_power_dt = 0.0
-                self._setpoint_dt = 0.0
-                self._duration_s = 0.0
-                self._samples = 0
-
-            self._maybe_power_sample(
+            # SoC-step energy uses the whole interval, including the startup
+            # knee; the power table alone uses the settled portion.
+            self._accumulate_soc_interval_locked(
+                dt,
+                ac_power=self._last_ac_power,
+                dc_power=self._last_dc_power,
+                setpoint=self._last_setpoint,
+            )
+            self._accumulate_power_locked(
                 timestamp,
-                soc_int,
-                setpoint,
-                desired,
-                state_current,
-                ac_current,
-                ac_power,
-                dc_power,
-                ac_voltage,
-                dc_voltage,
-                dc_current,
-                efficiency,
-                state,
+                ac_power=self._last_ac_power,
+                dc_power=self._last_dc_power,
+                ac_current=self._last_ac_current,
+                dc_current=self._last_dc_current,
+                ac_voltage=self._last_ac_voltage,
+                dc_voltage=self._last_dc_voltage,
+                efficiency=self._last_efficiency,
+                setpoint=self._last_setpoint,
+                desired=self._last_desired,
+            )
+
+            if soc_int != self._soc_value:
+                self._record_soc_transition(timestamp, soc_int)
+                self._reset_soc_interval_locked(timestamp, soc_int)
+
+            if not active or direction is None:
+                self._flush_power_segment(timestamp)
+                self._reset_power_run_locked()
+                self._remember_locked(
+                    ac_power=ac_power,
+                    dc_power=dc_power,
+                    ac_current=ac_current,
+                    dc_current=dc_current,
+                    ac_voltage=ac_voltage,
+                    dc_voltage=dc_voltage,
+                    efficiency=efficiency,
+                    setpoint=setpoint,
+                    desired=desired,
+                )
+                self._last_ts = timestamp
+                return
+
+            key = (direction, int(round(abs(setpoint))))
+            if self._run_key is None:
+                self._start_power_run_locked(
+                    timestamp, soc_int, direction, setpoint, desired
+                )
+            elif key != self._run_key:
+                self._flush_power_segment(timestamp)
+                self._start_power_run_locked(
+                    timestamp, soc_int, direction, setpoint, desired
+                )
+            elif soc_int != self._segment_soc:
+                self._flush_power_segment(timestamp)
+                self._start_power_segment_locked(
+                    timestamp, soc_int, direction, setpoint, desired
+                )
+            self._remember_locked(
+                ac_power=ac_power,
+                dc_power=dc_power,
+                ac_current=ac_current,
+                dc_current=dc_current,
+                ac_voltage=ac_voltage,
+                dc_voltage=dc_voltage,
+                efficiency=efficiency,
+                setpoint=setpoint,
+                desired=desired,
             )
             self._last_ts = timestamp
-
-    def _record_transition_locked(
-        self, timestamp: float, end_soc: int
-    ) -> None:
-        if (
-            self._last_soc is None
-            or self._transition_started is None
-            or self._duration_s <= 0
-        ):
-            return
-        transition = SocTransition(
-            ts=_iso(datetime.fromtimestamp(timestamp)),
-            started_ts=_iso(
-                datetime.fromtimestamp(self._transition_started)
-            ),
-            start_soc=int(self._last_soc),
-            end_soc=int(end_soc),
-            energy_wh=self._dc_energy_wh,
-            ac_energy_wh=self._ac_energy_wh,
-            duration_s=self._duration_s,
-            avg_dc_power_w=(
-                self._dc_power_dt / self._duration_s
-                if self._duration_s
-                else 0.0
-            ),
-            avg_ac_power_w=(
-                self._ac_power_dt / self._duration_s
-                if self._duration_s
-                else 0.0
-            ),
-            avg_setpoint_a=(
-                self._setpoint_dt / self._duration_s
-                if self._duration_s
-                else 0.0
-            ),
-            samples=self._samples,
-        )
-        self.store.record_soc_transition(transition)
-
-    def _maybe_power_sample(
-        self,
-        timestamp: float,
-        soc: int,
-        setpoint: float,
-        desired: float,
-        state_current: float,
-        ac_current: float,
-        ac_power: float,
-        dc_power: float,
-        ac_voltage: float,
-        dc_voltage: float,
-        dc_current: float,
-        efficiency: float,
-        state: str,
-    ) -> None:
-        if (
-            self._last_power_sample is not None
-            and timestamp - self._last_power_sample < self.sample_interval_s
-        ):
-            return
-        active = (
-            abs(setpoint) >= 0.5
-            or abs(ac_power) >= 50.0
-            or abs(dc_power) >= 50.0
-        )
-        if not active:
-            return
-        interval = (
-            0.0
-            if self._last_power_sample is None
-            else timestamp - self._last_power_sample
-        )
-        self.store.record_power(
-            PowerSample(
-                ts=_iso(datetime.fromtimestamp(timestamp)),
-                soc=soc,
-                setpoint_a=setpoint,
-                desired_a=desired,
-                state_current_a=state_current,
-                ac_current_a=ac_current,
-                ac_power_w=ac_power,
-                dc_power_w=dc_power,
-                ac_voltage_v=ac_voltage,
-                dc_voltage_v=dc_voltage,
-                dc_current_a=dc_current,
-                efficiency_pct=efficiency,
-                state=state,
-                interval_s=interval,
-            )
-        )
-        self._last_power_sample = timestamp
 
 
 def aggregate_soc_steps(
@@ -601,32 +933,53 @@ def aggregate_soc_steps(
     }
 
 
+def _segment_direction(item: dict) -> Optional[str]:
+    direction = str(item.get("direction") or "")
+    if direction in ("charge", "discharge"):
+        return direction
+    setpoint = _number(item.get("setpoint_a"))
+    if setpoint is None:
+        return None
+    if setpoint > MIN_ACTIVE_CURRENT_A:
+        return "charge"
+    if setpoint < -MIN_ACTIVE_CURRENT_A:
+        return "discharge"
+    return None
+
+
 def aggregate_power(
-    samples: Iterable[dict],
+    segments: Iterable[dict],
     direction: str,
     *,
-    min_abs_setpoint_a: float = 0.5,
+    min_abs_setpoint_a: float = MIN_ACTIVE_CURRENT_A,
 ) -> dict:
-    """Average power by integer SoC and integer current setpoint."""
+    """Time-weighted power by integer SoC and integer current setpoint."""
     if direction not in ("charge", "discharge"):
         raise ValueError("direction must be 'charge' or 'discharge'")
-    cells: dict[tuple[int, int], dict[str, list[float]]] = defaultdict(
-        lambda: {
-            "ac_w": [],
-            "dc_w": [],
-            "efficiency": [],
-            "w_per_a": [],
-        }
+    cells: dict[tuple[int, int], dict[str, list[tuple[float, float]]]] = (
+        defaultdict(
+            lambda: {
+                "ac_w": [],
+                "dc_w": [],
+                "efficiency": [],
+                "w_per_a": [],
+            }
+        )
     )
-    for item in samples:
+    for item in segments:
         soc = _number(item.get("soc"))
         setpoint = _number(item.get("setpoint_a"))
-        if soc is None or setpoint is None:
+        duration = _number(item.get("duration_s"))
+        if (
+            soc is None
+            or setpoint is None
+            or duration is None
+            or duration <= 0
+        ):
             continue
         if abs(setpoint) < min_abs_setpoint_a:
             continue
-        sample_direction = "charge" if setpoint > 0 else "discharge"
-        if sample_direction != direction:
+        if _segment_direction(item) != direction:
             continue
         soc_bin = int(round(soc))
         current_bin = int(round(abs(setpoint)))
@@ -636,11 +989,13 @@ def aggregate_power(
         dc_power = abs(_number(item.get("dc_power_w")) or 0.0)
         efficiency = _number(item.get("efficiency_pct"))
         entry = cells[(soc_bin, current_bin)]
-        entry["ac_w"].append(ac_power)
-        entry["dc_w"].append(dc_power)
+        entry["ac_w"].append((ac_power, duration))
+        entry["dc_w"].append((dc_power, duration))
         if efficiency is not None and efficiency > 0:
-            entry["efficiency"].append(efficiency)
-        entry["w_per_a"].append(ac_power / abs(setpoint))
+            entry["efficiency"].append((efficiency, duration))
+        entry["w_per_a"].append(
+            (ac_power / abs(setpoint), duration)
+        )
 
     currents = sorted({current for _soc, current in cells})
     rows = []
@@ -653,10 +1008,12 @@ def aggregate_power(
                 continue
             row["cells"].append(
                 {
-                    "ac_w": _stats(entry["ac_w"]),
-                    "dc_w": _stats(entry["dc_w"]),
-                    "efficiency": _stats(entry["efficiency"]),
-                    "w_per_a": _stats(entry["w_per_a"]),
+                    "ac_w": _weighted_stat(entry["ac_w"]),
+                    "dc_w": _weighted_stat(entry["dc_w"]),
+                    "efficiency": _weighted_stat(
+                        entry["efficiency"]
+                    ),
+                    "w_per_a": _weighted_stat(entry["w_per_a"]),
                 }
             )
         rows.append(row)
@@ -664,15 +1021,15 @@ def aggregate_power(
 
 
 def aggregate_power_by_current(
-    samples: Iterable[dict],
+    segments: Iterable[dict],
     direction: str,
     *,
-    min_abs_setpoint_a: float = 0.5,
+    min_abs_setpoint_a: float = MIN_ACTIVE_CURRENT_A,
 ) -> list[dict]:
-    """Average power by current setpoint, ignoring SoC."""
+    """Time-weighted power by current setpoint, ignoring SoC."""
     if direction not in ("charge", "discharge"):
         raise ValueError("direction must be 'charge' or 'discharge'")
-    buckets: dict[int, dict[str, list[float]]] = defaultdict(
+    buckets: dict[int, dict[str, list[tuple[float, float]]]] = defaultdict(
         lambda: {
             "ac_w": [],
             "dc_w": [],
@@ -680,23 +1037,30 @@ def aggregate_power_by_current(
             "w_per_a": [],
         }
     )
-    for item in samples:
+    for item in segments:
         setpoint = _number(item.get("setpoint_a"))
-        if setpoint is None or abs(setpoint) < min_abs_setpoint_a:
+        duration = _number(item.get("duration_s"))
+        if (
+            setpoint is None
+            or duration is None
+            or duration <= 0
+            or abs(setpoint) < min_abs_setpoint_a
+        ):
             continue
-        sample_direction = "charge" if setpoint > 0 else "discharge"
-        if sample_direction != direction:
+        if _segment_direction(item) != direction:
             continue
         current = int(round(abs(setpoint)))
         ac_power = abs(_number(item.get("ac_power_w")) or 0.0)
         dc_power = abs(_number(item.get("dc_power_w")) or 0.0)
         efficiency = _number(item.get("efficiency_pct"))
         bucket = buckets[current]
-        bucket["ac_w"].append(ac_power)
-        bucket["dc_w"].append(dc_power)
+        bucket["ac_w"].append((ac_power, duration))
+        bucket["dc_w"].append((dc_power, duration))
         if efficiency is not None and efficiency > 0:
-            bucket["efficiency"].append(efficiency)
-        bucket["w_per_a"].append(ac_power / abs(setpoint))
+            bucket["efficiency"].append((efficiency, duration))
+        bucket["w_per_a"].append(
+            (ac_power / abs(setpoint), duration)
+        )
 
     rows = []
     for current in sorted(buckets):
@@ -704,10 +1068,10 @@ def aggregate_power_by_current(
         rows.append(
             {
                 "current_a": current,
-                "ac_w": _stats(bucket["ac_w"]),
-                "dc_w": _stats(bucket["dc_w"]),
-                "efficiency": _stats(bucket["efficiency"]),
-                "w_per_a": _stats(bucket["w_per_a"]),
+                "ac_w": _weighted_stat(bucket["ac_w"]),
+                "dc_w": _weighted_stat(bucket["dc_w"]),
+                "efficiency": _weighted_stat(bucket["efficiency"]),
+                "w_per_a": _weighted_stat(bucket["w_per_a"]),
             }
         )
     return rows

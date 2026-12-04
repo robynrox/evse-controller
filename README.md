@@ -1944,15 +1944,20 @@ Two tables are built from the local daily JSONL files:
   measured energy is split evenly across the missing one-point steps; jumps
   larger than 5 points are ignored because they are more likely to be a
   recalibration or a missed reading. The raw transition is still stored.
-- **Power by SoC and current setpoint** — mean AC power in each SoC/current
-  cell, plus DC power and efficiency in the hover text. A separate summary by
-  current setpoint makes it easier to spot a sustained fall in power at a
-  familiar current, which is the pattern expected from thermal throttling.
+- **Power by SoC and current setpoint** — a time-weighted mean AC power in
+  each SoC/current cell, plus DC power and efficiency in the hover text. The
+  first 30 seconds of each charge or discharge run are ignored so the Wallbox
+  startup knee and state transitions do not contaminate the average. A change
+  of current setpoint or direction starts a new run; a SoC change starts a new
+  segment without restarting the settling delay. A separate summary by current
+  setpoint makes it easier to spot a sustained fall in power at a familiar
+  current, which is the pattern expected from thermal throttling.
 
-Data lives under `data/state/battery_telemetry/` as one `.power.jsonl` and one
-`.soc_steps.jsonl` file per local day. InfluxDB is not required. There is no
-temperature sensor in the controller, so throttling must currently be inferred
-from power loss rather than measured directly.
+Data lives under `data/state/battery_telemetry/` as one
+`.power_segments.jsonl` and one `.soc_steps.jsonl` file per local day. InfluxDB
+is not required. There is no temperature sensor in the controller, so
+throttling must currently be inferred from power loss rather than measured
+directly.
 
 #### Logging Section
 - `file_level`: Logging level for file output (DEBUG, INFO, WARNING, ERROR, CRITICAL)
