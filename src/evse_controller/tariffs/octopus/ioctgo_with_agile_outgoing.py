@@ -1,25 +1,58 @@
 from ..base import Tariff
-from .agile_rates import fetch_day_rates
+from .agile_rates import fetch_import_rates, fetch_rates
 from .battery_efficiency import BatteryEfficiencyModel, DASHBOARD_SOC_CAPACITY_KWH
 from evse_controller.drivers.EvseController import ControlState
 from evse_controller.utils.config import config
 from evse_controller.energy_sessions import (
+    EV_AWAY,
     FREE_IMPORT,
     GRID_SUPPORT,
     SLOT_MINUTES,
+    floor_to_slot,
     session_store,
 )
-from evse_controller.drivers.evse.async_interface import EvseAsyncState
+from evse_controller.ev_readiness import ev_readiness_store
+from evse_controller.drivers.evse.async_interface import (
+    DISCONNECTED_STATES,
+    EvseAsyncState,
+    EvseState,
+)
+from evse_controller.control_overrides import (
+    LiveOverride,
+    energy_weighted_export_price,
+    load_spike_override,
+    solar_spike_override,
+    worst_planned_export_price,
+)
+from evse_controller.forecasting.component import (
+    ComponentLoadModel,
+    MissingForecastWeather,
+    apply_component_load_to_slots,
+    weather_from_snapshot,
+)
 from evse_controller.load_profile import LoadProfile, SlotLoad
+from evse_controller.planner.dp import DpPlanner, PlanResult
+from evse_controller.planner.history import PlannerHistory
+from evse_controller.planner.labels import action_label
+from evse_controller.planner.inputs import (
+    build_planner_input,
+    uniform_load_prior,
+)
+from evse_controller.planner.soc_estimator import SocEstimator
+from evse_controller.planner.version import SOLVER_VERSION
+from evse_controller.price_tiers import IOG_PRESETS
+from evse_controller.solar_position import solar_position
+from evse_controller.tariffs.source import TariffSourceAdapter
 from evse_controller.utils.logging_config import debug, info, warning, error
+from evse_controller.weather import weather_refresher
 import threading
 import queue
 import math
 import copy
 from collections import deque
-from typing import Optional
+from typing import Any, Iterable, Mapping, Optional
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 import html as html_module
@@ -84,6 +117,8 @@ class DecisionSnapshot:
     store_decision: bool = False
     shortfall: bool = False
     import_rate_p: Optional[float] = None
+    # The buffer floor at decision time.  Kept under the historical field
+    # name; it is the lower discretionary floor, not the hard floor.
     house_floor_soc: Optional[float] = None
     charge_cap_percent: Optional[float] = None
     stored_cost_p: Optional[float] = None
@@ -100,15 +135,18 @@ class DecisionSnapshot:
 
 
 class IOctGoWithAgileOutgoingTariff(Tariff):
-    """Intelligent Octopus Go tariff with Agile Outgoing export display.
+    """Smart Octopus Go tariff with Agile Outgoing or fixed export display.
 
     This tariff combines:
-    - Intelligent Octopus Go import (cheap rate 23:30-05:30)
-    - Agile Outgoing export rate display on dashboard
+    - Intelligent Octopus Go import (cheap rate 23:30-05:30) or standard
+      Octopus Go import (cheap rate 00:30-05:30)
+    - Agile Outgoing or fixed-tier export display on the dashboard
     - Intelligent bidirectional load-following for solar charging
 
-    The dashboard shows a 48-cell visual strip of today's Agile Outgoing
-    export rates, allowing users to see peak export periods at a glance.
+    Standard Octopus Go is a special case of the same controller: only the
+    import window and the automatic OCPP handoff differ.  The dashboard shows
+    a 48-cell visual strip of today's export rates, allowing users to see peak
+    export periods at a glance.
 
     The tariff intelligently chooses between:
     - LOAD_FOLLOW_DISCHARGE: Export when current rates are favorable
@@ -123,31 +161,36 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
     full-charge rate, grid-support session slots lose the bulk-export rate and
     planned EV-away slots are left out entirely.
 
-    The four SoC limits are explicit: ``aggressive_soc_lower_limit`` (also the
-    23:30 target), ``conservative_soc_lower_limit``,
-    ``bulk_discharge_soc_lower_limit`` for priority exports, and
-    ``absolute_min_soc_percent`` as the hard protection floor.  Priority
-    exports whose price beats offsetting the house load get first claim and may
-    spend down to the bulk discharge floor.  Exports are planned before
-    lower-value house use: conservative coverage comes next, then surplus
-    exports and aggressive discharge, which use only headroom above the
-    aggressive floor that conservative does not need.
+    The three SoC floors are explicit percentages, always ordered
+    ``hard <= buffer <= bulk``.  ``hard_floor_soc`` is the protection floor.
+    ``buffer_floor_soc`` is the lower discretionary floor: house and grid-load
+    coverage may spend down to it with either conservative or aggressive
+    discharge, and the DP uses it as its single discretionary floor.
+    ``bulk_floor_soc`` is the higher discretionary floor: planned bulk and
+    priority exports stop there, while ordinary house coverage may still use
+    the buffer below it.  Priority exports whose price beats offsetting the
+    house load get first claim.  Exports are planned before lower-value house
+    use: conservative coverage comes next, then surplus exports and aggressive
+    discharge, which use the buffer.
 
-    If the projection is below the aggressive lower limit, the day is treated
-    as an energy shortfall.  High-value exports already planned are still
+    If the projection is below the buffer floor, the day is treated as an
+    energy shortfall.  High-value exports already planned are still
     protected:
 
-    - High-value export slots may still be planned down to the bulk discharge
-      floor, because their sale value beats covering the house at 3 A.
+    - Planned exports may still run down to the bulk floor, because their
+      sale value beats covering the house at 3 A.
     - While such a slot is still ahead, house discharge is paused so the pack
       is not spent before the export.  Surplus solar may still charge it.
-    - Between the aggressive and conservative lower limits, discharge covers
-      most of the house load but deliberately leaves a small import
-      (activation floored at the 3 A minimum, -0.5 A bias) so it does not
-      intentionally export.
-    - Below the conservative lower limit, discretionary house discharge stops;
-      the house imports and surplus solar may still charge.  Committed exports
-      can still run down to the bulk discharge floor.
+    - In the buffer zone (between the buffer and bulk floors), discharge may
+      cover the house or grid load with either conservative or aggressive
+      bias; the per-slot price gate chooses.  Conservative coverage leaves a
+      small import (activation floored at the 3 A minimum, -0.5 A bias) so it
+      does not intentionally export.
+    - Below the buffer floor, discretionary house discharge stops; the house
+      imports and surplus solar may still charge.  Planned exports can still
+      run down to the bulk floor.
+    - At or above the bulk floor, aggressive load-following is allowed and
+      planned bulk/priority exports may run down to the bulk floor.
     - The shortfall state is recalculated whenever the export plan is
       recalculated (slot boundaries, significant SoC changes, and rate
       refreshes), keeping the plan and discharge mode consistent.
@@ -228,6 +271,49 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         MIN_PROFIT_MARGIN_P_PER_KWH (float): Minimum profit margin, p/kWh
             delivered, required before cycling the battery or exporting
     """
+
+    #: Export prices come from the fetched Agile Outgoing series, not the
+    #: fixed ``time_of_use`` bands.  ``export_source: tiers`` switches this off
+    #: per instance so Outgoing/Prime can use the price table.
+    dynamic_export = True
+
+    #: Use the configured standard/cheap/peak import and export tiers.
+    uses_price_tiers = True
+
+    #: The outgoing-product presets all share this controller.
+    price_presets = IOG_PRESETS
+
+    #: Allow the planner to run at all.  The user-facing setting is
+    #: ``LEARNING_MODE``; ``preview`` records plans without changing control.
+    #: Tests disable this class-level switch by default.
+    ENABLE_SHADOW_PLANNER = True
+
+    #: Keep idle OCPP out of the way for this long after a control-mode or
+    #: hybrid-mode change, so the new plan can settle before a handoff arms.
+    IDLE_OCPP_SETTLE_SECONDS = 5 * 60.0
+
+    #: Retain the previous DP plan while the next one is being computed.  A
+    #: plan older than this is not trusted if repeated replans fail.
+    DP_PLAN_MAX_AGE_SECONDS = 2 * 60 * 60.0
+
+    #: Allow peak-rate grid charging to meet later high-value exports.  The
+    #: off-peak/session charging paths are unaffected; this only gates the
+    #: extra pre-export top-up.
+    ENABLE_EXPORT_RECHARGE = True
+
+    #: Extra SoC to leave above the export floor when buying pre-export
+    #: energy.  The floor is a hard operating limit, so a small buffer absorbs
+    #: forecast and efficiency error without materially oversizing the buy.
+    EXPORT_RECHARGE_BUFFER_SOC = 1.0
+
+    #: SoC resolution used by the shadow planner.  A 0.1% grid keeps the
+    #: integer-current transitions from creating large rounding artefacts in
+    #: the policy surface; the plan still runs in a few hundred milliseconds.
+    SHADOW_SOC_STEP_PERCENT = 0.1
+
+    #: House load assumed when the profile has no forecast for a slot.  A
+    #: zero would make exports look free and is not a safe planning default.
+    SHADOW_LOAD_FALLBACK_KW = 0.72
 
     # Agile Outgoing tariff codes by region
     AGILE_TARIFF_CODES = {
@@ -346,6 +432,26 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         """Initialize tariff with IOCTGO logic and Agile Outgoing rate fetching."""
         super().__init__(command_queue=command_queue)
 
+        # Resolve the configured standard/cheap/peak table once.  The Agile
+        # preset keeps the dynamic export series; Outgoing/Prime/no-export
+        # presets use the fixed tiers instead.  A preset for another product
+        # (e.g. Cosy) leaves this controller on its legacy bands so a tariff
+        # switch cannot silently apply someone else's prices.
+        if self.price_preset_accepted():
+            self._resolved_price_table = config.build_price_table()
+        else:
+            self._resolved_price_table = None
+        self.dynamic_export = (
+            self._resolved_price_table.dynamic_export
+            if self._resolved_price_table is not None
+            else True
+        )
+        self.dynamic_import = config.TARIFF_PRESET == "agile_import"
+        # Agile import storage must exist before the initial self-use value is
+        # computed below.
+        self.agile_import_rates = []
+        self.agile_import_rates_fetched_at = None
+
         # Where the ledger and today's saving are kept between runs.  Tests
         # pass a temporary file; production uses config.IOCTGO_AGILE_STATE_FILE.
         self._state_path_override = Path(state_path) if state_path else None
@@ -386,17 +492,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         # derated test unit.  If your Wallbox is physically derated, set
         # WALLBOX_MAX_CHARGE_CURRENT / WALLBOX_MAX_DISCHARGE_CURRENT to the
         # derated value (e.g. 16 A).
-        self.SOLAR_CHARGE_REFERENCE_CURRENT = config.WALLBOX_MIN_CHARGE_CURRENT
-        self.GRID_CHARGE_REFERENCE_CURRENT = config.WALLBOX_MAX_CHARGE_CURRENT
-        self.EXPORT_REFERENCE_CURRENT = config.WALLBOX_MAX_DISCHARGE_CURRENT
-
-        # Discharge to cover the house load runs at the minimum current in
-        # normal operation (~3 A, ~0.72 kW).  Using the export current here
-        # would over-value self-use storage by ~28% at 3 A.
-        self.SELF_USE_DISCHARGE_REFERENCE_CURRENT = max(
-            config.WALLBOX_MIN_DISCHARGE_CURRENT,
-            config.WALLBOX_MIN_CHARGE_CURRENT,
-        )
+        # Clamp the configured references to the EVSE's detected capability.
+        # The config can only make the limits stricter unless the explicit
+        # override flag is set for a register that is known to be wrong.
+        self._apply_hardware_limits()
 
         # Worst-case solar round trip, at the minimum harvest current.  The
         # live decision uses the surplus-derived current instead; this is the
@@ -408,17 +507,48 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         # Storage decision thresholds - TODO: move to config.yaml
         # Below this rate, always store solar energy regardless of other factors
         # This prevents exporting at trivial rates when energy may be needed later
-        self.STORAGE_FLOOR_THRESHOLD_P = config.IMPORT_LOW
+        self.STORAGE_FLOOR_THRESHOLD_P = self._import_cheap_p()
 
         # Self-use value threshold at the minimum harvest current.  The live
         # decision recomputes this from the actual harvest current.
         self.SELF_USE_VALUE_THRESHOLD_P = self.self_use_value_threshold_p()
         
         self.time_of_use = {
-            "low":  {"start": "23:30", "end": "05:30", "import_rate": config.IMPORT_LOW / 100, "export_rate": config.EXPORT_MID},
-            "high": {"start": "05:30", "end": "23:30", "import_rate": config.IMPORT_HIGH / 100, "export_rate": config.EXPORT_MID}
+            "low":  {"start": "23:30", "end": "05:30", "import_rate": self._import_cheap_p() / 100, "export_rate": self._export_standard_p()},
+            "high": {"start": "05:30", "end": "23:30", "import_rate": self._import_standard_p() / 100, "export_rate": self._export_standard_p()}
         }
+        # The resolved table is authoritative for the cheap window.  Standard
+        # Octopus Go uses 00:30-05:30; Intelligent Octopus Go uses 23:30-05:30.
+        table = self.resolved_price_table()
+        if table is not None:
+            cheap_windows = table.import_windows.get("cheap", ())
+            if cheap_windows:
+                cheap_start, cheap_end = cheap_windows[0].text.split("-")
+                self.time_of_use = {
+                    "low": {
+                        "start": cheap_start,
+                        "end": cheap_end,
+                        "import_rate": self._import_cheap_p() / 100,
+                        "export_rate": self._export_standard_p(),
+                    },
+                    "high": {
+                        "start": cheap_end,
+                        "end": cheap_start,
+                        "import_rate": self._import_standard_p() / 100,
+                        "export_rate": self._export_standard_p(),
+                    },
+                }
         
+        if self.dynamic_import:
+            self.time_of_use = {
+                "dynamic": {
+                    "start": "00:00",
+                    "end": "24:00",
+                    "import_rate": self._import_standard_p() / 100,
+                    "export_rate": self._export_standard_p(),
+                }
+            }
+
         # Agile Outgoing rate storage
         self.agile_rates = []  # List of {start, end, rate} dicts
         self.agile_rates_fetched_at = None
@@ -430,8 +560,6 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         
         # === IOCTGO CONFIGURABLE PARAMETERS ===
         self.BATTERY_CAPACITY_KWH = battery_capacity_kwh if battery_capacity_kwh is not None else config.IOCTGO_BATTERY_CAPACITY_KWH
-        self.MAX_CHARGE_CURRENT = config.WALLBOX_MAX_CHARGE_CURRENT
-        self.MAX_DISCHARGE_CURRENT = config.WALLBOX_MAX_DISCHARGE_CURRENT
         self.ENABLE_BULK_DISCHARGE = enable_bulk_discharge if enable_bulk_discharge is not None else config.IOCTGO_ENABLE_BULK_DISCHARGE
         
         bulk_discharge_start_time = bulk_discharge_start_time if bulk_discharge_start_time is not None else config.IOCTGO_BULK_DISCHARGE_START_TIME
@@ -447,8 +575,13 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self.GRID_IMPORT_THRESHOLD_HIGH_SOC = config.IOCTGO_GRID_IMPORT_THRESHOLD_HIGH_SOC
         self.GRID_IMPORT_THRESHOLD_LOW_SOC = config.IOCTGO_GRID_IMPORT_THRESHOLD_LOW_SOC
         
-        # OCPP parameters
-        self.SMART_OCPP_OPERATION = config.IOCTGO_SMART_OCPP_OPERATION
+        # OCPP parameters.  Standard Octopus Go has no supplier-scheduled
+        # OCPP charging, so it must not auto-trigger OCPP even when the
+        # Intelligent Octopus Go setting is enabled.
+        self.AUTO_OCPP_SUPPORTED = config.AUTO_OCPP_SUPPORTED
+        self.SMART_OCPP_OPERATION = (
+            config.IOCTGO_SMART_OCPP_OPERATION and self.AUTO_OCPP_SUPPORTED
+        )
         self._state_lock = threading.Lock()
         self.OCPP_ENABLE_TIME_STR = config.IOCTGO_OCPP_ENABLE_TIME
         self.OCPP_DISABLE_TIME_STR = config.IOCTGO_OCPP_DISABLE_TIME
@@ -457,29 +590,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self.OCPP_ENABLE_SOC_THRESHOLD = config.IOCTGO_OCPP_ENABLE_SOC_THRESHOLD
         self.OCPP_DISABLE_SOC_THRESHOLD = config.IOCTGO_OCPP_DISABLE_SOC_THRESHOLD
         
-        # Export optimization parameters
-        # The configured maximum is the Wallbox nameplate (7.2 kW by default,
-        # or the derated value if the unit is derated).  If both are present,
-        # use the lower of the configured cap and the model's AC power at the
-        # export current, so a 16 A unit plans 3.534 kW and a 32 A unit plans
-        # ~7.07 kW without exceeding a user-imposed export cap.
-        self.EXPORT_POWER_KW = min(
-            config.MAX_EXPORT_POWER_KW,
-            self.EFFICIENCY_MODEL.discharge_ac_power_kw(self.EXPORT_REFERENCE_CURRENT),
-        )
-        # Grid charge -> export round trip (~0.833; efficiency is flat above
-        # the measured 16 A point).
-        self.BATTERY_ROUND_TRIP_EFFICIENCY = (
-            self.EFFICIENCY_MODEL.round_trip_efficiency(
-                self.GRID_CHARGE_REFERENCE_CURRENT,
-                self.EXPORT_REFERENCE_CURRENT,
-            )
-        )
-        # Pack -> AC efficiency at the export current, ~0.943.  Used to turn
-        # an AC export energy into the stored energy (and SoC drop) it costs.
-        self.STORED_TO_AC_EFFICIENCY = self.EFFICIENCY_MODEL.discharge_efficiency(
-            self.EXPORT_REFERENCE_CURRENT
-        )
+        # Export power, round-trip efficiency and stored-to-AC efficiency are
+        # derived from the current references in _apply_hardware_limits().
 
         # SoC change percentages per slot (configured by user).  A zero
         # export loss or full-charge gain means "calculate from the measured
@@ -492,6 +604,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         
         # Planned export slots (calculated dynamically)
         self._planned_export_slots = []
+        # Planned grid-charge slots: off-peak charging plus any peak-rate
+        # top-up needed to serve high-value exports.
+        self._planned_import_slots = []
         # Per-slot stage-1 actions behind the plan: export, conservative or
         # idle.  The 23:30 projection and the explanation table replay this
         # map, so they cannot drift from the planner's own feasibility check.
@@ -507,6 +622,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         # so it must exist from construction rather than only after a fetch
         # that stored new data.
         self._rate_fetch_timer = None
+        self._import_rate_fetch_timer = None
         self._last_fetch_attempt = None
         self._last_fetch_date = None
         
@@ -523,13 +639,45 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._profile_day = None
         self._profile_slots = None
 
+        # Shadow DP and estimator history.  The planner never changes the
+        # heuristic's control decision; it records what it would have chosen so
+        # the plan-versus-actual report can build confidence before a switch.
+        self._history = PlannerHistory()
+        self._soc_estimator = None
+        self._last_reported_soc = None
+        self._last_estimator_at = None
+        self._last_soc_history_slot = -1
+        self._last_decision_history_key = None
+        self._last_shadow_slot = -1
+        self._last_shadow_soc = None
+        self._last_shadow_run = None
+        self._shadow_force_replan = False
+        self._last_component_shadow_run = None
+        self._last_dp_action = None
+        self._last_dp_blocked = False
+        self._last_live_override = None
+        self._follow_gate_voltage = 240.0
+        self._component_model = None
+        self._component_model_path = None
+        self._component_model_mtime = None
+        self._learning_mode = self._resolve_learning_mode()
+        self._mode_changed_at: Optional[datetime] = None
+        self._hybrid_discharge_mode = (
+            self._resolve_hybrid_discharge_mode()
+        )
+        self._shadow_enabled = (
+            self.ENABLE_SHADOW_PLANNER
+            and self._learning_mode
+            in ("preview", "control_hist", "control_comp")
+        )
+
         # House-load discharge policy, derived from the projected 23:30 SoC:
-        # ``aggressive`` at or above the aggressive lower limit,
-        # ``conservative`` between the conservative and aggressive limits,
-        # ``idle`` below the conservative floor (no discretionary house
-        # discharge; committed exports may still run down to the bulk floor),
-        # and ``inhibited`` below the hard protection floor.  Updated whenever
-        # the export plan is recalculated so the projection and the configured
+        # ``aggressive`` at or above the bulk floor, ``buffer`` between the
+        # buffer and bulk floors (house/grid coverage with either bias),
+        # ``idle`` below the buffer floor (no discretionary house discharge;
+        # planned exports may still run down to the bulk floor), and
+        # ``inhibited`` below the hard protection floor.  Updated whenever the
+        # export plan is recalculated so the projection and the configured
         # demand levels stay in step.
         self._energy_shortfall = False
         self._discharge_policy = "aggressive"
@@ -585,6 +733,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         # so the time spent away cannot be booked as if it had just happened.
         self._load_persisted_state()
 
+        # Recompute the threshold values that depend on the current/power
+        # references now that the whole object is initialised.
+        self.refresh_configuration()
+
         # Ensure OCPP is off
         from evse_controller.drivers.evse.ocpp_manager import ocpp_manager
         ocpp_manager.initialize()
@@ -593,39 +745,949 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         # Fetch rates at startup (async). Keep this last so the fetch thread
         # cannot run before the instance attributes it needs are initialised.
         self._fetch_rates_async()
+        self._fetch_import_rates_async()
+
+    @staticmethod
+    def _resolve_learning_mode() -> str:
+        """Return the configured Learning mode.
+
+        ``off`` is heuristic-only and stops the observer.  ``preview`` keeps
+        the heuristic in control while recording the DP plan.  ``control_hist``
+        and ``control_comp`` put the DP in control using the recorded or
+        component load input respectively.
+        """
+        mode = str(config.LEARNING_MODE or "preview").strip().lower()
+        if mode == "control":
+            mode = "control_hist"
+        if mode not in ("off", "preview", "control_hist", "control_comp"):
+            warning(
+                f"IOCTGO_AGILEOUT: Unknown Learning mode '{mode}'; "
+                "using preview."
+            )
+            return "preview"
+        return mode
+
+    @staticmethod
+    def _resolve_hybrid_discharge_mode() -> str:
+        """Return the configured hybrid discharge mode.
+
+        ``off`` keeps the normal fixed and pure-follow arcs.  ``aggressive``
+        adds floor-plus-follow discharge arcs with the +0.5 A aggressive bias.
+        """
+        mode = str(
+            config.LEARNING_HYBRID_DISCHARGE or "off"
+        ).strip().lower()
+        if mode not in ("off", "aggressive"):
+            warning(
+                f"IOCTGO_AGILEOUT: Unknown hybrid discharge mode '{mode}'; "
+                "using off."
+            )
+            return "off"
+        return mode
+
+    def set_hybrid_discharge_mode(self, mode: str) -> str:
+        """Change the hybrid discharge mode and reset the next plan."""
+        value = str(mode or "").strip().lower()
+        if value not in ("off", "aggressive"):
+            raise ValueError(f"Unknown hybrid discharge mode: {mode!r}")
+        changed = value != self._hybrid_discharge_mode
+        self._hybrid_discharge_mode = value
+        self._last_shadow_slot = -1
+        self._last_shadow_soc = None
+        self._shadow_force_replan = True
+        if changed:
+            self._last_shadow_run = None
+            self._last_component_shadow_run = None
+            self._last_dp_action = None
+            self._last_dp_blocked = False
+            # A changed arc set changes the selected plan.  Give the control
+            # loop time to rebuild it before an idle OCPP handoff can arm.
+            self._mode_changed_at = self.get_current_datetime()
+        info(f"IOCTGO_AGILEOUT: Hybrid discharge mode set to {value}")
+        return value
+
+    @property
+    def _dp_control_enabled(self) -> bool:
+        return self._learning_mode in ("control_hist", "control_comp")
+
+    @property
+    def learning_mode(self) -> str:
+        """The active control selection."""
+        return self._learning_mode
+
+    @property
+    def hybrid_discharge_mode(self) -> str:
+        """The active hybrid discharge setting."""
+        return self._hybrid_discharge_mode
+
+    def set_learning_mode(self, mode: str) -> str:
+        """Change the Learning mode at runtime and reset the next plan."""
+        value = str(mode or "").strip().lower()
+        if value == "control":
+            value = "control_hist"
+        if value not in ("off", "preview", "control_hist", "control_comp"):
+            raise ValueError(f"Unknown Learning mode: {mode!r}")
+        changed = value != self._learning_mode
+        self._learning_mode = value
+        if changed:
+            # The idle-OCPP source changes with the control selection, and
+            # the new plan needs a pass to replace the old one.  Hold off so
+            # a handoff cannot arm on a half-switched plan.
+            self._mode_changed_at = self.get_current_datetime()
+        self._shadow_enabled = (
+            self.ENABLE_SHADOW_PLANNER
+            and value in ("preview", "control_hist", "control_comp")
+        )
+        self._last_shadow_slot = -1
+        self._last_shadow_soc = None
+        self._shadow_force_replan = True
+        if changed:
+            self._last_shadow_run = None
+            self._last_component_shadow_run = None
+        self._last_dp_action = None
+        self._last_dp_blocked = False
+        self._last_live_override = None
+        info(f"IOCTGO_AGILEOUT: Learning mode set to {value}")
+        return value
+
+    def note_vehicle_returned(self) -> None:
+        """Rebuild the plan for a car that has come back before its window ends.
+
+        The measured reconnect SoC is the new anchor, so the next control pass
+        must discard the old export plan and shadow run rather than spend the
+        remaining away estimate or plan against the pre-trip SoC.
+        """
+        self._shadow_force_replan = True
+        self._last_shadow_slot = -1
+        self._last_shadow_soc = None
+        self._last_plan_slot = -1
+        self._last_plan_soc = -1
+        self._prev_battery_level = -1
+        self._last_dp_action = None
+        self._last_dp_blocked = False
+        # Re-anchor the estimator to the measured return SoC; do not plan
+        # from a pre-trip estimate.
+        self._soc_estimator = None
+        self._last_reported_soc = None
+        self._last_estimator_at = None
+        self._last_soc_history_slot = -1
+        # Do not retain a pre-trip DP run for this forced replan.
+        self._last_shadow_run = None
+        self._last_component_shadow_run = None
+        info("IOCTGO_AGILEOUT: EV returned; rebuilding the plan")
+
+    def _selected_dp_run(self) -> Optional[dict]:
+        if self._learning_mode == "control_comp":
+            return self._last_component_shadow_run
+        return self._last_shadow_run
+
+    @staticmethod
+    def _dp_action_for_slot(
+        run: Optional[dict], slot: int, day
+    ) -> Optional[dict]:
+        """Return the run's action for *slot* on *day*.
+
+        Older runs may not carry an action ``start``; those are accepted when
+        the run itself is for the same day.  This keeps replay and test runs
+        that predate the timestamp field usable.
+        """
+        if not run:
+            return None
+        run_day = run.get("day")
+        for action in run.get("actions") or []:
+            if action.get("slot") != slot:
+                continue
+            start = action.get("start")
+            if start:
+                try:
+                    if datetime.fromisoformat(str(start)).date() != day:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+            elif run_day not in (None, day.isoformat()):
+                continue
+            return action
+        return None
+
+    def _dp_run_usable(
+        self, run: Optional[dict], slot: int, now: datetime
+    ) -> bool:
+        """Whether *run* still covers this slot and is not too old."""
+        if self._dp_action_for_slot(run, slot, now.date()) is None:
+            return False
+        stamp = (run or {}).get("ts")
+        if not stamp:
+            # Historical/replay runs without a timestamp are accepted; real
+            # planner runs always carry one.
+            return True
+        try:
+            age = (now - datetime.fromisoformat(str(stamp))).total_seconds()
+        except (TypeError, ValueError):
+            return True
+        return age <= self.DP_PLAN_MAX_AGE_SECONDS
+
+    @staticmethod
+    def _dp_action_amps(action: Mapping[str, Any]) -> int:
+        commanded = action.get("commanded_current_a")
+        if commanded is not None:
+            return max(0, int(commanded))
+        return max(0, int(round(float(action.get("current_a") or 0.0))))
+
+    def _dp_action_range(
+        self, action: Mapping[str, Any]
+    ) -> tuple[int, int]:
+        minimum = int(math.ceil(self.MIN_DISCHARGE_CURRENT - 1e-9))
+        low = int(round(float(action.get("current_min_a") or 0.0)))
+        high = int(round(float(action.get("current_max_a") or 0.0)))
+        low = max(minimum, low)
+        high = max(low, high)
+        return low, high
+
+    def _hybrid_floor_is_fixed(self, floor: int) -> bool:
+        """True when the live house load is below the floor output.
+
+        An unconditional discharge-follow floor is a fixed discharge below
+        its own output and a load-follow above it.  Without a live power
+        snapshot, default to the load-follow form.
+        """
+        snapshot = self._read_power_snapshot()
+        if not snapshot:
+            return False
+        return snapshot["baseline_w"] < float(floor) * snapshot["voltage"]
+
+    def _dp_action_control(self, action: Mapping[str, Any]):
+        kind = str(action.get("kind") or "")
+        if kind == "idle":
+            return ControlState.DORMANT, None, None, "DP: Idle"
+        if kind == "charge":
+            amps = self._dp_action_amps(action)
+            return (
+                ControlState.CHARGE,
+                amps,
+                amps,
+                f"DP: Charge {amps}A",
+            )
+        if kind == "discharge":
+            amps = self._dp_action_amps(action)
+            return (
+                ControlState.DISCHARGE,
+                amps,
+                amps,
+                f"DP: Discharge {amps}A",
+            )
+        if kind == "follow_solar":
+            low, high = self._dp_action_range(action)
+            return (
+                ControlState.LOAD_FOLLOW_CHARGE,
+                low,
+                high,
+                f"DP: Harvest solar {low}-{high}A",
+            )
+        if kind in (
+            "follow_house_conservative",
+            "follow_house_aggressive",
+        ):
+            low, high = self._dp_action_range(action)
+            return (
+                ControlState.LOAD_FOLLOW_DISCHARGE,
+                low,
+                high,
+                f"DP: Cover house {low}-{high}A",
+            )
+        if kind.startswith("follow_house_floor"):
+            floor = int(round(float(action.get("floor_current_a") or 0)))
+            floor = max(
+                int(math.ceil(self.MIN_DISCHARGE_CURRENT - 1e-9)),
+                floor,
+            )
+            high = int(round(float(action.get("current_max_a") or 0)))
+            high = max(floor, high)
+            if self._hybrid_discharge_mode == "aggressive":
+                fixed = self._hybrid_floor_is_fixed(floor)
+                self._last_dp_hybrid_fixed = fixed
+                if fixed:
+                    return (
+                        ControlState.DISCHARGE,
+                        floor,
+                        floor,
+                        f"DP: Discharge floor {floor}A",
+                    )
+                return (
+                    ControlState.LOAD_FOLLOW_DISCHARGE,
+                    floor,
+                    high,
+                    f"DP: Discharge follow {floor}A+",
+                )
+            return (
+                ControlState.LOAD_FOLLOW_DISCHARGE,
+                floor,
+                high,
+                f"DP: Cover house {floor}A+",
+            )
+        if kind in (
+            "follow_bidirectional_conservative",
+            "follow_bidirectional_aggressive",
+        ):
+            return (
+                ControlState.LOAD_FOLLOW_BIDIRECTIONAL,
+                None,
+                None,
+                "DP: Bidirectional follow",
+            )
+        return None
+
+    def _dp_control_result(self, state, dayMinute: int):
+        """Return the DP actuator tuple for this slot, or None to fall back.
+
+        The previous run is retained while the next slot's plan is being
+        computed.  The run only has to contain an action for the current slot
+        on the current day; it does not have to have been generated in this
+        slot.  That prevents a brief heuristic fallback (and an OCPP off/on)
+        at slot boundaries.
+        """
+        current_slot = int(dayMinute) // 30
+        run = self._selected_dp_run()
+        now = self.get_current_datetime()
+        if not self._dp_run_usable(run, current_slot, now):
+            return None
+        action = self._dp_action_for_slot(
+            run, current_slot, now.date()
+        )
+        if action is None:
+            return None
+        self._last_dp_action = dict(action)
+        return self._dp_action_control(action)
+
+    def _dp_follow_gate(
+        self, action: Mapping[str, Any]
+    ) -> Optional[float]:
+        run = self._selected_dp_run()
+        if run is None:
+            return None
+        slot = action.get("slot")
+        input_row = next(
+            (
+                item
+                for item in run.get("inputs") or []
+                if item.get("slot") == slot
+            ),
+            None,
+        )
+        if not input_row:
+            return None
+        kind = str(action.get("kind") or "")
+        if kind.startswith("follow_house_floor"):
+            floor = action.get("floor_current_a")
+            if floor is None:
+                return None
+            try:
+                floor = float(floor)
+            except (TypeError, ValueError):
+                return None
+            if kind.endswith("balanced"):
+                entries = input_row.get(
+                    "follow_hybrid_balanced_floors"
+                ) or []
+                for entry in entries:
+                    if not entry or len(entry) < 2:
+                        continue
+                    if abs(float(entry[0]) - floor) < 1e-9:
+                        gate = entry[1]
+                        return None if gate is None else float(gate)
+                return None
+            entries = input_row.get("follow_hybrid_floors") or []
+            for entry in entries:
+                if not entry or len(entry) < 3:
+                    continue
+                if abs(float(entry[0]) - floor) < 1e-9:
+                    gate = (
+                        entry[2]
+                        if kind.endswith("aggressive")
+                        else entry[1]
+                    )
+                    return None if gate is None else float(gate)
+            return None
+        if kind == "follow_house_conservative":
+            key = "follow_conservative_gate_w"
+        elif kind == "follow_house_aggressive":
+            key = "follow_aggressive_gate_w"
+        elif kind.endswith("conservative"):
+            key = "follow_conservative_gate_w"
+        elif kind.endswith("aggressive"):
+            key = "follow_aggressive_gate_w"
+        else:
+            return None
+        try:
+            return float(input_row.get(key))
+        except (TypeError, ValueError):
+            return None
+
+    def _dp_action_blocked(self, state, action: Mapping[str, Any]) -> bool:
+        """Return True when a DP action would cross a hard SoC guard."""
+        kind = str(action.get("kind") or "")
+        battery_level = getattr(state, "battery_level", -1)
+        # Check the actual reported SoC, not only the projection-derived
+        # ``_discharge_inhibited`` flag.  A retained or estimator-based DP
+        # plan can otherwise command discharge while the pack is already at
+        # or below the absolute floor.
+        charge_blocked = (
+            battery_level < 0
+            or battery_level >= self.charge_cap_percent()
+        )
+        discharge_blocked = (
+            battery_level < 0
+            or battery_level <= self.hard_floor_soc()
+            or self._discharge_inhibited
+        )
+        if kind in ("charge", "follow_solar"):
+            return charge_blocked
+        if kind in (
+            "discharge",
+            "follow_house_conservative",
+            "follow_house_aggressive",
+        ) or kind.startswith("follow_house_floor"):
+            return discharge_blocked
+        if kind.startswith("follow_bidirectional"):
+            return charge_blocked or discharge_blocked
+        return False
+
+    def _current_import_price(self, current_slot: int) -> float:
+        """Import price for the current slot from the recorded DP input."""
+        run = self._selected_dp_run()
+        if run:
+            row = next(
+                (
+                    item
+                    for item in run.get("inputs") or []
+                    if item.get("slot") == current_slot
+                ),
+                None,
+            )
+            if row and row.get("import_p") is not None:
+                try:
+                    return float(row["import_p"])
+                except (TypeError, ValueError):
+                    pass
+        return float(self._import_standard_p())
+
+    def _worst_planned_export_rate(
+        self,
+        current_slot: int,
+        current_action: Optional[Mapping[str, Any]] = None,
+    ) -> float:
+        """Worst export price among the remaining planned export slots.
+
+        A load spike spends the marginal stored energy.  When several export
+        slots are planned, that energy comes first from the worst-priced one,
+        so the import avoided now only has to beat that price.  The plan's
+        actions already respect the SoC floor, so later priced slots that the
+        plan does not intend to reach are not counted.
+        """
+        run = self._selected_dp_run()
+        if not run:
+            return self._best_alternative_export_rate(current_slot)
+        actions = run.get("actions") or []
+        inputs = run.get("inputs") or []
+        current_horizon = None
+        if current_action:
+            current_horizon = current_action.get("horizon_index")
+        planned: list[tuple[float, float]] = []
+        for action in actions:
+            if current_horizon is not None:
+                if action.get("horizon_index", -1) <= current_horizon:
+                    continue
+            elif action.get("slot", -1) <= current_slot:
+                continue
+            ac_kw = action.get("ac_power_kw")
+            if ac_kw is None or float(ac_kw) >= 0:
+                continue
+            input_row = next(
+                (
+                    item
+                    for item in inputs
+                    if item.get("horizon_index")
+                    == action.get("horizon_index")
+                ),
+                None,
+            )
+            if input_row is None:
+                input_row = next(
+                    (
+                        item
+                        for item in inputs
+                        if item.get("slot") == action.get("slot")
+                    ),
+                    None,
+                )
+            if not input_row:
+                continue
+            export_p = input_row.get("export_p")
+            if export_p is None:
+                continue
+            load_kw = float(input_row.get("load_kw") or 0.0)
+            export_kw = max(0.0, -float(ac_kw) - load_kw)
+            if export_kw <= 0.0:
+                continue
+            planned.append((float(export_p), export_kw * 0.5))
+        worst = worst_planned_export_price(planned)
+        if worst is not None:
+            return worst
+        return self._best_alternative_export_rate(current_slot)
+
+    def _live_spike_override(
+        self,
+        current_slot: int,
+        dp_action: Optional[Mapping[str, Any]],
+        now,
+    ) -> Optional[LiveOverride]:
+        """A live load/solar override for an idle DP action, or ``None``.
+
+        The override is deliberately transient: it is recomputed from the
+        live measurement on every control cycle, so the next cycle returns to
+        the DP plan when the spike has gone.
+        """
+        if not self._dp_control_enabled or not dp_action:
+            return None
+        if str(dp_action.get("kind") or "") != "idle":
+            return None
+        snapshot = self._read_power_snapshot()
+        if not snapshot:
+            return None
+        try:
+            soc = float(snapshot.get("soc", -1))
+        except (TypeError, ValueError):
+            soc = -1.0
+        if soc < 0:
+            soc = (
+                float(self._last_shadow_soc)
+                if self._last_shadow_soc is not None
+                else -1.0
+            )
+        if soc < 0:
+            return None
+        floor = self._normal_discharge_floor()
+        target = ev_readiness_store.active()
+        if target is not None and now >= target.ready_by:
+            floor = max(floor, self._readiness_target_soc(target))
+        voltage = float(
+            snapshot.get("voltage") or config.WALLBOX_NOMINAL_VOLTAGE
+        )
+        min_discharge = int(
+            math.ceil(self.MIN_DISCHARGE_CURRENT - 1e-9)
+        )
+        max_discharge = int(self.MAX_DISCHARGE_CURRENT)
+        if not self._discharge_inhibited and bool(
+            config.LIVE_LOAD_SPIKE_OVERRIDE
+        ):
+            load = load_spike_override(
+                dp_action_kind="idle",
+                baseline_w=float(snapshot.get("baseline_w") or 0.0),
+                import_p=self._current_import_price(current_slot),
+                export_opportunity_p=self._worst_planned_export_rate(
+                    current_slot, dp_action
+                ),
+                soc=soc,
+                discharge_floor=floor,
+                min_current_a=min_discharge,
+                max_current_a=max_discharge,
+                voltage_v=voltage,
+                margin_p=self.MIN_PROFIT_MARGIN_P_PER_KWH,
+            )
+            if load is not None:
+                return load
+        floor_a, activation_w = self._solar_charge_floor_for_slot(
+            current_slot
+        )
+        return solar_spike_override(
+            dp_action_kind="idle",
+            surplus_w=float(snapshot.get("surplus_w") or 0.0),
+            charge_floor_a=floor_a,
+            activation_w=activation_w,
+            soc=soc,
+            charge_cap=self.charge_cap_percent(),
+            min_current_a=min_discharge,
+            max_current_a=int(self.MAX_CHARGE_CURRENT),
+        )
+
+    def _apply_live_override(self, evseController) -> bool:
+        """Apply the current live override's ranges, if any."""
+        override = self._last_live_override
+        if override is None:
+            return False
+        if override.kind == "load":
+            evseController.setDischargeCurrentBias(
+                self.AGGRESSIVE_DISCHARGE_BIAS_A
+            )
+            evseController.setDischargeCurrentRange(
+                override.min_current_a, override.max_current_a
+            )
+            evseController.setDischargeActivationPower(0)
+            return True
+        if override.kind == "solar":
+            evseController.setChargeCurrentBias(-0.5)
+            evseController.setChargeCurrentRange(
+                override.min_current_a, override.max_current_a
+            )
+            evseController.setChargeActivationPower(override.activation_w)
+            return True
+        return False
+
+    def _apply_dp_home_demand_levels(
+        self, evseController, state, dayMinute: int
+    ) -> bool:
+        """Apply the current DP action's load-following ranges.
+
+        Returns True when a DP action was applied.  False means the caller
+        should fall through to the heuristic configuration.
+        """
+        action = self._last_dp_action
+        if not action or action.get("slot") != int(dayMinute) // 30:
+            return False
+        kind = str(action.get("kind") or "")
+        minimum = int(math.ceil(self.MIN_DISCHARGE_CURRENT - 1e-9))
+        battery_level = getattr(state, "battery_level", -1)
+        charge_blocked = battery_level >= self.charge_cap_percent()
+        discharge_blocked = self._discharge_inhibited
+        if kind == "idle":
+            return True
+        if kind == "charge":
+            if charge_blocked:
+                return False
+            amps = self._dp_action_amps(action)
+            evseController.setChargeCurrentRange(amps, amps)
+        elif kind == "discharge":
+            if discharge_blocked:
+                return False
+            amps = self._dp_action_amps(action)
+            evseController.setDischargeCurrentRange(amps, amps)
+        elif kind == "follow_solar":
+            if charge_blocked:
+                return False
+            low, _ = self._dp_action_range(action)
+            evseController.setChargeCurrentBias(-0.5)
+            evseController.setChargeCurrentRange(
+                low, self.MAX_CHARGE_CURRENT
+            )
+            evseController.setChargeActivationPower(
+                self._charge_activation_w_for_current(low)
+            )
+        elif kind in (
+            "follow_house_conservative",
+            "follow_house_aggressive",
+        ):
+            if discharge_blocked:
+                return False
+            gate = self._dp_follow_gate(action)
+            if gate is None:
+                return False
+            low, _ = self._dp_action_range(action)
+            bias = (
+                self.CONSERVATIVE_DISCHARGE_BIAS_A
+                if kind.endswith("conservative")
+                else self.AGGRESSIVE_DISCHARGE_BIAS_A
+            )
+            evseController.setDischargeCurrentBias(bias)
+            evseController.setDischargeCurrentRange(
+                low, self.MAX_DISCHARGE_CURRENT
+            )
+            evseController.setDischargeActivationPower(gate)
+        elif kind.startswith("follow_house_floor"):
+            if discharge_blocked:
+                return False
+            floor = action.get("floor_current_a")
+            if floor is None:
+                return False
+            floor = max(
+                minimum,
+                min(
+                    int(round(float(floor))),
+                    int(self.MAX_DISCHARGE_CURRENT),
+                ),
+            )
+            if self._hybrid_discharge_mode == "aggressive":
+                evseController.setDischargeCurrentBias(
+                    self.AGGRESSIVE_DISCHARGE_BIAS_A
+                )
+                if getattr(self, "_last_dp_hybrid_fixed", False):
+                    evseController.setDischargeCurrentRange(floor, floor)
+                else:
+                    evseController.setDischargeCurrentRange(
+                        floor, self.MAX_DISCHARGE_CURRENT
+                    )
+                evseController.setDischargeActivationPower(0)
+                return True
+            gate = self._dp_follow_gate(action)
+            if gate is None:
+                return False
+            if kind.endswith("balanced"):
+                bias = 0.0
+            elif kind.endswith("conservative"):
+                bias = self.CONSERVATIVE_DISCHARGE_BIAS_A
+            else:
+                bias = self.AGGRESSIVE_DISCHARGE_BIAS_A
+            evseController.setDischargeCurrentBias(bias)
+            evseController.setDischargeCurrentRange(
+                floor, self.MAX_DISCHARGE_CURRENT
+            )
+            evseController.setDischargeActivationPower(gate)
+        elif kind in (
+            "follow_bidirectional_conservative",
+            "follow_bidirectional_aggressive",
+        ):
+            if discharge_blocked or charge_blocked:
+                return False
+            gate = self._dp_follow_gate(action)
+            if gate is None:
+                return False
+            bias = (
+                self.CONSERVATIVE_DISCHARGE_BIAS_A
+                if kind.endswith("conservative")
+                else self.AGGRESSIVE_DISCHARGE_BIAS_A
+            )
+            evseController.setChargeCurrentBias(-0.5)
+            evseController.setChargeCurrentRange(
+                minimum, self.MAX_CHARGE_CURRENT
+            )
+            evseController.setChargeActivationPower(
+                self._charge_activation_w_for_current(minimum)
+            )
+            evseController.setDischargeCurrentBias(bias)
+            evseController.setDischargeCurrentRange(
+                minimum, self.MAX_DISCHARGE_CURRENT
+            )
+            evseController.setDischargeActivationPower(gate)
+        else:
+            return False
+        return True
+
+    def _latest_shadow_run(self) -> Optional[dict]:
+        """Return the latest preview run for today, in memory or on disk."""
+        today = self.get_current_datetime().date()
+        run = self._last_shadow_run
+        if run and run.get("day") == today.isoformat():
+            return run
+        try:
+            runs = self._history.runs_for_day(today)
+        except Exception:
+            return None
+        if not runs:
+            return None
+        run = max(
+            runs,
+            key=lambda item: (
+                int(item.get("slot") or -1),
+                str(item.get("ts") or ""),
+            ),
+        )
+        self._last_shadow_run = run
+        return run
+
+    def learning_preview_label(self) -> Optional[str]:
+        """A short description of the current preview or DP action."""
+        if self._learning_mode == "off" or not self._shadow_enabled:
+            return None
+        now = self.get_current_datetime()
+        slot = now.hour * 2 + (1 if now.minute >= 30 else 0)
+        if self._dp_control_enabled:
+            if self._last_live_override is not None:
+                return f"Live: {self._last_live_override.reason}"
+            if self._last_dp_blocked:
+                return "Heuristic fallback for this slot"
+            run = self._selected_dp_run()
+            if run is None:
+                return "No DP plan — heuristic fallback"
+            if not self._dp_run_usable(run, slot, now):
+                return "DP plan stale — heuristic fallback"
+            action = self._dp_action_for_slot(run, slot, now.date())
+            if action is None:
+                return "No DP action — heuristic fallback"
+            prefix = "DP: "
+            append_component = False
+        else:
+            run = self._latest_shadow_run()
+            if run is None:
+                return "No preview plan yet"
+            prefix = "Would: "
+            append_component = True
+            action = next(
+                (
+                    item
+                    for item in run.get("actions") or []
+                    if item.get("slot") == slot
+                ),
+                None,
+            )
+            if action is None:
+                return "No action for this slot"
+        slot_input = next(
+            (
+                item
+                for item in run.get("inputs") or []
+                if item.get("slot") == slot
+            ),
+            None,
+        )
+        label = f"{prefix}{action_label(action, slot_input)}"
+        if append_component:
+            component = self._component_preview_label(now)
+            if component:
+                label += f" · Component: {component}"
+        return label
 
     def _time_to_minutes(self, time_str: str) -> int:
         """Convert time string in HH:MM format to minutes since midnight."""
         hours, minutes = map(int, time_str.split(":"))
         return hours * 60 + minutes
 
-    def absolute_min_soc_percent(self) -> float:
-        """Hard lower SoC limit for discharge and export.
+    def _config_import_prices(self) -> dict:
+        if getattr(self, "_resolved_price_table", None) is None:
+            # A preset for another product is configured.  Stay on this
+            # controller's legacy bands rather than borrowing its prices.
+            return {
+                "standard": float(config.IMPORT_HIGH),
+                "cheap": float(config.IMPORT_LOW),
+                "peak": float(config.IMPORT_HIGH),
+            }
+        return {
+            "standard": float(config.IMPORT_STANDARD_P),
+            "cheap": float(config.IMPORT_CHEAP_P),
+            "peak": float(config.IMPORT_PEAK_P),
+        }
 
-        The configured value can raise the 25% physical protection reserve
+    def _config_export_prices(self) -> dict:
+        if getattr(self, "_resolved_price_table", None) is None:
+            return {
+                "standard": float(config.EXPORT_MID),
+                "cheap": float(config.EXPORT_MID),
+                "peak": float(config.EXPORT_HIGH),
+            }
+        return {
+            "standard": float(config.EXPORT_STANDARD_P),
+            "cheap": float(config.EXPORT_CHEAP_P),
+            "peak": float(config.EXPORT_PEAK_P),
+        }
+
+    def _import_cheap_p(self) -> float:
+        return self._config_import_prices()["cheap"]
+
+    def _import_standard_p(self) -> float:
+        return self._config_import_prices()["standard"]
+
+    def _export_standard_p(self) -> float:
+        return self._config_export_prices()["standard"]
+
+    def _evse_limits(self):
+        """Return the active EVSE's hardware capability limits."""
+        from evse_controller.drivers.evse.hardware_limits import (
+            get_hardware_limits,
+        )
+
+        return get_hardware_limits()
+
+    def _apply_hardware_limits(self) -> None:
+        """Clamp the planning current/power references to the EVSE limits.
+
+        The detected device capability is a ceiling: a configured current or
+        power can be lower, but not higher.  ``WALLBOX_LIMIT_OVERRIDE`` is the
+        explicit escape hatch for a register that is known to be wrong; the
+        Wallbox still applies its own physical protection.
+        """
+        limits = self._evse_limits()
+        override = bool(config.WALLBOX_LIMIT_OVERRIDE)
+
+        charge_current = limits.effective_charge_current(
+            config.WALLBOX_MAX_CHARGE_CURRENT,
+            allow_override=override,
+        )
+        if charge_current is None:
+            charge_current = float(config.WALLBOX_MAX_CHARGE_CURRENT)
+        discharge_current = limits.effective_discharge_current(
+            config.WALLBOX_MAX_DISCHARGE_CURRENT,
+            allow_override=override,
+        )
+        if discharge_current is None:
+            discharge_current = float(config.WALLBOX_MAX_DISCHARGE_CURRENT)
+
+        self.MAX_CHARGE_CURRENT = charge_current
+        self.MAX_DISCHARGE_CURRENT = discharge_current
+        self.GRID_CHARGE_REFERENCE_CURRENT = charge_current
+        self.EXPORT_REFERENCE_CURRENT = discharge_current
+
+        # The harvest and house-load references are at the minimum current,
+        # but they still cannot exceed a derated maximum.
+        self.SOLAR_CHARGE_REFERENCE_CURRENT = min(
+            float(config.WALLBOX_MIN_CHARGE_CURRENT), charge_current
+        )
+        self.SELF_USE_DISCHARGE_REFERENCE_CURRENT = min(
+            max(
+                float(config.WALLBOX_MIN_DISCHARGE_CURRENT),
+                float(config.WALLBOX_MIN_CHARGE_CURRENT),
+            ),
+            discharge_current,
+        )
+
+        power_kw = limits.effective_discharge_power_kw(
+            config.MAX_EXPORT_POWER_KW,
+            allow_override=override,
+        )
+        if power_kw is None:
+            power_kw = float(config.MAX_EXPORT_POWER_KW)
+        self.EXPORT_POWER_KW = min(
+            float(power_kw),
+            self.EFFICIENCY_MODEL.discharge_ac_power_kw(discharge_current),
+        )
+
+        # Grid charge -> export round trip and pack -> AC efficiency at the
+        # clamped export current.
+        self.BATTERY_ROUND_TRIP_EFFICIENCY = (
+            self.EFFICIENCY_MODEL.round_trip_efficiency(
+                charge_current,
+                discharge_current,
+            )
+        )
+        self.STORED_TO_AC_EFFICIENCY = (
+            self.EFFICIENCY_MODEL.discharge_efficiency(discharge_current)
+        )
+
+    def refresh_configuration(self) -> None:
+        """Re-apply device limits after a config or driver change."""
+        self._apply_hardware_limits()
+        self.BATTERY_ROUND_TRIP_EFFICIENCY_BIDIRECTIONAL = (
+            self.solar_export_round_trip()
+        )
+        self.STORAGE_FLOOR_THRESHOLD_P = self._import_cheap_p()
+        self.SELF_USE_VALUE_THRESHOLD_P = self.self_use_value_threshold_p()
+
+    def hard_floor_soc(self) -> float:
+        """Hard protection floor for discharge and export.
+
+        The configured value can raise the device's physical protection floor
         (for example to 40% in winter), but it cannot lower it.  A value above
         100 is clamped to 100.
         """
+        hardware_floor = float(
+            self._evse_limits().min_discharge_soc_percent
+        )
         try:
-            configured = float(config.IOCTGO_ABSOLUTE_MIN_SOC_PERCENT)
+            configured = float(config.HARD_FLOOR_SOC)
         except (TypeError, ValueError):
             configured = float(self.BATTERY_PROTECTION_RESERVE_SOC)
-        return max(
-            float(self.BATTERY_PROTECTION_RESERVE_SOC),
-            min(100.0, configured),
-        )
+        return max(hardware_floor, min(100.0, configured))
 
-    def _house_load_floor_soc(self) -> float:
-        """SoC floor for conservative house-load coverage.
+    def _buffer_floor_soc(self) -> float:
+        """Lower discretionary SoC floor for house and grid-load coverage.
 
-        At or above this floor the pack may cover the house conservatively;
-        below it, discretionary house discharge stops and the house imports.
-        Aggressive house discharge has a higher floor:
-        ``aggressive_soc_lower_limit``.  High-value exports may spend below
-        both house floors down to ``bulk_discharge_soc_lower_limit``.  The
-        hard protection floor remains ``absolute_min_soc_percent``.
+        At or above this floor the pack may cover the house with either
+        conservative or aggressive discharge; below it, discretionary house
+        discharge stops and the house imports.  Planned bulk and priority
+        exports stop at the higher ``bulk_floor_soc``, while the hard
+        protection floor remains ``hard_floor_soc``.
         """
-        return float(config.CONSERVATIVE_SOC_LOWER_LIMIT)
+        return float(config.BUFFER_FLOOR_SOC)
+
+    def _bulk_floor_soc(self) -> float:
+        """Higher discretionary SoC floor for planned bulk/priority export."""
+        return float(config.BULK_FLOOR_SOC)
 
     def self_use_discharge_efficiency(self) -> float:
         """Pack-to-AC efficiency at the ~3 A house-load reference."""
@@ -658,7 +1720,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         if export_eff <= 0:
             return float("inf")
         price = (
-            config.IMPORT_HIGH
+            self._import_standard_p()
             if import_price_p is None
             else import_price_p
         )
@@ -674,10 +1736,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         it is not already marked as free-import, grid-support or EV-away.
         Off-peak slots are excluded because the car is charging then.
 
-        These slots get first claim on the pack and may spend the house
-        reserve down to ``bulk_discharge_soc_lower_limit``, because their
-        export value beats offsetting the house load.  Surplus export slots
-        still stop at ``aggressive_soc_lower_limit``.
+        These slots get first claim on the pack and stop at
+        ``bulk_floor_soc``, because their export value beats offsetting the
+        house load.  Surplus export slots also stop at the same bulk floor;
+        ordinary house coverage may use the lower buffer instead.
         """
         if current_slot is None:
             now = self.get_current_datetime()
@@ -792,7 +1854,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         the house and exports the small surplus.  The current is quantised to
         whole amps, so the measured 4 A/5 A efficiency steps are included.
         """
-        volts = 240.0
+        volts = float(config.WALLBOX_NOMINAL_VOLTAGE)
         min_current = max(1.0, float(self.MIN_DISCHARGE_CURRENT))
         max_current = max(
             min_current, float(config.WALLBOX_MAX_DISCHARGE_CURRENT)
@@ -847,8 +1909,1266 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             # higher-value use of the stored energy.
             return True
         return max(0.0, stats.p90_w) >= (
-            float(self.MIN_DISCHARGE_CURRENT) * 240.0
+            float(self.MIN_DISCHARGE_CURRENT)
+            * float(config.WALLBOX_NOMINAL_VOLTAGE)
         )
+
+    def _update_soc_estimator(self, state, now):
+        """Integrate the pack estimate and anchor it to the latest report."""
+        if not self._shadow_enabled:
+            return self._soc_estimator
+        battery = getattr(state, "battery_level", -1)
+        try:
+            battery = float(battery)
+        except (TypeError, ValueError):
+            return self._soc_estimator
+        if battery < 0:
+            return self._soc_estimator
+
+        if self._soc_estimator is None:
+            self._soc_estimator = SocEstimator(
+                initial_soc_percent=float(battery),
+                capacity_kwh=self.SOC_CAPACITY_KWH,
+                at=now,
+            )
+            self._last_reported_soc = float(battery)
+            self._last_estimator_at = now
+        else:
+            if self._last_estimator_at is not None:
+                elapsed_hours = (
+                    now - self._last_estimator_at
+                ).total_seconds() / 3600.0
+                # A control gap longer than five minutes is not integrated as
+                # if the Wallbox had been running continuously.
+                elapsed_hours = max(0.0, min(elapsed_hours, 5.0 / 60.0))
+                ac_power = getattr(state, "ac_power", None)
+                if elapsed_hours > 0 and ac_power is not None:
+                    try:
+                        current = abs(
+                            float(getattr(state, "current", 0.0) or 0.0)
+                        )
+                    except (TypeError, ValueError):
+                        current = 0.0
+                    current = max(
+                        current, float(self.MIN_DISCHARGE_CURRENT)
+                    )
+                    self._soc_estimator.update_from_ac_power(
+                        float(ac_power) / 1000.0,
+                        elapsed_hours,
+                        charge_efficiency=(
+                            self.EFFICIENCY_MODEL.charge_efficiency(current)
+                        ),
+                        discharge_efficiency=(
+                            self.EFFICIENCY_MODEL.discharge_efficiency(current)
+                        ),
+                        at=now,
+                    )
+            if battery != self._last_reported_soc:
+                self._soc_estimator.observe(float(battery), at=now)
+                self._last_reported_soc = float(battery)
+            self._last_estimator_at = now
+
+        self._record_soc_history(now)
+        return self._soc_estimator
+
+    def _record_soc_history(self, now) -> None:
+        if self._soc_estimator is None:
+            return
+        slot = now.hour * 2 + (1 if now.minute >= 30 else 0)
+        if slot == self._last_soc_history_slot:
+            return
+        state = self._soc_estimator.state
+        try:
+            self._history.record_soc_sample(
+                now.date(),
+                {
+                    "ts": now.isoformat(),
+                    "slot": slot,
+                    "estimate": round(state.soc_percent, 3),
+                    "variance": round(state.variance, 4),
+                    "sigma": round(self._soc_estimator.sigma_percent, 3),
+                    "reported": self._last_reported_soc,
+                    "innovation": state.last_innovation,
+                },
+            )
+            self._last_soc_history_slot = slot
+        except Exception as exc:  # history must not break control
+            warning(f"IOCTGO_AGILEOUT: Could not record SoC sample: {exc}")
+
+    def _worst_planned_export_price(
+        self,
+        current_slot: int,
+        planned_slots: Optional[Iterable[int]] = None,
+    ) -> float:
+        """Worst price among the remaining planned export slots.
+
+        The load-following gate compares the current action with the marginal
+        future use of the same stored energy.  That is the worst planned
+        export, not the best one.  An empty plan returns 0p, which leaves the
+        ledger cost to set the hurdle.
+        """
+        planned = {
+            slot
+            for slot in (
+                self._planned_export_slots
+                if planned_slots is None
+                else planned_slots
+            )
+            if slot > current_slot
+        }
+        if not planned:
+            return 0.0
+        prices = []
+        for rate_data in self._today_rates():
+            start = rate_data.get("start")
+            if start is None:
+                continue
+            slot = start.hour * 2 + (1 if start.minute == 30 else 0)
+            if slot in planned:
+                prices.append(float(rate_data.get("rate") or 0.0))
+        return min(prices) if prices else 0.0
+
+    def _planned_export_energy_prices(
+        self, current_slot: int, voltage: float
+    ) -> list[tuple[float, float]]:
+        """Planned export slots as ``(price_p, energy_kwh)``.
+
+        The heuristic's export plan does not store the per-slot current, so
+        the reference export current is used.  This is deliberately a simple
+        heuristic input, not a DP valuation.
+        """
+        planned = {
+            slot
+            for slot in self._planned_export_slots
+            if slot > current_slot
+        }
+        if not planned:
+            return []
+        energy_kwh = (
+            max(0.0, float(self.EXPORT_REFERENCE_CURRENT))
+            * max(0.0, float(voltage))
+            * 0.5
+            / 1000.0
+        )
+        if energy_kwh <= 0.0:
+            return []
+        result = []
+        for rate_data in self._today_rates():
+            start = rate_data.get("start")
+            if start is None:
+                continue
+            slot = start.hour * 2 + (1 if start.minute == 30 else 0)
+            if slot in planned:
+                result.append(
+                    (
+                        float(rate_data.get("rate") or 0.0),
+                        energy_kwh,
+                    )
+                )
+        return result
+
+    def _with_follow_gates(
+        self, planner_input, hybrid_floors: Optional[Iterable[float]] = None
+    ):
+        """Attach the heuristic's conservative/aggressive follow gates.
+
+        The gate is the smallest house import at which a minimum-output
+        discharge repays the stored energy.  Computing it here means the
+        planner and the live heuristic share the same economic threshold,
+        including the integer-current efficiency steps, stored-energy cost
+        and profit margin.
+
+        ``hybrid_floors`` adds aggressive floor-plus-follow arcs for the
+        supplied discharge currents, each with its own floor-specific gate.
+        """
+        slots = list(planner_input.slots)
+        voltage = self._live_voltage()
+        self._follow_gate_voltage = voltage
+        hybrid_floors = tuple(
+            float(floor)
+            for floor in (hybrid_floors or ())
+            if floor is not None
+        )
+        buffer_floor = max(
+            float(config.BUFFER_FLOOR_SOC),
+            self.hard_floor_soc(),
+        )
+        aggressive_floor = buffer_floor
+        conservative_floor = buffer_floor
+        for index, slot in enumerate(slots):
+            if slot.forced:
+                continue
+            alternative_rate_p = (
+                self._worst_planned_export_price(slot.slot)
+                if slot.start.date() == planner_input.day
+                else 0.0
+            )
+            planned_exports = (
+                self._planned_export_energy_prices(slot.slot, voltage)
+                if slot.start.date() == planner_input.day
+                else []
+            )
+            conservative_gate = self.discharge_activation_threshold_w(
+                slot.export_p,
+                import_rate_p=slot.import_p,
+                aggressive=False,
+                voltage=voltage,
+                alternative_rate_p=alternative_rate_p,
+                planned_exports=planned_exports,
+            )
+            aggressive_gate = self.discharge_activation_threshold_w(
+                slot.export_p,
+                import_rate_p=slot.import_p,
+                aggressive=True,
+                voltage=voltage,
+                alternative_rate_p=alternative_rate_p,
+                planned_exports=planned_exports,
+            )
+            if conservative_gate >= self.NEVER_DISCHARGE_ACTIVATION_W:
+                conservative_gate = None
+            if aggressive_gate >= self.NEVER_DISCHARGE_ACTIVATION_W:
+                aggressive_gate = None
+            hybrid_entries = []
+            for floor_a in hybrid_floors:
+                # No follow headroom at the discharge limit: the fixed arc
+                # already covers it, so do not record a duplicate hybrid.
+                if float(floor_a) >= float(
+                    slot.max_discharge_current_a
+                ) - 1e-9:
+                    continue
+                if self._hybrid_discharge_mode == "aggressive":
+                    # Unconditional floor-plus-follow: the floor always
+                    # discharges, so there is no economic activation gate.
+                    floor_gate = 0.0
+                else:
+                    floor_gate = self.discharge_activation_threshold_w(
+                        slot.export_p,
+                        import_rate_p=slot.import_p,
+                        aggressive=True,
+                        voltage=voltage,
+                        alternative_rate_p=alternative_rate_p,
+                        floor_current_a=floor_a,
+                        planned_exports=planned_exports,
+                    )
+                    if floor_gate >= self.NEVER_DISCHARGE_ACTIVATION_W:
+                        continue
+                hybrid_entries.append(
+                    (float(floor_a), None, float(floor_gate))
+                )
+            slots[index] = replace(
+                slot,
+                follow_conservative_gate_w=(
+                    None if conservative_gate is None else float(conservative_gate)
+                ),
+                follow_aggressive_gate_w=(
+                    None if aggressive_gate is None else float(aggressive_gate)
+                ),
+                follow_conservative_floor_percent=conservative_floor,
+                follow_aggressive_floor_percent=aggressive_floor,
+                follow_hybrid_floors=tuple(hybrid_entries),
+            )
+        return replace(planner_input, slots=tuple(slots))
+
+    def _with_direction_hedge(self, planner_input):
+        """Add a small prior for a direction the measured history never saw.
+
+        A persistence forecast with no surplus in the window is not evidence
+        that surplus is impossible, and the converse is equally true.  For
+        each slot with no sample in a physically possible direction, add one
+        synthetic sample at the smallest meaningful event and weight it as
+        half a pseudo-day (a Jeffreys prior).  The existing samples are scaled
+        down so the weights still sum to one.
+
+        The hedge is deliberately small: it gives the DP a priced option to
+        choose a bidirectional follow arc, rather than forcing one.  A slot
+        that has a real sample in both directions is left untouched.
+        """
+        voltage = float(
+            getattr(
+                self,
+                "_follow_gate_voltage",
+                config.WALLBOX_NOMINAL_VOLTAGE,
+            )
+        )
+        min_surplus_kw = (
+            float(self.MIN_DISCHARGE_CURRENT) * voltage / 1000.0
+        )
+        solar_possible = bool(
+            config.SOLAR_AVAILABLE or config.SOLAR_MODEL_CONFIGURED
+        )
+        latitude = config.WEATHER_LATITUDE
+        longitude = config.WEATHER_LONGITUDE
+        slots = []
+        for slot in planner_input.slots:
+            if slot.forced or not slot.load_samples or slot.load_days <= 0:
+                slots.append(slot)
+                continue
+            samples = tuple(slot.load_samples)
+            gate = (
+                slot.follow_aggressive_gate_w
+                if slot.follow_aggressive_gate_w is not None
+                else slot.follow_conservative_gate_w
+            )
+            missing = []
+            sun_up = bool(
+                latitude is not None
+                and longitude is not None
+                and solar_position(
+                    slot.start, latitude, longitude
+                )[0] > 0.0
+            )
+            if (
+                solar_possible
+                and sun_up
+                and not any(
+                    kw <= -min_surplus_kw + 1e-9 for kw, _ in samples
+                )
+            ):
+                missing.append(-min_surplus_kw)
+            if gate is not None:
+                gate_kw = float(gate) / 1000.0
+                if not any(kw >= gate_kw - 1e-9 for kw, _ in samples):
+                    missing.append(gate_kw)
+            if not missing:
+                slots.append(slot)
+                continue
+            prior_mass = 0.5 / (float(slot.load_days) + 1.0)
+            hedge_weight = prior_mass / len(missing)
+            scale = 1.0 - prior_mass
+            hedged = tuple(
+                (kw, weight * scale) for kw, weight in samples
+            ) + tuple((kw, hedge_weight) for kw in missing)
+            slots.append(
+                replace(
+                    slot,
+                    load_samples=hedged,
+                    load_hedge=tuple(
+                        (kw, hedge_weight) for kw in missing
+                    ),
+                )
+            )
+        return replace(planner_input, slots=tuple(slots))
+
+    def _hybrid_candidate_floors(self, actions) -> list[float]:
+        """Fixed discharge currents worth a floor-plus-follow hybrid arc.
+
+        The baseline plan is the guide: a fixed current it actually chose is
+        a sensible floor.  Add the neighbours and, when the baseline only
+        chose high currents, a small fallback set so the hybrid has something
+        to work with.
+        """
+        minimum = float(self.MIN_DISCHARGE_CURRENT)
+        maximum = float(config.WALLBOX_MAX_DISCHARGE_CURRENT)
+        floors = {
+            float(round(action.current_a))
+            for action in actions
+            if action.kind == "discharge"
+            and not action.follow
+            and action.current_a >= minimum
+        }
+        expanded = set(floors)
+        for floor in floors:
+            for neighbour in (floor - 1.0, floor + 1.0):
+                if minimum <= neighbour <= maximum:
+                    expanded.add(neighbour)
+        fallback = (5.0, 8.0, 11.0, 14.0)
+        if not any(floor <= maximum - 2.0 for floor in expanded):
+            expanded.update(
+                floor
+                for floor in fallback
+                if minimum <= floor <= maximum
+            )
+        return sorted(
+            floor for floor in expanded if minimum <= floor <= maximum
+        )
+
+    def _record_decision_history(self, snapshot, result=None) -> None:
+        """Record the heuristic's mode once per slot, or when it changes.
+
+        The mode is written after ``get_control_state`` returns, so the record
+        carries the actual ``ControlState`` and message, not just the intent
+        built before the return.  Every change within a slot is retained; the
+        report can then show the sequence rather than guessing from the first
+        line.
+        """
+        if not self._shadow_enabled:
+            return
+        updated_at = snapshot.updated_at
+        if updated_at is None:
+            return
+        slot = updated_at.hour * 2 + (1 if updated_at.minute >= 30 else 0)
+        control_state = None
+        message = ""
+        if result is not None:
+            control_state = getattr(result[0], "name", str(result[0]))
+            if len(result) > 3:
+                message = str(result[3])
+        key = (slot, control_state, snapshot.mode)
+        if key == self._last_decision_history_key:
+            return
+        try:
+            self._history.record_decision(
+                updated_at.date(),
+                {
+                    "ts": updated_at.isoformat(),
+                    "slot": slot,
+                    "mode": snapshot.mode,
+                    "control_state": control_state,
+                    "message": message,
+                    "reason": snapshot.reason,
+                    "soc": snapshot.soc_percent,
+                    "target_soc": snapshot.target_soc_percent,
+                    "projected_soc_2330": snapshot.projected_soc_at_2330,
+                    "current_rate_p": snapshot.current_rate_p,
+                    "target_rate_p": snapshot.target_rate_p,
+                    "target_slot": snapshot.target_slot,
+                    "charge_min_a": snapshot.charge_min_a,
+                    "charge_max_a": snapshot.charge_max_a,
+                    "discharge_min_a": snapshot.discharge_min_a,
+                    "discharge_max_a": snapshot.discharge_max_a,
+                    "shortfall": snapshot.shortfall,
+                    "tier": snapshot.decision_tier,
+                },
+            )
+            self._last_decision_history_key = key
+        except Exception as exc:  # history must not break control
+            warning(
+                f"IOCTGO_AGILEOUT: Could not record decision history: {exc}"
+            )
+
+    def _live_component_model(self):
+        """Load the live component model, falling back to the holdout model."""
+        paths = (
+            Path(config.LIVE_COMPONENT_MODEL_FILE),
+            Path(config.NET_GRID_MODEL_FILE),
+        )
+        path = next(
+            (candidate for candidate in paths if candidate.is_file()),
+            None,
+        )
+        if path is None:
+            return None
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            return None
+        if (
+            self._component_model is not None
+            and self._component_model_path == path
+            and self._component_model_mtime == mtime
+        ):
+            return self._component_model
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            self._component_model = ComponentLoadModel.from_dict(payload)
+            self._component_model_path = path
+            self._component_model_mtime = mtime
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            warning(
+                "IOCTGO_AGILEOUT: Could not load the component model: "
+                f"{exc}"
+            )
+            self._component_model = None
+            self._component_model_path = None
+            self._component_model_mtime = None
+        return self._component_model
+
+    def _component_planner_input(self, planner_input):
+        """Return a planner input using the live component load forecast."""
+        if not self._shadow_enabled:
+            return None
+        model = self._live_component_model()
+        if model is None:
+            debug("IOCTGO_AGILEOUT: Component preview has no model")
+            return None
+        try:
+            snapshot = weather_refresher.client.latest(max_age_hours=6.0)
+            if snapshot is None:
+                debug(
+                    "IOCTGO_AGILEOUT: Component preview has no recent "
+                    "weather snapshot"
+                )
+                return None
+            weather = weather_from_snapshot(snapshot)
+            slots = apply_component_load_to_slots(
+                planner_input.slots, model, weather
+            )
+        except MissingForecastWeather as exc:
+            debug(f"IOCTGO_AGILEOUT: Component preview unavailable: {exc}")
+            return None
+        except Exception as exc:
+            warning(f"IOCTGO_AGILEOUT: Component preview failed: {exc}")
+            return None
+        return self._with_direction_hedge(
+            replace(planner_input, slots=slots)
+        )
+
+    def _component_preview_label(self, now: datetime) -> Optional[str]:
+        """The component-load action for the current slot, if one exists."""
+        run = self._last_component_shadow_run
+        if run is None or run.get("day") != now.date().isoformat():
+            return None
+        slot = now.hour * 2 + (1 if now.minute >= 30 else 0)
+        action = next(
+            (
+                item
+                for item in run.get("actions") or []
+                if item.get("slot") == slot
+            ),
+            None,
+        )
+        if action is None:
+            return None
+        slot_input = next(
+            (
+                item
+                for item in run.get("inputs") or []
+                if item.get("slot") == slot
+            ),
+            None,
+        )
+        return action_label(action, slot_input)
+
+    def _normal_discharge_floor(self) -> float:
+        return max(
+            self.hard_floor_soc(),
+            float(config.BUFFER_FLOOR_SOC),
+        )
+
+    def _make_shadow_planner(
+        self,
+        *,
+        target_soc_percent: Optional[float] = None,
+        discharge_floor_percent: Optional[float] = None,
+        max_charge_below_percent: Optional[float] = None,
+        charge_cap_percent: Optional[float] = None,
+    ) -> DpPlanner:
+        floor = self._normal_discharge_floor()
+        if discharge_floor_percent is not None:
+            floor = max(floor, float(discharge_floor_percent))
+        if charge_cap_percent is None:
+            if (
+                target_soc_percent is not None
+                or ev_readiness_store.active() is not None
+            ):
+                # A target may need the absolute cap.
+                charge_cap_percent = self.charge_cap_percent()
+            else:
+                # Routine DP charging stays inside the buffer envelope.
+                charge_cap_percent = self.buffer_charge_cap_percent()
+        soft_floor = None
+        soft_ceiling = None
+        low_penalty = 0.0
+        high_penalty = 0.0
+        max_penalty = 0.0
+        if config.SOFT_SOC_ENABLED:
+            soft_floor = max(
+                float(config.BUFFER_FLOOR_SOC),
+                min(
+                    float(config.SOFT_SOC_FLOOR_PERCENT),
+                    float(config.BUFFER_CEILING_SOC),
+                ),
+            )
+            soft_ceiling = min(
+                float(config.BUFFER_CEILING_SOC),
+                max(
+                    float(config.SOFT_SOC_CEILING_PERCENT),
+                    soft_floor + 1.0,
+                ),
+            )
+            low_penalty = (
+                config.SOFT_SOC_LOW_PENALTY_P_PER_PERCENT_PER_SLOT
+            )
+            high_penalty = (
+                config.SOFT_SOC_HIGH_PENALTY_P_PER_PERCENT_PER_SLOT
+            )
+            if (
+                target_soc_percent is not None
+                or ev_readiness_store.active() is not None
+            ):
+                # A target may require charging above the comfort band.  Do
+                # not charge a comfort penalty for doing what it asks.
+                high_penalty = 0.0
+            max_penalty = config.SOFT_SOC_MAX_PENALTY_P_PER_SLOT
+        return DpPlanner(
+            efficiency_model=self.EFFICIENCY_MODEL,
+            capacity_kwh=self.SOC_CAPACITY_KWH,
+            soc_step_percent=self.SHADOW_SOC_STEP_PERCENT,
+            min_current_a=float(self.MIN_DISCHARGE_CURRENT),
+            charge_cap_percent=float(charge_cap_percent),
+            protection_floor_percent=self.hard_floor_soc(),
+            discharge_floor_percent=floor,
+            target_soc_percent=target_soc_percent,
+            max_charge_below_percent=max_charge_below_percent,
+            degradation_p_per_kwh=0.0,
+            terminal_energy_value_p_per_kwh=(
+                self.dp_terminal_energy_value_p_per_kwh()
+            ),
+            voltage_v=float(config.WALLBOX_NOMINAL_VOLTAGE),
+            hybrid_unconditional=(
+                self._hybrid_discharge_mode == "aggressive"
+            ),
+            soft_soc_floor_percent=soft_floor,
+            soft_soc_ceiling_percent=soft_ceiling,
+            soft_soc_low_penalty_p_per_percent=low_penalty,
+            soft_soc_high_penalty_p_per_percent=high_penalty,
+            soft_soc_max_penalty_p_per_slot=max_penalty,
+        )
+
+    @staticmethod
+    def _readiness_checkpoint_target(
+        target_soc: float,
+        horizon_end: datetime,
+        deadline: datetime,
+        max_gain_percent: float,
+    ) -> float:
+        """SoC needed at *horizon_end* to keep *target_soc* reachable.
+
+        The unknown slots between the horizon end and the deadline are assumed
+        to charge at the maximum rate, so this is the lowest SoC from which
+        the target cannot be missed.  It is a safety floor, not a price
+        forecast.
+        """
+        missing_slots = max(
+            0,
+            int(
+                (deadline - horizon_end).total_seconds()
+                // (SLOT_MINUTES * 60)
+            ),
+        )
+        return max(
+            0.0,
+            float(target_soc) - float(max_gain_percent) * missing_slots,
+        )
+
+    def _readiness_plan(self, planner_input, target):
+        """Plan to a ready-by target, then keep it as a floor.
+
+        Returns ``(planner_input, result, info)``.  When the target is beyond
+        the known horizon, a checkpoint plan keeps it reachable from the last
+        known slot; ``result`` is ``None`` only when no action is needed.
+        """
+        target_soc = min(
+            float(target.target_soc_percent),
+            float(self.charge_cap_percent()),
+        )
+        deadline = floor_to_slot(target.ready_by)
+        slots = tuple(planner_input.slots)
+        info = {
+            "target_soc": target_soc,
+            "ready_by": target.ready_by.isoformat(),
+            "status": target.status,
+        }
+        if not slots:
+            return planner_input, None, info
+        horizon_end = slots[-1].start + timedelta(minutes=SLOT_MINUTES)
+        if deadline > horizon_end:
+            # The target is beyond the known price horizon.  Keep it
+            # reachable by assuming the maximum charge rate in every unknown
+            # slot between the horizon end and the deadline.  This is the
+            # 16:00 checkpoint for Agile import: before tomorrow's prices are
+            # published, charge enough today that the target cannot be missed
+            # later even if every remaining slot is used at full power.
+            max_gain = self._full_charge_slot_soc_gain_percent()
+            checkpoint_target = self._readiness_checkpoint_target(
+                target_soc, horizon_end, deadline, max_gain
+            )
+            info["checkpoint"] = horizon_end.isoformat()
+            info["checkpoint_target"] = checkpoint_target
+            if checkpoint_target <= planner_input.initial_soc + 1e-9:
+                info["checkpoint_met"] = True
+                return planner_input, None, info
+            planner = self._make_shadow_planner(
+                target_soc_percent=checkpoint_target
+            )
+            result = planner.plan(
+                slots, planner_input.initial_soc
+            )
+            info["relaxed"] = bool(
+                result.relaxed
+                or planner_input.initial_soc < checkpoint_target
+            )
+            return (
+                replace(planner_input, target_soc=None),
+                result,
+                info,
+            )
+        phase_one = tuple(slot for slot in slots if slot.start < deadline)
+        phase_two = tuple(slot for slot in slots if slot.start >= deadline)
+        if not phase_one:
+            floor = max(self._normal_discharge_floor(), target_soc)
+            planner = self._make_shadow_planner(
+                discharge_floor_percent=floor,
+                max_charge_below_percent=target_soc,
+            )
+            result = planner.plan(phase_two, planner_input.initial_soc)
+            info["floor"] = floor
+            info["post_deadline"] = True
+            info["relaxed"] = bool(
+                result.relaxed
+                or planner_input.initial_soc < target_soc
+            )
+            return (
+                replace(
+                    planner_input,
+                    slots=phase_two,
+                    target_soc=None,
+                ),
+                result,
+                info,
+            )
+        planner_one = self._make_shadow_planner(
+            target_soc_percent=target_soc
+        )
+        result_one = planner_one.plan(
+            phase_one, planner_input.initial_soc
+        )
+        if not phase_two:
+            info["relaxed"] = bool(result_one.relaxed)
+            return (
+                replace(
+                    planner_input,
+                    slots=phase_one,
+                    target_soc=None,
+                ),
+                result_one,
+                info,
+            )
+        floor = max(self._normal_discharge_floor(), target_soc)
+        planner_two = self._make_shadow_planner(
+            discharge_floor_percent=floor,
+            max_charge_below_percent=target_soc,
+        )
+        result_two = planner_two.plan(
+            phase_two, result_one.final_soc
+        )
+        info["floor"] = floor
+        info["relaxed"] = bool(
+            result_one.relaxed or result_two.relaxed
+        )
+        message = "Optimal plan"
+        if result_one.relaxed:
+            message = (
+                f"Target {target_soc:.1f}% by "
+                f"{target.ready_by:%a %H:%M} was not reachable; "
+                "charged at maximum to maximise the chance of "
+                "reaching it"
+            )
+        combined = PlanResult(
+            actions=result_one.actions + result_two.actions,
+            final_soc=result_two.final_soc,
+            total_cost_p=(
+                result_one.total_cost_p + result_two.total_cost_p
+            ),
+            success=result_one.success and result_two.success,
+            relaxed=result_one.relaxed or result_two.relaxed,
+            message=message,
+            comfort_cost_p=(
+                result_one.comfort_cost_p + result_two.comfort_cost_p
+            ),
+        )
+        return (
+            replace(
+                planner_input,
+                slots=phase_one + phase_two,
+                target_soc=None,
+            ),
+            combined,
+            info,
+        )
+
+    def _plan_input(
+        self, planner_input, target, *, charge_cap_percent=None
+    ):
+        """Plan an input, applying an active readiness target when present."""
+        if target is not None:
+            planned_input, result, info = self._readiness_plan(
+                planner_input, target
+            )
+            if result is not None:
+                return planned_input, result, info
+        result = self._make_shadow_planner(
+            charge_cap_percent=charge_cap_percent
+        ).plan(
+            planner_input.slots, planner_input.initial_soc
+        )
+        return planner_input, result, {}
+
+    def _readiness_target_soc(self, target) -> float:
+        return min(
+            float(target.target_soc_percent),
+            float(self.charge_cap_percent()),
+        )
+
+    def _readiness_charge_override(self, state, now):
+        """Force charge when the readiness target is due or at risk."""
+        target = ev_readiness_store.active()
+        if target is None:
+            return None
+        battery = getattr(state, "battery_level", -1)
+        if battery is None or battery < 0:
+            return None
+        target_soc = self._readiness_target_soc(target)
+        if now >= target.ready_by:
+            if battery < target_soc:
+                return (
+                    ControlState.CHARGE,
+                    self.MAX_CHARGE_CURRENT,
+                    self.MAX_CHARGE_CURRENT,
+                    f"EV readiness: charge to {target_soc:.0f}%",
+                )
+            return None
+        remaining_slots = max(
+            0,
+            int(
+                (target.ready_by - now).total_seconds()
+                // (SLOT_MINUTES * 60)
+            ),
+        )
+        max_ac_kw = self.EFFICIENCY_MODEL.charge_ac_power_kw(
+            self.MAX_CHARGE_CURRENT
+        )
+        efficiency = self.EFFICIENCY_MODEL.charge_efficiency(
+            self.MAX_CHARGE_CURRENT
+        )
+        max_gain = (
+            remaining_slots
+            * max_ac_kw
+            * 0.5
+            * efficiency
+            / self.SOC_CAPACITY_KWH
+            * 100.0
+        )
+        if battery + max_gain < target_soc:
+            return (
+                ControlState.CHARGE,
+                self.MAX_CHARGE_CURRENT,
+                self.MAX_CHARGE_CURRENT,
+                f"EV readiness: charge to {target_soc:.0f}%",
+            )
+        return None
+
+    def _readiness_floor_blocks(self, state, now, result) -> bool:
+        """True when a discharge would cross the post-ready floor."""
+        target = ev_readiness_store.active()
+        if target is None or now < target.ready_by:
+            return False
+        battery = getattr(state, "battery_level", -1)
+        if battery is None or battery < 0:
+            return False
+        target_soc = self._readiness_target_soc(target)
+        if battery > target_soc + 0.5:
+            return False
+        control_state = result[0] if result else None
+        return control_state in (
+            ControlState.DISCHARGE,
+            ControlState.LOAD_FOLLOW_DISCHARGE,
+        )
+
+    @staticmethod
+    def _apply_readiness_target_to_run(run, readiness_info) -> None:
+        """Record the target the readiness planner actually used."""
+        if not readiness_info:
+            return
+        target = readiness_info.get("checkpoint_target")
+        if target is None:
+            target = readiness_info.get("target_soc")
+        if target is None:
+            return
+        run["target_soc"] = float(target)
+        planner = run.get("planner")
+        if isinstance(planner, dict):
+            if readiness_info.get("post_deadline"):
+                # Past the deadline the target is a charge-surety threshold
+                # and a discharge floor, not a terminal target.
+                planner["target_soc_percent"] = None
+                planner["max_charge_below_percent"] = float(target)
+            else:
+                planner["target_soc_percent"] = float(target)
+
+    def _planned_charge_cap(
+        self, target, slots
+    ) -> float:
+        """The charge cap the DP plan should use and record."""
+        if (
+            target is not None
+            or ev_readiness_store.active() is not None
+            or any(slot.forced == "charge_max" for slot in slots)
+        ):
+            return self.charge_cap_percent()
+        return self.buffer_charge_cap_percent()
+
+    def _shadow_plan(self, state, current_slot: int, now) -> None:
+        """Run the DP as an observer and record its plan.  Never actuate it."""
+        if not self._shadow_enabled:
+            return
+        battery = getattr(state, "battery_level", -1)
+        if battery is None or battery < 0 or current_slot > 47:
+            return
+        if (
+            not self._shadow_force_replan
+            and self._last_shadow_slot == current_slot
+            and self._last_shadow_soc is not None
+            and abs(self._last_shadow_soc - battery) <= 3
+        ):
+            return
+        self._shadow_force_replan = False
+        # Keep the previous component run until the new one succeeds.  A
+        # transient model/weather failure must not drop control to the
+        # heuristic and cause an OCPP off/on at a slot boundary.
+
+        try:
+            source = TariffSourceAdapter(self)
+            initial_soc = (
+                self._soc_estimator.soc_percent
+                if self._soc_estimator is not None
+                else float(battery)
+            )
+            target = ev_readiness_store.active()
+
+            def build_input(horizon_end=None):
+                return build_planner_input(
+                    source,
+                    self._load_profile,
+                    now.date(),
+                    current_slot,
+                    initial_soc,
+                    target_soc=None,
+                    max_charge_current_a=float(
+                        config.WALLBOX_MAX_CHARGE_CURRENT
+                    ),
+                    max_discharge_current_a=float(
+                        config.WALLBOX_MAX_DISCHARGE_CURRENT
+                    ),
+                    load_fallback_kw=float(self.SHADOW_LOAD_FALLBACK_KW),
+                    load_prior=uniform_load_prior(),
+                    unknown_export_p=0.0,
+                    horizon_end=horizon_end,
+                    soc_capacity_kwh=self.SOC_CAPACITY_KWH,
+                )
+
+            planner_input = build_input()
+            if target is not None and planner_input.slots:
+                normal_end = (
+                    planner_input.slots[-1].start
+                    + timedelta(minutes=SLOT_MINUTES)
+                )
+                if target.ready_by > normal_end:
+                    # Extend to the readiness deadline.  Agile import stops at
+                    # its last published slot; before 16:00 the plan uses a
+                    # 16:00 checkpoint so tomorrow's newly published prices
+                    # can be used from the next tick.
+                    extension = target.ready_by
+                    if (
+                        self.dynamic_import
+                        and now.hour < 16
+                        and target.ready_by.date() > now.date()
+                    ):
+                        extension = now.replace(
+                            hour=16,
+                            minute=0,
+                            second=0,
+                            microsecond=0,
+                        )
+                    planner_input = build_input(
+                        horizon_end=extension
+                    )
+            planner_input = self._with_follow_gates(planner_input)
+            planner_input = self._with_direction_hedge(planner_input)
+            if self._hybrid_discharge_mode == "aggressive":
+                baseline_result = self._make_shadow_planner().plan(
+                    planner_input.slots, planner_input.initial_soc
+                )
+                hybrid_floors = self._hybrid_candidate_floors(
+                    baseline_result.actions
+                )
+                if hybrid_floors:
+                    planner_input = self._with_follow_gates(
+                        planner_input, hybrid_floors=hybrid_floors
+                    )
+            dp_charge_cap = (
+                self.charge_cap_percent()
+                if any(
+                    slot.forced == "charge_max"
+                    for slot in planner_input.slots
+                )
+                else None
+            )
+            planner_input, result, readiness_info = self._plan_input(
+                planner_input, target, charge_cap_percent=dp_charge_cap
+            )
+            recorded_cap = self._planned_charge_cap(
+                target, planner_input.slots
+            )
+            component_input = self._component_planner_input(planner_input)
+            run = self._shadow_run_dict(
+                now,
+                current_slot,
+                battery,
+                planner_input,
+                result,
+                charge_cap_percent=recorded_cap,
+            )
+            run["solver_mode"] = (
+                "control_hist"
+                if self._learning_mode == "control_hist"
+                else (
+                    "control_comp-baseline"
+                    if self._learning_mode == "control_comp"
+                    else "preview"
+                )
+            )
+            run["load_source"] = "recorded"
+            if readiness_info:
+                run["readiness"] = readiness_info
+                self._apply_readiness_target_to_run(run, readiness_info)
+            self._history.record_run(now.date(), run)
+            self._last_shadow_run = run
+            self._last_shadow_slot = current_slot
+            self._last_shadow_soc = battery
+            if component_input is not None:
+                try:
+                    (
+                        component_input,
+                        component_result,
+                        component_readiness,
+                    ) = self._plan_input(
+                        component_input,
+                        target,
+                        charge_cap_percent=dp_charge_cap,
+                    )
+                    component_run = self._shadow_run_dict(
+                        now,
+                        current_slot,
+                        battery,
+                        component_input,
+                        component_result,
+                        charge_cap_percent=recorded_cap,
+                    )
+                    component_run["solver_mode"] = (
+                        "control_comp"
+                        if self._learning_mode == "control_comp"
+                        else "preview-component"
+                    )
+                    component_run["load_source"] = "component"
+                    if component_readiness:
+                        component_run["readiness"] = component_readiness
+                        self._apply_readiness_target_to_run(
+                            component_run, component_readiness
+                        )
+                    self._last_component_shadow_run = component_run
+                    if self._learning_mode == "control_comp":
+                        self._history.record_run(now.date(), component_run)
+                    debug(
+                        "IOCTGO_AGILEOUT: Component preview for slot "
+                        f"{current_slot}: SoC {component_result.final_soc:.1f}%, "
+                        f"cost {component_result.total_cost_p:.1f}p, "
+                        f"success={component_result.success}"
+                    )
+                except Exception as exc:
+                    warning(
+                        "IOCTGO_AGILEOUT: Component preview plan failed: "
+                        f"{exc}"
+                    )
+            debug(
+                f"IOCTGO_AGILEOUT: Shadow DP plan for slot {current_slot}: "
+                f"SoC {result.final_soc:.1f}%, cost {result.total_cost_p:.1f}p, "
+                f"success={result.success}"
+            )
+        except Exception as exc:  # a shadow plan must never break control
+            warning(f"IOCTGO_AGILEOUT: Shadow DP plan failed: {exc}")
+
+    def shadow_planner_spec(
+        self,
+        *,
+        load_fallback_kw: Optional[float] = None,
+        charge_cap_percent: Optional[float] = None,
+    ) -> dict:
+        """Current planner parameters, for replay and backtest jobs."""
+        return {
+            "capacity_kwh": self.SOC_CAPACITY_KWH,
+            "soc_step_percent": self.SHADOW_SOC_STEP_PERCENT,
+            "min_current_a": float(self.MIN_DISCHARGE_CURRENT),
+            "charge_cap_percent": (
+                self.buffer_charge_cap_percent()
+                if charge_cap_percent is None
+                else float(charge_cap_percent)
+            ),
+            "protection_floor_percent": self.hard_floor_soc(),
+            "target_soc_percent": None,
+            "terminal_energy_value_p_per_kwh": (
+                self.dp_terminal_energy_value_p_per_kwh()
+            ),
+            "discharge_floor_percent": max(
+                self.hard_floor_soc(),
+                float(config.BUFFER_FLOOR_SOC),
+            ),
+            "degradation_p_per_kwh": 0.0,
+            "load_fallback_kw": float(
+                self.SHADOW_LOAD_FALLBACK_KW
+                if load_fallback_kw is None
+                else load_fallback_kw
+            ),
+            "load_prior": "uniform_0_400",
+            "max_charge_current_a": float(
+                config.WALLBOX_MAX_CHARGE_CURRENT
+            ),
+            "max_discharge_current_a": float(
+                config.WALLBOX_MAX_DISCHARGE_CURRENT
+            ),
+            "voltage_v": float(config.WALLBOX_NOMINAL_VOLTAGE),
+            "hybrid_discharge": self._hybrid_discharge_mode,
+            "hybrid_unconditional": (
+                self._hybrid_discharge_mode == "aggressive"
+            ),
+            "soft_soc_enabled": bool(config.SOFT_SOC_ENABLED),
+            # Record the configured band even when the penalty is disabled,
+            # so an off run can be measured against the same band.
+            "soft_soc_floor_percent": float(config.SOFT_SOC_FLOOR_PERCENT),
+            "soft_soc_ceiling_percent": float(
+                config.SOFT_SOC_CEILING_PERCENT
+            ),
+            "soft_soc_low_penalty_p_per_percent": (
+                float(
+                    config.SOFT_SOC_LOW_PENALTY_P_PER_PERCENT_PER_SLOT
+                )
+                if config.SOFT_SOC_ENABLED
+                else 0.0
+            ),
+            "soft_soc_high_penalty_p_per_percent": (
+                float(
+                    config.SOFT_SOC_HIGH_PENALTY_P_PER_PERCENT_PER_SLOT
+                )
+                if config.SOFT_SOC_ENABLED
+                else 0.0
+            ),
+            "soft_soc_max_penalty_p_per_slot": (
+                float(config.SOFT_SOC_MAX_PENALTY_P_PER_SLOT)
+                if config.SOFT_SOC_ENABLED
+                else 0.0
+            ),
+            "efficiency_model": self.EFFICIENCY_MODEL.as_dict(),
+        }
+
+    def _shadow_run_dict(
+        self,
+        now,
+        current_slot: int,
+        reported_soc: float,
+        planner_input,
+        result,
+        *,
+        charge_cap_percent: Optional[float] = None,
+    ) -> dict:
+        return {
+            "ts": now.isoformat(),
+            "day": now.date().isoformat(),
+            "slot": current_slot,
+            "solver_version": SOLVER_VERSION,
+            "solver_mode": self._learning_mode,
+            "hybrid_discharge": self._hybrid_discharge_mode,
+            "reported_soc": reported_soc,
+            "estimate_soc": planner_input.initial_soc,
+            "target_soc": planner_input.target_soc,
+            "forecast_days": planner_input.forecast_days,
+            "horizon_end_slot": planner_input.horizon_end_slot,
+            "horizon_end_date": (
+                planner_input.horizon_end_date.isoformat()
+                if planner_input.horizon_end_date is not None
+                else None
+            ),
+            "horizon_limited_by_export": (
+                planner_input.horizon_limited_by_export
+            ),
+            "source": planner_input.source_name,
+            "success": result.success,
+            "relaxed": result.relaxed,
+            "final_soc": result.final_soc,
+            "total_cost_p": result.total_cost_p,
+            "comfort_cost_p": result.comfort_cost_p,
+            "planner": self.shadow_planner_spec(
+                load_fallback_kw=planner_input.load_fallback_kw,
+                charge_cap_percent=charge_cap_percent,
+            ),
+            "actions": [
+                {
+                    "slot": action.slot,
+                    "start": action.start.isoformat(),
+                    "kind": action.kind,
+                    "current_a": round(action.current_a, 3),
+                    "commanded_current_a": action.commanded_current_a,
+                    "ac_power_kw": round(action.ac_power_kw, 3),
+                    "soc_before": action.soc_before,
+                    "soc_after": action.soc_after,
+                    "cost_p": round(action.cost_p, 3),
+                    "session": action.session,
+                    "current_min_a": action.current_min_a,
+                    "current_max_a": action.current_max_a,
+                    "follow": action.follow,
+                    "floor_current_a": action.floor_current_a,
+                    "horizon_index": action.horizon_index,
+                }
+                for action in result.actions
+            ],
+            "inputs": [
+                {
+                    "slot": (
+                        slot.slot if slot.slot >= 0 else index
+                    ),
+                    "horizon_index": slot.horizon_index,
+                    "start": slot.start.isoformat(),
+                    "import_p": slot.import_p,
+                    "export_p": slot.export_p,
+                    "load_kw": slot.load_kw,
+                    "voltage": round(
+                        float(
+                            getattr(
+                                self,
+                                "_follow_gate_voltage",
+                                config.WALLBOX_NOMINAL_VOLTAGE,
+                            )
+                        ),
+                        3,
+                    ),
+                    "min_discharge_a": float(self.MIN_DISCHARGE_CURRENT),
+                    "load_samples": [
+                        [round(kw, 6), round(weight, 6)]
+                        for kw, weight in slot.load_samples
+                    ],
+                    "load_source": slot.load_source,
+                    "load_days": slot.load_days,
+                    "load_hedge": [
+                        [round(kw, 6), round(weight, 6)]
+                        for kw, weight in slot.load_hedge
+                    ],
+                    "hybrid_unconditional": (
+                        self._hybrid_discharge_mode == "aggressive"
+                    ),
+                    "session": slot.session,
+                    "forced": slot.forced,
+                    "exogenous_soc_delta_percent": (
+                        slot.exogenous_soc_delta_percent
+                    ),
+                    "follow_conservative_gate_w": (
+                        slot.follow_conservative_gate_w
+                    ),
+                    "follow_aggressive_gate_w": (
+                        slot.follow_aggressive_gate_w
+                    ),
+                    "follow_conservative_floor_percent": (
+                        slot.follow_conservative_floor_percent
+                    ),
+                    "follow_aggressive_floor_percent": (
+                        slot.follow_aggressive_floor_percent
+                    ),
+                    "follow_hybrid_floors": slot.follow_hybrid_floors,
+                    "follow_hybrid_balanced_floors": (
+                        slot.follow_hybrid_balanced_floors
+                    ),
+                }
+                for index, slot in enumerate(planner_input.slots)
+            ],
+        }
 
     def _aggressive_extra_soc_loss_percent(self) -> float:
         """Extra SoC spent by aggressive discharge over conservative coverage."""
@@ -899,11 +3219,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         grid_support_slots: set[int],
         away_slots: set[int],
         planned_export_slots: set[int],
-        charge_cap: float,
         full_charge_gain: float,
         export_loss: float,
         non_export_loss: float,
         slot_actions: dict[int, str] | None = None,
+        away_loss_by_slot: dict[int, float] | None = None,
     ) -> tuple[float, str]:
         """Return the SoC change and the reason for one planning slot.
 
@@ -918,8 +3238,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         baseline.  When it is omitted, ordinary slots keep the historical
         load-follow loss and ``export_slots`` alone selects exports.
         """
+        charge_cap = self.charge_cap_percent(slot * 30)
         if slot in away_slots:
-            return 0.0, "away"
+            loss = (away_loss_by_slot or {}).get(slot, 0.0)
+            return -loss, "away"
         if slot in free_import_slots:
             if projected_soc < charge_cap:
                 return (
@@ -936,6 +3258,17 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             action = slot_actions.get(slot)
             if action == "export":
                 return -export_loss, "planned_export"
+            if action == "charge":
+                if projected_soc < charge_cap:
+                    return (
+                        min(
+                            charge_cap,
+                            projected_soc + full_charge_gain,
+                        )
+                        - projected_soc,
+                        "planned_charge",
+                    )
+                return 0.0, "planned_charge"
             if action == "aggressive":
                 return -self._aggressive_slot_soc_loss(slot), "aggressive"
             if action == "conservative":
@@ -965,11 +3298,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         free_import_slots = self._free_import_slots_today()
         grid_support_slots = self._grid_support_slots_today()
         away_slots = self._away_slots_today()
+        away_loss_by_slot = self._away_loss_by_slot_today()
         planned_export_slots = set(export_slots or ())
         non_export_loss = self.NON_EXPORT_SLOT_SOC_LOSS_PERCENT
         export_loss = self._export_slot_soc_loss_percent()
         full_charge_gain = self._full_charge_slot_soc_gain_percent()
-        charge_cap = self.charge_cap_percent()
 
         projected = current_soc_percent
         path: list[tuple[int, float, str]] = []
@@ -981,13 +3314,13 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 grid_support_slots=grid_support_slots,
                 away_slots=away_slots,
                 planned_export_slots=planned_export_slots,
-                charge_cap=charge_cap,
                 full_charge_gain=full_charge_gain,
                 export_loss=export_loss,
                 non_export_loss=non_export_loss,
                 slot_actions=slot_actions,
+                away_loss_by_slot=away_loss_by_slot,
             )
-            projected += delta
+            projected = max(0.0, projected + delta)
             path.append((slot, projected, kind))
         return path
 
@@ -1046,30 +3379,33 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
 
         Four bands, outermost first:
 
-        * below ``absolute_min_soc_percent``: fully inhibited, no discharge
-          or export;
-        * below the house floor: no discretionary house discharge.  Committed
-          exports may still run, but the house imports rather than spending
-          the pack below its conservative floor;
-        * below the bulk target: conservative, cover most of the house load;
-        * at or above the bulk target: aggressive load-following.
+        * below ``hard_floor_soc``: fully inhibited, no discharge or export;
+        * below ``buffer_floor_soc``: no discretionary house discharge.
+          Committed exports may still run, but the house imports rather than
+          spending the pack below the buffer;
+        * below ``bulk_floor_soc``: the buffer zone.  House and grid-load
+          coverage are allowed with either conservative or aggressive
+          discharge; the per-slot price gate chooses.  Planned bulk/priority
+          exports stop at the bulk floor;
+        * at or above the bulk floor: aggressive load-following, and planned
+          exports may run down to the bulk floor.
 
         Returns the policy name and updates the flags read by
         ``get_control_state()`` and ``set_home_demand_levels()``.
         """
-        floor_soc = self._house_load_floor_soc()
-        absolute_floor = self.absolute_min_soc_percent()
-        aggressive_floor = float(config.AGGRESSIVE_SOC_LOWER_LIMIT)
+        buffer_floor = self._buffer_floor_soc()
+        absolute_floor = self.hard_floor_soc()
+        bulk_floor = self._bulk_floor_soc()
         # The planner accepts a plan whose running minimum lands exactly on
         # the floor.  Floating-point arithmetic can leave it a few ulps below
         # (for example 39.99999999999999 for 40%), so use the same tolerance
         # here; otherwise a correctly planned day is reported as inhibited.
         if projected_soc < absolute_floor - 1e-9:
             policy = "inhibited"
-        elif projected_soc < floor_soc - 1e-9:
+        elif projected_soc < buffer_floor - 1e-9:
             policy = "idle"
-        elif projected_soc < aggressive_floor - 1e-9:
-            policy = "conservative"
+        elif projected_soc < bulk_floor - 1e-9:
+            policy = "buffer"
         else:
             policy = "aggressive"
 
@@ -1081,8 +3417,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
 
         debug(
             f"IOCTGO_AGILEOUT: Projected SoC at 23:30={projected_soc:.1f}% "
-            f"(aggressive floor {aggressive_floor:.1f}%, conservative floor "
-            f"{floor_soc:.1f}%, absolute floor {absolute_floor:.1f}%), "
+            f"(hard floor {absolute_floor:.1f}%, buffer floor "
+            f"{buffer_floor:.1f}%, bulk floor {bulk_floor:.1f}%), "
             f"discharge policy={policy}"
         )
         return policy
@@ -1096,16 +3432,16 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         gain the full-charge rate, grid-support and planned export slots lose
         the export rate, and planned EV-away slots are skipped.
 
-        The returned flag is True for conservative, idle and inhibited
-        modes.  Use ``_discharge_inhibited`` to distinguish the hard floor
-        and ``_house_discharge_inhibited`` to distinguish the house floor.
+        The returned flag is True for buffer, idle and inhibited modes.  Use
+        ``_discharge_inhibited`` to distinguish the hard floor and
+        ``_house_discharge_inhibited`` to distinguish the buffer floor.
 
         Args:
             current_soc_percent: Current battery state of charge (%), or -1
                 if unknown.
 
         Returns:
-            True if the projected SoC at 23:30 is below the house-load floor.
+            True if the projected SoC at 23:30 is below the buffer floor.
         """
         if current_soc_percent < 0:
             self._energy_shortfall = False
@@ -1132,6 +3468,76 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         )
         self._apply_discharge_policy(projected_soc_at_2330)
         return self._energy_shortfall
+
+    def _schedule_export_charge(
+        self,
+        actions: dict[int, str],
+        current_soc_percent: float,
+        current_slot_idx: int,
+        target_slot: int,
+        target_rate_p: float,
+        floor_soc: float,
+        excluded: set[int],
+    ) -> list[int]:
+        """Add pre-export charge slots until *target_slot* is reachable.
+
+        This is just-in-time: candidates are taken from the last available
+        slots immediately before the export, not from the cheapest slots
+        earlier in the day.  That leaves the afternoon free to harvest solar
+        and gives later supplier-session selections the best chance of
+        fitting.  The spread must still cover the round trip and margin, and
+        the top-up leaves a small buffer above the floor rather than stopping
+        exactly at the hard limit.
+        """
+        if not self.ENABLE_EXPORT_RECHARGE:
+            return []
+        round_trip = self.EFFICIENCY_MODEL.round_trip_efficiency(
+            self.GRID_CHARGE_REFERENCE_CURRENT,
+            self.EXPORT_REFERENCE_CURRENT,
+        )
+        if round_trip <= 0:
+            return []
+        candidates = []
+        for slot_idx in range(current_slot_idx, target_slot):
+            if slot_idx in actions or slot_idx in excluded:
+                continue
+            if self.is_off_peak(slot_idx * 30):
+                continue
+            import_p = self._current_import_rate_p(slot_idx * 30)
+            hurdle_p = (
+                import_p / round_trip
+                + self.MIN_PROFIT_MARGIN_P_PER_KWH
+            )
+            if target_rate_p < hurdle_p:
+                continue
+            candidates.append((import_p, slot_idx))
+        # Latest first: the last available slot before the export is the
+        # preferred place to buy, and the block grows backwards only when one
+        # slot cannot carry enough energy.
+        candidates.sort(key=lambda item: item[1], reverse=True)
+
+        effective_floor = floor_soc + max(
+            0.0, float(self.EXPORT_RECHARGE_BUFFER_SOC)
+        )
+        added: list[int] = []
+        for _import_p, slot_idx in candidates:
+            actions[slot_idx] = "charge"
+            added.append(slot_idx)
+            if self._minimum_projected_soc(
+                current_soc_percent,
+                current_slot_idx,
+                slot_actions=actions,
+            ) >= effective_floor - 1e-9:
+                info(
+                    f"IOCTGO_AGILEOUT: Added just-in-time export recharge "
+                    f"slot {self._slot_range_label(slot_idx)} for "
+                    f"{target_rate_p:.1f}p export"
+                )
+                return added
+
+        for slot_idx in added:
+            actions.pop(slot_idx, None)
+        return []
 
     def calculate_export_plan(self, current_soc_percent: float) -> list:
         """Cherry-pick exports, then spend what is left on house load.
@@ -1166,13 +3572,13 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         """
         if current_soc_percent < 0:
             self._planned_slot_actions = {}
+            self._planned_import_slots = []
             self._aggressive_slot_gates = {}
             self._update_energy_shortfall(current_soc_percent)
             return []
 
-        aggressive_floor_soc = float(config.AGGRESSIVE_SOC_LOWER_LIMIT)
-        bulk_floor_soc = float(config.BULK_DISCHARGE_SOC_LOWER_LIMIT)
-        conservative_floor_soc = float(config.CONSERVATIVE_SOC_LOWER_LIMIT)
+        bulk_floor_soc = float(config.BULK_FLOOR_SOC)
+        buffer_floor_soc = float(config.BUFFER_FLOOR_SOC)
 
         export_slot_soc_loss = self._export_slot_soc_loss_percent()
         non_export_slot_soc_loss = self.NON_EXPORT_SLOT_SOC_LOSS_PERCENT
@@ -1183,9 +3589,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         )
         info(
             f"IOCTGO_AGILEOUT: Planning export - SoC {current_soc_percent}%, "
-            f"aggressive lower limit {aggressive_floor_soc}%, bulk discharge "
-            f"lower limit {bulk_floor_soc}%, conservative lower limit "
-            f"{conservative_floor_soc}%, export loss "
+            f"bulk floor {bulk_floor_soc}%, buffer floor "
+            f"{buffer_floor_soc}%, export loss "
             f"{export_slot_soc_loss:.1f}%/slot, conservative loss "
             f"{non_export_slot_soc_loss:.1f}%/slot"
         )
@@ -1199,18 +3604,35 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         if 47 - current_slot_idx <= 0:
             debug("IOCTGO_AGILEOUT: No slots remaining today")
             self._planned_slot_actions = {}
+            self._planned_import_slots = []
             self._aggressive_slot_gates = {}
             self._apply_discharge_policy(current_soc_percent)
             return []
 
-        # Phase 1: the no-discretionary-load baseline.  Ordinary slots are
-        # idle, so the only changes come from supplier sessions.  The running
-        # minimum is the real budget: a later free-import charge must not
-        # sanction an earlier dip below the floor.
+        free_import_slots = self._free_import_slots_today()
+        grid_support_slots = self._grid_support_slots_today()
+        away_slots = self._away_slots_today()
+
+        actions: dict[int, str] = {}
+        # Off-peak charging is unconditional in the live heuristic, so the
+        # projection must include it.  It is also the first source of energy
+        # for later high-value exports.
+        for slot_idx in range(current_slot_idx, 47):
+            if (
+                self.is_off_peak(slot_idx * 30)
+                and slot_idx not in free_import_slots
+                and slot_idx not in grid_support_slots
+                and slot_idx not in away_slots
+            ):
+                actions[slot_idx] = "charge"
+
+        # Phase 1: the no-discretionary-load baseline, with mandatory off-peak
+        # and session charging included.  The running minimum is the real
+        # starting budget.
         baseline_path = self._soc_projection_path(
             current_soc_percent,
             current_slot_idx,
-            slot_actions={},
+            slot_actions=dict(actions),
         )
         baseline_projection = (
             baseline_path[-1][1] if baseline_path else current_soc_percent
@@ -1219,16 +3641,13 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             [current_soc_percent] + [soc for _, soc, _ in baseline_path]
         )
         priority_headroom_soc = baseline_minimum - bulk_floor_soc
-        target_headroom_soc = baseline_minimum - aggressive_floor_soc
         debug(
             "IOCTGO_AGILEOUT: Session-aware baseline 23:30="
             f"{baseline_projection:.1f}%, running minimum="
-            f"{baseline_minimum:.1f}%, headroom above aggressive floor="
-            f"{target_headroom_soc:.1f}%, above bulk floor="
+            f"{baseline_minimum:.1f}%, headroom above bulk floor="
             f"{priority_headroom_soc:.1f}%"
         )
 
-        actions: dict[int, str] = {}
         planned_slots: list[int] = []
 
         def feasible(floor_soc: float) -> bool:
@@ -1249,9 +3668,6 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
 
         # Candidate slots: future, not owned by a supplier session, not
         # off-peak charging, and at or above the export minimum.
-        free_import_slots = self._free_import_slots_today()
-        grid_support_slots = self._grid_support_slots_today()
-        away_slots = self._away_slots_today()
         slot_rates: list[tuple[int, float]] = []
         for rate_data in self._today_rates():
             hour = rate_data['start'].hour
@@ -1307,6 +3723,24 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         # full per-slot cost, so price order is also value order.
         for slot_idx, rate in priority_rates:
             actions[slot_idx] = "export"
+            if not feasible(bulk_floor_soc):
+                # The pack is short.  Try buying cheap energy before the
+                # export, but only where the export itself covers the round
+                # trip and margin.
+                self._schedule_export_charge(
+                    actions,
+                    current_soc_percent,
+                    current_slot_idx,
+                    slot_idx,
+                    rate,
+                    bulk_floor_soc,
+                    excluded=(
+                        free_import_slots
+                        | grid_support_slots
+                        | away_slots
+                        | priority_slots
+                    ),
+                )
             if feasible(bulk_floor_soc):
                 planned_slots.append(slot_idx)
                 debug(
@@ -1319,13 +3753,13 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 debug(
                     f"IOCTGO_AGILEOUT: Skipping priority slot {slot_idx} @ "
                     f"{rate:.1f}p - it would take the running minimum below "
-                    f"the {bulk_floor_soc:.0f}% bulk discharge floor"
+                    f"the {bulk_floor_soc:.0f}% bulk floor"
                 )
 
         # Phase 2b: conservative house coverage is the next best use of the
         # pack after priority exports.  It uses the forecasted house load and
-        # stops at the conservative lower limit.  Slots that do not fit stay
-        # idle so the house imports rather than eating the reserve.
+        # stops at the buffer floor.  Slots that do not fit stay idle so the
+        # house imports rather than eating the reserve.
         for slot_idx in range(current_slot_idx, 47):
             if slot_idx in free_import_slots or slot_idx in grid_support_slots:
                 continue
@@ -1334,27 +3768,29 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             if self.is_off_peak(slot_idx * 30):
                 continue
             actions[slot_idx] = "conservative"
-            if not feasible(conservative_floor_soc):
+            if not feasible(buffer_floor_soc):
                 actions[slot_idx] = "idle"
 
-        # Phase 2c: surplus exports may only use the headroom above the
-        # aggressive lower limit.  They are lower value than conservative
-        # house coverage, so they replace a conservative slot only when the
-        # forecast says conservative would not activate there.
+        # Phase 2c: surplus exports may only use the headroom above the bulk
+        # floor.  They are lower value than conservative house coverage, so
+        # they replace a conservative slot only when the forecast says
+        # conservative would not activate there.
         for slot_idx, rate in other_rates:
             existing = actions.get(slot_idx)
+            if existing == "charge":
+                continue
             if (
                 existing == "conservative"
                 and self._conservative_would_activate(slot_idx)
             ):
                 continue
             actions[slot_idx] = "export"
-            if feasible(aggressive_floor_soc):
+            if feasible(bulk_floor_soc):
                 planned_slots.append(slot_idx)
                 debug(
                     f"IOCTGO_AGILEOUT: Selected surplus slot {slot_idx} @ "
                     f"{rate:.1f}p above the "
-                    f"{aggressive_floor_soc:.0f}% aggressive lower limit"
+                    f"{bulk_floor_soc:.0f}% bulk floor"
                 )
             else:
                 if existing is not None:
@@ -1364,19 +3800,19 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 debug(
                     f"IOCTGO_AGILEOUT: Skipping surplus slot {slot_idx} @ "
                     f"{rate:.1f}p - no headroom above the "
-                    f"{aggressive_floor_soc:.0f}% aggressive lower limit"
+                    f"{bulk_floor_soc:.0f}% bulk floor"
                 )
 
         # Phase 2d: remaining priority slots can still take the small extra
         # export that aggressive load-following produces.  Conservative
         # coverage wins where the forecast expects it to activate; otherwise
         # aggressive may use the slot, but only while the running minimum
-        # stays above the aggressive lower limit.
+        # stays above the buffer floor.
         aggressive_count = 0
         aggressive_gates: dict[int, dict] = {}
         for slot_idx, rate in priority_rates:
             existing = actions.get(slot_idx)
-            if existing == "export":
+            if existing in ("export", "charge"):
                 continue
             if (
                 existing == "conservative"
@@ -1403,7 +3839,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 )
                 continue
             actions[slot_idx] = "aggressive"
-            if feasible(aggressive_floor_soc):
+            if feasible(buffer_floor_soc):
                 aggressive_count += 1
                 aggressive_gates[slot_idx] = gate
                 slot_loss = self._aggressive_slot_soc_loss(slot_idx)
@@ -1420,7 +3856,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 debug(
                     f"IOCTGO_AGILEOUT: Skipping aggressive slot {slot_idx} @ "
                     f"{rate:.1f}p - no headroom above the "
-                    f"{aggressive_floor_soc:.0f}% aggressive lower limit"
+                    f"{buffer_floor_soc:.0f}% buffer floor"
                 )
 
         conservative_count = sum(
@@ -1432,6 +3868,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
 
         planned_slots.sort()
         self._planned_slot_actions = dict(actions)
+        self._planned_import_slots = sorted(
+            slot for slot, action in actions.items() if action == "charge"
+        )
         self._aggressive_slot_gates = dict(aggressive_gates)
 
         debug(
@@ -1458,25 +3897,188 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         return planned_slots
 
     def _today_rates(self) -> list:
-        """Rate entries for today, or an empty list if none are available.
+        """Export rate rows for today, or an empty list if none are available.
 
-        An empty list deliberately means every export price is **0p** rather
-        than a special "no data" state: the normal tier logic then stores
-        instead of exporting, and the export planner finds no profitable
-        slots.  Stale entries from a previous day are excluded by date, so a
-        failed fetch cannot silently reuse yesterday's prices.
+        Agile Outgoing uses the fetched series.  Fixed/Prime/no-export
+        presets synthesize today's half-hour rows from the configured export
+        tiers, so the dashboard, export planner and best-unused-slot logic all
+        see a complete day.  A no-export preset returns an empty list, which
+        deliberately means every export price is **0p** rather than a special
+        "no data" state: the normal tier logic then stores instead of
+        exporting, and the export planner finds no profitable slots.  Stale
+        entries from a previous day are excluded by date, so a failed fetch
+        cannot silently reuse yesterday's prices.
         """
         today = self.get_current_datetime().date()
-        return [rate for rate in self.agile_rates if rate['start'].date() == today]
+        table = self.resolved_price_table()
+        if table is not None and not table.dynamic_export:
+            base = datetime.combine(today, time())
+            synthesized = []
+            for slot in range(48):
+                price = table.export_price_p(slot * 30)
+                if price is None:
+                    continue
+                start = base + timedelta(minutes=30 * slot)
+                synthesized.append(
+                    {
+                        "start": start,
+                        "end": start + timedelta(minutes=30),
+                        "rate": float(price),
+                    }
+                )
+            return synthesized
+
+        return [
+            rate for rate in self.agile_rates if rate['start'].date() == today
+        ]
+
+    def _export_rate_label(self) -> str:
+        """Human label for the export strip: Agile series or fixed tiers."""
+        table = self.resolved_price_table()
+        if table is not None and table.export_source == "zero":
+            return "Zero-rate export"
+        if table is not None and not table.dynamic_export:
+            return "Export tariff"
+        return f"Agile Outgoing Export (Region {self.region})"
+
+    def _today_import_rates(self) -> list:
+        """Agile import rate rows for today, or an empty list."""
+        today = self.get_current_datetime().date()
+        return [
+            rate
+            for rate in self.agile_import_rates
+            if rate["start"].date() == today
+        ]
+
+    def _agile_import_strip_html(self) -> str:
+        """A compact 48-cell strip for Agile import prices."""
+        if not self.dynamic_import:
+            return ""
+        rates = self._today_import_rates()
+        if not rates:
+            return (
+                '<div style="height:28px;display:flex;align-items:center;'
+                'justify-content:center;background:#f5f5f5;border-radius:4px;'
+                'margin:6px 0 8px 0;color:#666;font-size:11px;">'
+                "Loading Agile import rates...</div>"
+            )
+        by_slot = {}
+        for rate_data in rates:
+            slot = rate_data["start"].hour * 2 + (
+                1 if rate_data["start"].minute >= 30 else 0
+            )
+            by_slot[slot] = float(rate_data["rate"])
+        now = self.get_current_datetime()
+        current_slot = now.hour * 2 + (1 if now.minute >= 30 else 0)
+        values = list(by_slot.values())
+        cells = []
+        for slot in range(48):
+            rate = by_slot.get(slot)
+            if rate is None:
+                background = "#eeeeee"
+                text = ""
+            else:
+                if rate <= 0:
+                    background = "#2e7d32"
+                elif rate <= 15:
+                    background = "#66bb6a"
+                elif rate <= 30:
+                    background = "#ffb74d"
+                else:
+                    background = "#e57373"
+                text = f"{rate:.1f}"
+            border = (
+                "2px solid #111" if slot == current_slot else "none"
+            )
+            cells.append(
+                '<div style="flex:1;min-width:0;height:100%;'
+                f"background:{background};border:{border};color:#fff;"
+                'font-size:8px;display:flex;align-items:center;'
+                f'justify-content:center;overflow:hidden;">{text}</div>'
+            )
+        return (
+            '<div style="display:flex;justify-content:space-between;'
+            'font-size:10px;color:#666;margin-top:6px;">'
+            f"<span>Agile import (Region {self.region})</span>"
+            f"<span>Low: {min(values):.1f}p · High: {max(values):.1f}p</span>"
+            "</div>"
+            '<div class="agile-rate-strip" style="height:28px;display:flex;'
+            'gap:1px;border-radius:4px;overflow:hidden;margin:2px 0 8px 0;">'
+            + "".join(cells)
+            + "</div>"
+        )
 
     def _current_export_rate_p(self, current_slot: int) -> float:
         """Export price for *current_slot*, or 0p if it is not known."""
+        table = self.resolved_price_table()
+        if table is not None and not table.dynamic_export:
+            value = table.export_price_with(
+                self._config_export_prices(), current_slot * 30
+            )
+            return 0.0 if value is None else float(value)
         for rate_data in self._today_rates():
             hour = rate_data['start'].hour
             slot_idx = hour * 2 + (1 if rate_data['start'].minute == 30 else 0)
             if slot_idx == current_slot:
                 return rate_data['rate']
         return 0.0
+
+    def import_price_p(self, day: date, slot: int) -> Optional[float]:
+        """Import price for one slot, using Agile or the tier windows."""
+        if self.dynamic_import:
+            for rate_data in self.agile_import_rates:
+                start = rate_data['start']
+                if start.date() != day:
+                    continue
+                slot_idx = start.hour * 2 + (
+                    1 if start.minute >= 30 else 0
+                )
+                if slot_idx == slot:
+                    return float(rate_data['rate'])
+            return None
+        table = self.resolved_price_table()
+        if table is not None:
+            return table.import_price_with(
+                self._config_import_prices(), slot * 30
+            )
+        start = datetime.combine(day, time()) + timedelta(minutes=30 * slot)
+        rate = self.get_import_rate(start)
+        return None if rate is None else rate * 100.0
+
+    def export_price_p(self, day: date, slot: int) -> Optional[float]:
+        """Export price for one slot on *day*, or ``None``.
+
+        Agile Outgoing uses the fetched series.  Fixed/Prime presets use the
+        configured export tiers, and a no-export preset returns ``None`` so
+        the planner never imagines a paid export.
+        """
+        table = self.resolved_price_table()
+        if table is not None and not table.dynamic_export:
+            return table.export_price_with(
+                self._config_export_prices(), slot * 30
+            )
+
+        match = None
+        for rate_data in self.agile_rates:
+            start = rate_data['start']
+            if start.date() != day:
+                continue
+            slot_idx = start.hour * 2 + (1 if start.minute >= 30 else 0)
+            if slot_idx == slot:
+                match = rate_data
+        return None if match is None else float(match['rate'])
+
+    def ocpp_import_price_p(self, day: date, slot: int) -> Optional[float]:
+        """Import price to book for an OCPP charge.
+
+        Intelligent Octopus bills charging it schedules through OCPP at the
+        cheap rate, even when that slot falls outside the fixed overnight
+        band.  Standard Octopus Go has no supplier-scheduled OCPP charging, so
+        a manual OCPP slot is booked at its actual time-of-use price.
+        """
+        if not self.AUTO_OCPP_SUPPORTED:
+            return self._current_import_rate_p(slot * 30)
+        return self._import_cheap_p()
 
     def export_min_rate_p(self) -> float:
         """Minimum export price covering cheap import and the profit margin.
@@ -1485,7 +4087,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         (grid charge at max, export at max) plus the minimum profit margin.
         """
         return (
-            config.IMPORT_LOW / self.BATTERY_ROUND_TRIP_EFFICIENCY
+            self._import_cheap_p() / self.BATTERY_ROUND_TRIP_EFFICIENCY
             + self.MIN_PROFIT_MARGIN_P_PER_KWH
         )
 
@@ -1622,17 +4224,49 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
     def minimum_round_trip_saving_grid_p(self) -> float:
         """Minimum saving for cheap grid import -> export."""
         return self.minimum_round_trip_saving_p(
-            config.IMPORT_LOW, self.BATTERY_ROUND_TRIP_EFFICIENCY
+            self._import_cheap_p(), self.BATTERY_ROUND_TRIP_EFFICIENCY
         )
 
-    def charge_cap_percent(self) -> float:
+    def charge_cap_percent(self, day_minute: Optional[int] = None) -> float:
         """Effective charge ceiling: the configured cap, hard-limited to 97%.
 
         Charging to 100% is hard on the pack and leaves no room for
         regenerative energy.  The config can lower the ceiling (for example
         ``max_charge_percent: 90``), but it cannot raise it above 97%.
+
+        Cosy Octopus has an afternoon cheap window (13:00-16:00) that often
+        coincides with solar.  ``solar_period_max_charge`` lowers the ceiling
+        in that window only, so the afternoon grid charge leaves room for the
+        sun.  It is deliberately a Cosy-only setting.
         """
-        return min(config.MAX_CHARGE_PERCENT, 97)
+        cap = self._evse_limits().effective_charge_cap(
+            config.MAX_CHARGE_PERCENT
+        )
+        if (
+            config.TARIFF_PRESET == "cosy"
+            and day_minute is not None
+            and 13 * 60 <= day_minute < 16 * 60
+        ):
+            cap = min(cap, config.SOLAR_PERIOD_MAX_CHARGE)
+        return cap
+
+    def buffer_charge_cap_percent(
+        self, day_minute: Optional[int] = None
+    ) -> float:
+        """Routine charge ceiling, capped by the absolute charge cap."""
+        return min(
+            self.charge_cap_percent(day_minute),
+            float(config.BUFFER_CEILING_SOC),
+        )
+
+    def bulk_charge_cap_percent(
+        self, day_minute: Optional[int] = None
+    ) -> float:
+        """Planned bulk/priority charge ceiling."""
+        return min(
+            self.charge_cap_percent(day_minute),
+            float(config.BULK_CEILING_SOC),
+        )
 
     def solar_export_round_trip(self, harvest_current_a: float | None = None) -> float:
         """Round trip for solar harvest -> later export.
@@ -1650,6 +4284,42 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             current, self.EXPORT_REFERENCE_CURRENT
         )
 
+    def _best_remaining_import_p(self) -> float:
+        """Highest import price still ahead today, from the price source.
+
+        This is the value of stored energy used for self-consumption.  It is
+        not a forecast: it only reads the known prices for the remaining
+        half-hours.  For Intelligent Octopus Go the highest remaining price is
+        the standard rate, so this is unchanged.  For Cosy Octopus it is the
+        peak rate while a peak window is still ahead.  For Agile import it is
+        the highest fetched Agile price still ahead.
+        """
+        now = self.get_current_datetime()
+        current_slot = now.hour * 2 + (1 if now.minute >= 30 else 0)
+        if self.dynamic_import:
+            prices = [
+                price
+                for price in (
+                    self.import_price_p(now.date(), slot)
+                    for slot in range(current_slot, 48)
+                )
+                if price is not None
+            ]
+            if prices:
+                return max(prices)
+            return self._import_standard_p()
+        table = self.resolved_price_table()
+        if table is not None:
+            prices = [
+                table.import_price_with(
+                    self._config_import_prices(), slot * 30
+                )
+                for slot in range(current_slot, 48)
+            ]
+            if prices:
+                return max(prices)
+        return self._import_standard_p()
+
     def self_use_value_threshold_p(
         self,
         harvest_current_a: float | None = None,
@@ -1657,9 +4327,12 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         """Value of solar stored for self-consumption, in p/kWh.
 
         Charge at the harvest current and discharge at ~3 A to cover the house
-        base load, then compare the avoided peak import with the export rate
-        forgone now.  At a 3 A harvest this is (30p - 0.3p margin) x 0.580 x
-        0.734 = 12.6p; at 6 A it is (30p - 0.3p) x 0.778 x 0.734 = 17.0p.
+        base load, then compare the avoided import with the export rate forgone
+        now.  The avoided import is the highest configured import price still
+        ahead today, so a Cosy peak window is valued correctly without using a
+        forecast.  At a 3 A harvest with the default 30p standard rate this is
+        (30p - 0.3p margin) x 0.580 x 0.734 = 12.6p; at 6 A it is
+        (30p - 0.3p) x 0.778 x 0.734 = 17.0p.
         Using the export current here (0.943 instead of 0.734) would overstate
         the value by ~28%.
 
@@ -1676,7 +4349,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             current, self.SELF_USE_DISCHARGE_REFERENCE_CURRENT
         )
         return (
-            config.IMPORT_HIGH - self.MIN_PROFIT_MARGIN_P_PER_KWH
+            self._best_remaining_import_p()
+            - self.MIN_PROFIT_MARGIN_P_PER_KWH
         ) * round_trip
 
     def _minimum_harvest_charge_current_a(
@@ -1804,8 +4478,24 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             return 0.0, 0.0
         return float(floor_a), self._charge_activation_w_for_current(floor_a)
 
-    @staticmethod
-    def _charge_activation_w_for_current(current_a: float) -> float:
+    def _live_voltage(self) -> float:
+        """Measured grid voltage, or the configured nominal when unavailable."""
+        power = self._read_power_snapshot()
+        if not power:
+            return float(config.WALLBOX_NOMINAL_VOLTAGE)
+        try:
+            voltage = float(
+                power.get("voltage") or config.WALLBOX_NOMINAL_VOLTAGE
+            )
+        except (TypeError, ValueError):
+            return float(config.WALLBOX_NOMINAL_VOLTAGE)
+        return (
+            voltage
+            if voltage > 0
+            else float(config.WALLBOX_NOMINAL_VOLTAGE)
+        )
+
+    def _charge_activation_w_for_current(self, current_a: float) -> float:
         """Surplus power at which charging at ``current_a`` should start.
 
         ``LOAD_FOLLOW_BIDIRECTIONAL`` treats the charge range minimum as a
@@ -1817,11 +4507,16 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         prices the input at the export value it displaces.
 
         Gate on the floor's AC power instead, so the surplus must support the
-        floor before charging starts.  The only import left is the half-amp
-        bias rounding at the boundary, matching the existing 3 A/720 W
-        behaviour.  A floor of zero disables charging entirely.
+        floor before charging starts.  The threshold is a current first:
+        ``current_a × measured voltage``, so it stays at the intended current
+        when the grid voltage moves.  The only import left is the half-amp
+        bias rounding at the boundary.  A floor of zero disables charging.
         """
-        return 0.0 if current_a <= 0 else float(current_a) * 240.0
+        return (
+            0.0
+            if current_a <= 0
+            else float(current_a) * self._live_voltage()
+        )
 
     def _solar_charge_floor_text(
         self,
@@ -1880,7 +4575,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             grid_w = float(power.ch1Watts)
             evse_w = float(power.ch2Watts)
             baseline_w = grid_w - evse_w
-            voltage = float(power.voltage) if power.voltage and power.voltage > 0 else 240.0
+            voltage = float(power.voltage) if power.voltage and power.voltage > 0 else float(config.WALLBOX_NOMINAL_VOLTAGE)
             soc = int(getattr(power, "soc", -1))
         except (AttributeError, TypeError, ValueError):
             return None
@@ -1905,7 +4600,24 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         charge_efficiency = self.EFFICIENCY_MODEL.charge_efficiency(
             self.GRID_CHARGE_REFERENCE_CURRENT
         )
-        return (config.IMPORT_LOW / 100.0) / max(charge_efficiency, 1e-6)
+        return (self._import_cheap_p() / 100.0) / max(charge_efficiency, 1e-6)
+
+    def dp_terminal_energy_value_p_per_kwh(self) -> float:
+        """Value of energy left in the pack at the end of a DP horizon.
+
+        The DP otherwise has no reason to fill the last cheap slots, because
+        energy still in the pack after the final slot is free.  Valuing it at
+        the cheap replacement cost per DC kWh, plus a small policy margin,
+        makes charging at the cheap rate worthwhile without making charging at
+        the standard or peak rate look attractive.
+        """
+        charge_efficiency = self.EFFICIENCY_MODEL.charge_efficiency(
+            self.GRID_CHARGE_REFERENCE_CURRENT
+        )
+        replacement_p = self._import_cheap_p() / max(charge_efficiency, 1e-6)
+        return replacement_p + max(
+            0.05, self.MIN_PROFIT_MARGIN_P_PER_KWH
+        )
 
     def _stored_cost_per_dc_kwh_p(self) -> float:
         """Average purchase cost of the energy in the pack, in p/kWh DC.
@@ -2050,6 +4762,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 "saved_by_slot_gbp": saved_by_slot,
             },
             "exported_slots": sorted(set(exported_slots)),
+            "soc_estimator": (
+                self._soc_estimator.as_dict()
+                if self._soc_estimator is not None
+                else None
+            ),
         }
 
     def save_state(self) -> bool:
@@ -2213,6 +4930,15 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._ledger_direction = 0
         self._ledger_settle_until = None
 
+        # The SoC estimator is deliberately not restored across a process
+        # restart.  The pack may have changed while the controller was
+        # offline, and carrying a stale estimate made the DP plan from an old
+        # SoC.  Seed it from the first reported SoC instead.
+        self._soc_estimator = None
+        self._last_reported_soc = None
+        self._last_estimator_at = None
+        self._last_soc_history_slot = -1
+
         info(
             f"IOCTGO_AGILEOUT: Restored tariff state from {path} "
             f"(ledger {self._bank_dc_kwh:.2f} kWh, "
@@ -2341,6 +5067,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         import_rate_p: float,
         alternative_rate_p: float,
         voltage: float | None,
+        floor_current_a: float | None = None,
+        planned_exports: Optional[
+            Iterable[tuple[float, float]]
+        ] = None,
+        margin_p: Optional[float] = None,
     ) -> tuple[float, float, float]:
         """Scan house load for the first economic aggressive discharge.
 
@@ -2360,11 +5091,22 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         """
         volts = 240.0 if voltage is None or voltage <= 0 else float(voltage)
         min_current = max(1.0, float(self.MIN_DISCHARGE_CURRENT))
-        max_current = max(
-            min_current, float(config.WALLBOX_MAX_DISCHARGE_CURRENT)
-        )
+        if floor_current_a is not None:
+            min_current = max(min_current, float(floor_current_a))
+        max_current = float(config.WALLBOX_MAX_DISCHARGE_CURRENT)
+        if min_current > max_current:
+            return (
+                float(self.NEVER_DISCHARGE_ACTIVATION_W),
+                0.0,
+                min_current,
+            )
         energy_dc_p = self._aggressive_energy_dc_cost_p(alternative_rate_p)
-        margin_p = self.MIN_PROFIT_MARGIN_P_PER_KWH
+        planned = list(planned_exports or ())
+        margin_p = (
+            self.MIN_PROFIT_MARGIN_P_PER_KWH
+            if margin_p is None
+            else float(margin_p)
+        )
         min_hurdle_p = 0.0
         max_load_w = int(math.floor(max_current * volts))
 
@@ -2385,7 +5127,22 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             efficiency = self.EFFICIENCY_MODEL.discharge_efficiency(
                 current_a
             )
-            hurdle_p = energy_dc_p / max(efficiency, 1e-6) + margin_p
+            current_energy_kwh = output_w * 0.5 / 1000.0
+            marginal_p = (
+                energy_weighted_export_price(
+                    planned, current_energy_kwh
+                )
+                if planned
+                else None
+            )
+            hurdle_energy_dc_p = (
+                self._aggressive_energy_dc_cost_p(marginal_p)
+                if marginal_p is not None
+                else energy_dc_p
+            )
+            hurdle_p = (
+                hurdle_energy_dc_p / max(efficiency, 1e-6) + margin_p
+            )
             if load_w == 0:
                 min_hurdle_p = hurdle_p
 
@@ -2410,6 +5167,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         aggressive: bool = True,
         voltage: float | None = None,
         alternative_rate_p: float | None = None,
+        floor_current_a: float | None = None,
+        planned_exports: Optional[
+            Iterable[tuple[float, float]]
+        ] = None,
+        margin_p: Optional[float] = None,
     ) -> float:
         """Smallest house import at which discharging still makes money.
 
@@ -2440,6 +5202,12 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         * ``P_export >= H``: the forced export alone clears the hurdle, so
           any import justifies a start (0 W).
 
+        **Hybrid floor** (``floor_current_a``) uses the floor output instead
+        of the 3 A minimum.  The conservative form is deliberately *not*
+        floored at the floor power: the controller may start the floor even
+        when the house load is below it if the export price covers the stored
+        energy.  That is the intended "stay at the floor" behaviour.
+
         Args:
             export_rate_p: Export price that the forced excess would earn.
             import_rate_p: Import price the discharge avoids.  Defaults to
@@ -2451,9 +5219,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             alternative_rate_p: Best alternative export price for the stored
                 energy in an uncommitted slot.  Defaults to 0p, meaning the
                 marginal energy has no better sale than the ledger value.
+            floor_current_a: Optional discharge floor for a hybrid follow
+                arc.  ``None`` keeps the normal minimum-current behaviour.
         """
         import_p = (
-            config.IMPORT_HIGH if import_rate_p is None else import_rate_p
+            self._import_standard_p() if import_rate_p is None else import_rate_p
         )
         volts = 240.0 if voltage is None or voltage <= 0 else voltage
 
@@ -2467,14 +5237,46 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     else alternative_rate_p
                 ),
                 voltage=volts,
+                floor_current_a=floor_current_a,
+                planned_exports=planned_exports,
+                margin_p=margin_p,
             )
             return threshold_w
 
-        # Conservative mode: never intentionally export at activation.
+        # Conservative mode: the closed form uses the floor output.  Without
+        # a hybrid floor it is floored at the minimum output so activation
+        # never forces an export; with a hybrid floor it may start below the
+        # floor power when the export price covers the stored energy.
         p_min_w = max(0.0, self.MIN_DISCHARGE_CURRENT) * volts
-        hurdle_p = (
-            self._delivered_cost_per_kwh_p()
-            + self.MIN_PROFIT_MARGIN_P_PER_KWH
+        if floor_current_a is not None:
+            p_min_w = max(p_min_w, float(floor_current_a) * volts)
+        marginal_p = (
+            energy_weighted_export_price(
+                planned_exports, p_min_w * 0.5 / 1000.0
+            )
+            if planned_exports
+            else None
+        )
+        future_rate_p = (
+            marginal_p
+            if marginal_p is not None
+            else alternative_rate_p
+        )
+        future_p = (
+            max(0.0, float(future_rate_p or 0.0))
+            * self.export_discharge_efficiency()
+        )
+        margin = (
+            self.MIN_PROFIT_MARGIN_P_PER_KWH
+            if margin_p is None
+            else float(margin_p)
+        )
+        hurdle_p = max(
+            self._delivered_cost_per_kwh_p(
+                None if floor_current_a is None else float(floor_current_a)
+            )
+            + margin,
+            future_p,
         )
 
         if hurdle_p >= import_p:
@@ -2487,7 +5289,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             return self.NEVER_DISCHARGE_ACTIVATION_W
 
         clamped_break_even_w = p_min_w * (hurdle_p - export_rate_p) / spread_p
-        return round(max(clamped_break_even_w, p_min_w))
+        if floor_current_a is None:
+            return round(max(clamped_break_even_w, p_min_w))
+        return round(max(clamped_break_even_w, 0.0))
 
     def _slot_start_datetime(self, day_minute: int) -> datetime:
         """Start of the half-hour slot containing *day_minute* today."""
@@ -2522,6 +5326,29 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             return set()
         return store.away_slots(self.get_current_datetime().date())
 
+    def _away_loss_by_slot_today(self) -> dict[int, float]:
+        """Expected SoC loss for each away slot today, in percentage points.
+
+        The trip's total estimated energy is spread evenly across the away
+        slots.  The exact position within the window does not change the
+        return SoC, but spreading it keeps the 23:30 projection sensible when
+        a trip spans that time.
+        """
+        store = getattr(self, "session_store", None)
+        if store is None:
+            return {}
+        day = self.get_current_datetime().date()
+        losses: dict[int, float] = {}
+        for session in store.sessions:
+            if session.kind != EV_AWAY or not session.enabled:
+                continue
+            loss = session.slot_soc_loss_percent(self.SOC_CAPACITY_KWH)
+            if loss <= 0:
+                continue
+            for slot in session.slot_indices(day):
+                losses[slot] = loss
+        return losses
+
     def _current_import_rate_p(self, day_minute: int) -> float:
         """Import price in force at *day_minute*, in p/kWh.
 
@@ -2532,42 +5359,87 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         session = self._session_at(self._slot_start_datetime(day_minute))
         if session is not None and session.kind == FREE_IMPORT:
             return 0.0
+        if self.dynamic_import:
+            price = self.import_price_p(
+                self.get_current_datetime().date(), day_minute // 30
+            )
+            return (
+                self._import_standard_p()
+                if price is None
+                else float(price)
+            )
+        table = self.resolved_price_table()
+        if table is not None:
+            return table.import_price_with(
+                self._config_import_prices(), day_minute
+            )
         return (
-            config.IMPORT_LOW
+            self._import_cheap_p()
             if self.is_off_peak(day_minute)
-            else config.IMPORT_HIGH
+            else self._import_standard_p()
         )
 
+    @staticmethod
+    def _discharge_is_active(state) -> bool:
+        """True when the Wallbox is already discharging."""
+        current = getattr(state, "current", 0) or 0
+        if current < 0:
+            return True
+        power = getattr(state, "power_watts", 0) or 0
+        return power < -100.0
+
     def _current_discharge_activation_w(
-        self, current_slot: int, day_minute: int, *, aggressive: bool
+        self,
+        current_slot: int,
+        day_minute: int,
+        *,
+        aggressive: bool,
+        discharge_on: bool = False,
     ) -> float:
         """Discharge activation for the live prices and stored-energy cost.
 
-        Aggressive load-following values the stored energy at its best
-        uncommitted alternative use, so a better unreserved export slot raises
-        the gate.  Conservative coverage keeps the ledger's delivered-cost
-        hurdle.
+        Aggressive load-following values the stored energy at its
+        energy-weighted marginal planned export, so a small action only has to
+        beat the worst planned slot while a larger action reaches the next
+        one.  Conservative coverage keeps the ledger's delivered-cost hurdle.
 
         A planned aggressive slot reuses the gate the planner recorded, so the
         threshold the plan explains and the threshold the Wallbox receives
         cannot drift apart inside the slot.
+
+        Start/stop hysteresis: the normal threshold includes the configured
+        profit margin.  Once the Wallbox is already discharging, the gate is
+        recomputed with a zero margin, so it keeps running until the trade
+        merely breaks even rather than chattering around the margin.
         """
-        if aggressive:
-            gate = self._aggressive_slot_gates.get(current_slot)
-            if gate is not None:
-                return gate["activation_w"]
+        margin_p = 0.0 if discharge_on else None
+        gate = (
+            self._aggressive_slot_gates.get(current_slot)
+            if aggressive
+            else None
+        )
+        if aggressive and gate is not None and not discharge_on:
+            return gate["activation_w"]
         power = self._read_power_snapshot()
-        return self.discharge_activation_threshold_w(
+        voltage = (
+            float(power["voltage"])
+            if power and power.get("voltage")
+            else self._live_voltage()
+        )
+        threshold = self.discharge_activation_threshold_w(
             self._current_export_rate_p(current_slot),
             import_rate_p=self._current_import_rate_p(day_minute),
             aggressive=aggressive,
-            voltage=power["voltage"] if power else None,
-            alternative_rate_p=(
-                self._best_alternative_export_rate(current_slot)
-                if aggressive
-                else None
+            voltage=voltage,
+            alternative_rate_p=self._worst_planned_export_price(
+                current_slot
             ),
+            margin_p=margin_p,
         )
+        if aggressive and discharge_on and gate is not None:
+            # Never make the gate harder once the discharge is running.
+            return min(float(gate["activation_w"]), threshold)
+        return threshold
 
     @classmethod
     def _activation_note(cls, activation_w: float) -> str:
@@ -2619,20 +5491,21 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         from disagreeing about whether the slot is worthwhile.
 
         The stored energy is valued at the higher of its ledger cost and the
-        best *uncommitted* export price.  Planned sales are already committed
-        to the pack, so they are not an alternative for the small extra SoC
-        this slot would spend; an unplanned higher-priced slot is, because
-        spending now could put it out of reach.  The scan evaluates the
-        integer current the Wallbox would actually choose, so the 4 A/5 A
-        efficiency step is included.  The export price and the live voltage
-        come from the same helpers the control loop uses.
+        worst *planned* export price.  A planned sale is the marginal use of
+        the energy; an unplanned higher-priced slot is not, because the plan
+        does not intend to reach it.  The 20-second control tick consumes far
+        less than one export slot, so the current action only needs to beat
+        that worst planned slot.  The scan evaluates the integer current the
+        Wallbox would actually choose, so the 4 A/5 A efficiency step is
+        included.  The export price and the live voltage come from the same
+        helpers the control loop uses.
         """
         power = self._read_power_snapshot()
         voltage = power["voltage"] if power else None
         export_rate_p = self._current_export_rate_p(slot)
         import_rate_p = self._current_import_rate_p(slot * SLOT_MINUTES)
-        alternative_rate_p = self._best_alternative_export_rate(
-            slot, planned_slots=planned_slots
+        alternative_rate_p = self._worst_planned_export_price(
+            slot, planned_slots
         )
         (
             activation_w,
@@ -3011,8 +5884,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         if current_export_rate_p < self_use_value_p:
             # Calculate dynamic SoC threshold based on remaining slots until 23:30
             # This attempts to "get back on the curve" without needing grid import
-            # Dynamic threshold = MIN_AGILE_DISCHARGE_SOC + (remaining_slots × NON_EXPORT_SLOT_SOC_LOSS_PERCENT)
-            min_soc_percent = config.AGGRESSIVE_SOC_LOWER_LIMIT
+            # Dynamic threshold = BULK_FLOOR_SOC + (remaining_slots × NON_EXPORT_SLOT_SOC_LOSS_PERCENT)
+            min_soc_percent = config.BULK_FLOOR_SOC
             dynamic_soc_threshold = min_soc_percent + (slots_remaining * self.NON_EXPORT_SLOT_SOC_LOSS_PERCENT)
 
             if soc_percent < dynamic_soc_threshold:
@@ -3146,89 +6019,228 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             harvest_current_a=harvest_current_a,
         ).use_bidirectional
 
-    def _fetch_rates_async(self):
-        """Fetch Agile Outgoing rates asynchronously (non-blocking).
-        
-        Called at startup and then scheduled every minute until complete data
-        is received for the current day. This handles:
-        - Delayed rate releases from Octopus (typically ~16:00 but can be later)
-        - Transient API errors
-        - Partial data availability
-        - DST changes (46/48/50 slots)
+    def _fetch_import_rates_async(self):
+        """Fetch today's and tomorrow's Agile import rates asynchronously.
+
+        Agile import is dynamic, so the planner needs a per-slot series.  The
+        fetch runs at the same day boundaries as the export fetch.  Tomorrow's
+        rates are normally published after 16:00; until then the readiness
+        planner keeps the target reachable with a max-charge checkpoint.
         """
+        if not self.dynamic_import:
+            return
+
         def fetch_thread():
             try:
-                now = datetime.now()
+                now = self.get_current_datetime()
                 today = now.date()
-                
-                # Check if we already have complete data for today
-                with self._rates_lock:
-                    if self._have_complete_rates_for_date(today):
-                        debug(f"IOCTGO_AGILEOUT: Already have complete rates for {today}, not fetching")
-                        return
-                
-                rates = self._fetch_rates_from_api()
-                
+                tomorrow = today + timedelta(days=1)
+                rates = fetch_import_rates(
+                    self.region,
+                    [today, tomorrow],
+                    product_code=config.OCTOPUS_AGILE_IMPORT_PRODUCT,
+                )
                 with self._rates_lock:
                     if not rates:
-                        # API returned no data - log and retry
-                        debug(f"IOCTGO_AGILEOUT: No rates returned from API, will retry")
+                        debug(
+                            "IOCTGO_AGILEOUT: No Agile import rates returned, "
+                            "will retry"
+                        )
+                        self._schedule_next_import_fetch()
+                        return
+                    self.agile_import_rates = rates
+                    self.agile_import_rates_fetched_at = now
+                    self._shadow_force_replan = True
+                    counts = {}
+                    for rate_data in rates:
+                        day = rate_data["start"].date()
+                        counts[day] = counts.get(day, 0) + 1
+                    info(
+                        "IOCTGO_AGILEOUT: Fetched "
+                        f"{len(rates)} Agile import rates "
+                        f"(region {self.region}, product "
+                        f"{config.OCTOPUS_AGILE_IMPORT_PRODUCT})"
+                    )
+                    if counts.get(tomorrow, 0) in (46, 48):
+                        if self._import_rate_fetch_timer:
+                            self._import_rate_fetch_timer.cancel()
+                            self._import_rate_fetch_timer = None
+                    elif counts.get(today, 0) in (46, 48) and now.hour < 16:
+                        target = now.replace(
+                            hour=16, minute=0, second=0, microsecond=0
+                        )
+                        self._schedule_next_import_fetch(
+                            max(60.0, (target - now).total_seconds())
+                        )
+                    else:
+                        self._schedule_next_import_fetch()
+            except Exception as exc:
+                error(
+                    f"IOCTGO_AGILEOUT: Failed to fetch Agile import rates: {exc}"
+                )
+                with self._rates_lock:
+                    self._schedule_next_import_fetch()
+
+        thread = threading.Thread(target=fetch_thread, daemon=True)
+        thread.start()
+
+    def _schedule_next_import_fetch(self, delay: float = 60.0):
+        """Schedule the next Agile import fetch attempt."""
+        if self._import_rate_fetch_timer:
+            self._import_rate_fetch_timer.cancel()
+        self._import_rate_fetch_timer = threading.Timer(
+            max(1.0, float(delay)), self._fetch_import_rates_async
+        )
+        self._import_rate_fetch_timer.daemon = True
+        self._import_rate_fetch_timer.start()
+
+    def _fetch_rates_async(self):
+        """Fetch today's and tomorrow's Agile Outgoing rates asynchronously.
+
+        Called at startup and then scheduled until both days have complete
+        data.  Before 16:00 tomorrow's day-ahead rates are not published, so
+        the next attempt is scheduled for 16:00 rather than every minute.
+        """
+        if not self.dynamic_export:
+            # Fixed/Prime/no-export presets price every slot from the tier
+            # table; there is no Agile series to fetch.
+            return
+
+        def fetch_thread():
+            try:
+                now = self.get_current_datetime()
+                today = now.date()
+                tomorrow = today + timedelta(days=1)
+
+                with self._rates_lock:
+                    if (
+                        self._have_complete_rates_for_date(today)
+                        and self._have_complete_rates_for_date(tomorrow)
+                    ):
+                        debug(
+                            "IOCTGO_AGILEOUT: Already have complete rates "
+                            f"for {today} and {tomorrow}, not fetching"
+                        )
+                        return
+
+                rates = self._fetch_rates_from_api()
+
+                with self._rates_lock:
+                    if not rates:
+                        debug(
+                            "IOCTGO_AGILEOUT: No rates returned from API, "
+                            "will retry"
+                        )
                         self._last_fetch_attempt = now
                         self._schedule_next_fetch()
                         return
-                    
-                    # Check if this is new data (different date or more slots than before)
-                    last_fetch_date = getattr(self, '_last_fetch_date', None)
-                    existing_count = len(self.agile_rates) if self.agile_rates else 0
+
+                    last_fetch_date = getattr(
+                        self, "_last_fetch_date", None
+                    )
+                    existing_count = (
+                        len(self.agile_rates) if self.agile_rates else 0
+                    )
                     new_count = len(rates)
-                    
-                    # Only update if: new day, or more slots than before
-                    if last_fetch_date != today or new_count > existing_count:
+                    if (
+                        last_fetch_date != today
+                        or new_count > existing_count
+                    ):
                         self.agile_rates = rates
                         self.agile_rates_fetched_at = now
                         self._last_fetch_date = today
                         self._last_fetch_attempt = now
+                        # New prices can change the optimal plan in the same
+                        # slot; let the next control tick re-run the shadow
+                        # planner instead of waiting for the next slot.
+                        self._shadow_force_replan = True
 
-                        # Clear exported slots when a new day begins
                         if last_fetch_date != today:
                             self._exported_slots = []
-                            debug(f"IOCTGO_AGILEOUT: New day detected ({today}), cleared exported slots")
+                            debug(
+                                "IOCTGO_AGILEOUT: New day detected "
+                                f"({today}), cleared exported slots"
+                            )
 
-                        info(f"IOCTGO_AGILEOUT: Fetched {new_count} Agile Outgoing rates for {today} (region {self.region})")
-                        
-                        # Check if we have complete data
-                        if self._have_complete_rates_for_date(today):
-                            info(f"IOCTGO_AGILEOUT: Have complete rates for {today} ({new_count} slots)")
-                            # Cancel any scheduled fetches
-                            if self._rate_fetch_timer:
-                                self._rate_fetch_timer.cancel()
-                                self._rate_fetch_timer = None
-                        else:
-                            # Still waiting for more data
-                            debug(f"IOCTGO_AGILEOUT: Incomplete data - have {new_count} slots, will retry")
-                            self._schedule_next_fetch()
-                        
-                        # Trigger export plan recalculation with current SoC
-                        # This ensures the plan uses the new rates
+                        info(
+                            "IOCTGO_AGILEOUT: Fetched "
+                            f"{new_count} Agile Outgoing rates for "
+                            f"{today} and {tomorrow} "
+                            f"(region {self.region})"
+                        )
+
+                        # Trigger export plan recalculation with new rates.
                         try:
-                            from evse_controller.drivers.evse.async_interface import EvseThreadInterface
+                            from evse_controller.drivers.evse.async_interface import (
+                                EvseThreadInterface,
+                            )
+
                             evse = EvseThreadInterface.get_instance()
                             state = evse.get_state()
                             if state and state.battery_level >= 0:
-                                # Recalculate plan with new rates
-                                self._planned_export_slots = self.calculate_export_plan(state.battery_level)
+                                self._planned_export_slots = (
+                                    self.calculate_export_plan(
+                                        state.battery_level
+                                    )
+                                )
                                 self._last_plan_soc = state.battery_level
-                                self._last_plan_slot = (now.hour * 60 + now.minute) // 30
-                                self._plan_cache = self._planned_export_slots.copy()
+                                self._last_plan_slot = (
+                                    now.hour * 60 + now.minute
+                                ) // 30
+                                self._plan_cache = (
+                                    self._planned_export_slots.copy()
+                                )
                                 if self._planned_export_slots:
-                                    info(f"IOCTGO_AGILEOUT: Export plan recalculated with new rates - {len(self._planned_export_slots)} slots planned")
+                                    info(
+                                        "IOCTGO_AGILEOUT: Export plan "
+                                        "recalculated with new rates - "
+                                        f"{len(self._planned_export_slots)} "
+                                        "slots planned"
+                                    )
                         except Exception as e:
-                            debug(f"IOCTGO_AGILEOUT: Could not recalculate export plan after rate fetch: {e}")
+                            debug(
+                                "IOCTGO_AGILEOUT: Could not recalculate "
+                                f"export plan after rate fetch: {e}"
+                            )
                     else:
-                        # Same day, same or fewer slots - keep waiting
-                        debug(f"IOCTGO_AGILEOUT: Rates unchanged for {today} ({new_count} slots), will retry")
+                        debug(
+                            "IOCTGO_AGILEOUT: Rates unchanged for "
+                            f"{today} ({new_count} slots), will retry"
+                        )
+
+                    today_complete = self._have_complete_rates_for_date(
+                        today
+                    )
+                    tomorrow_complete = self._have_complete_rates_for_date(
+                        tomorrow
+                    )
+                    if today_complete and tomorrow_complete:
+                        info(
+                            "IOCTGO_AGILEOUT: Have complete rates for "
+                            f"{today} and {tomorrow} ({new_count} slots)"
+                        )
+                        if self._rate_fetch_timer:
+                            self._rate_fetch_timer.cancel()
+                            self._rate_fetch_timer = None
+                    elif today_complete and now.hour < 16:
+                        target = now.replace(
+                            hour=16, minute=0, second=0, microsecond=0
+                        )
+                        delay = max(
+                            60.0, (target - now).total_seconds()
+                        )
+                        debug(
+                            "IOCTGO_AGILEOUT: Waiting until 16:00 for "
+                            "tomorrow's rates"
+                        )
+                        self._schedule_next_fetch(delay)
+                    else:
+                        debug(
+                            "IOCTGO_AGILEOUT: Incomplete data - have "
+                            f"{new_count} slots, will retry"
+                        )
                         self._schedule_next_fetch()
-                        
+
             except Exception as e:
                 error(f"IOCTGO_AGILEOUT: Failed to fetch Agile rates: {e}")
                 # On error, schedule retry
@@ -3240,90 +6252,79 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
     
     def _have_complete_rates_for_date(self, date) -> bool:
         """Check if we have complete rate data for the given date.
-        
-        Only checks slots from 05:30 onwards, which:
-        - Avoids DST ambiguity (transitions at 02:00 don't affect these slots)
-        - Focuses on the export-relevant period (Agile rates 05:30-23:30)
-        - Before 16:00: Need slots 05:30-22:30 (slots 11-45)
-        - After 16:00: Need slots 05:30-23:30 (slots 11-47)
-        
-        Args:
-            date: datetime.date to check
-            
-        Returns:
-            True if we have the required slots for effective export planning
+
+        Only checks slots from 05:30 onwards, which avoids DST ambiguity and
+        focuses on the export-relevant period.  The mandatory end is 22:30
+        (slot 45); Agile publishes 46 or 48 slots, so a 23:00 or 23:30 slot
+        is used when present but is not required.
         """
-        if not self.agile_rates or self._last_fetch_date != date:
+        if not self.agile_rates:
             return False
-        
-        now = datetime.now()
-        current_hour = now.hour
-        
-        # Build a set of available slot start times for quick lookup
-        # Only consider slots from 05:30 onwards (slot 11) to avoid DST issues
+
         available_slots = set()
         for rate_data in self.agile_rates:
-            hour = rate_data['start'].hour
-            # Skip slots before 05:30 (not relevant for export, and DST-ambiguous)
+            if rate_data["start"].date() != date:
+                continue
+            hour = rate_data["start"].hour
             if hour < 5:
                 continue
-            slot_idx = hour * 2 + (1 if rate_data['start'].minute == 30 else 0)
+            slot_idx = hour * 2 + (
+                1 if rate_data["start"].minute == 30 else 0
+            )
             available_slots.add(slot_idx)
-        
-        # Slot indices (from 05:30 onwards, DST-safe):
-        # 05:30 = slot 11, 22:30 = slot 45, 23:00 = slot 46, 23:30 = slot 47
-        
-        # Before 16:00: Need slots 11-45 (05:30 through 22:30)
-        # After 16:00: Need slots 11-47 (05:30 through 23:30)
-        if current_hour < 16:
-            required_min_slot = 11  # 05:30
-            required_max_slot = 45  # 22:30
-            info_text = "slots 05:30-22:30 (pre-16:00)"
-        else:
-            required_min_slot = 11  # 05:30
-            required_max_slot = 47  # 23:30
-            info_text = "slots 05:30-23:30 (post-16:00)"
-        
-        # Check if we have all required slots
-        has_required = all(slot in available_slots for slot in range(required_min_slot, required_max_slot + 1))
-        
+
+        required_min_slot = 11
+        required_max_slot = 45
+        info_text = "slots 05:30-22:30"
+
+        has_required = all(
+            slot in available_slots
+            for slot in range(required_min_slot, required_max_slot + 1)
+        )
         if has_required:
-            debug(f"IOCTGO_AGILEOUT: Have {info_text} - {len(available_slots)} slots available (05:30+)")
-        
+            debug(
+                f"IOCTGO_AGILEOUT: Have {info_text} for {date} - "
+                f"{len(available_slots)} slots available (05:30+)"
+            )
         return has_required
-    
-    def _schedule_next_fetch(self):
-        """Schedule the next rate fetch attempt in 60 seconds.
-        
-        Must be called with self._rates_lock held.
+
+    def _schedule_next_fetch(self, delay: float = 60.0):
+        """Schedule the next rate fetch attempt.
+
+        Must be called with ``self._rates_lock`` held.
         """
-        # Cancel any existing timer
         if self._rate_fetch_timer:
             self._rate_fetch_timer.cancel()
-        
-        # Schedule new fetch in 60 seconds
-        self._rate_fetch_timer = threading.Timer(60.0, self._fetch_rates_async)
+
+        self._rate_fetch_timer = threading.Timer(
+            max(1.0, float(delay)), self._fetch_rates_async
+        )
         self._rate_fetch_timer.daemon = True
         self._rate_fetch_timer.start()
-        debug(f"IOCTGO_AGILEOUT: Scheduled next fetch attempt in 60 seconds")
+        debug(
+            "IOCTGO_AGILEOUT: Scheduled next fetch attempt in "
+            f"{max(1.0, float(delay)):.0f} seconds"
+        )
 
     def _fetch_rates_from_api(self) -> list:
-        """Fetch Agile Outgoing rates from Octopus API.
-        
-        Returns:
-            List of dicts with 'start', 'end', 'rate' keys
-        """
-        today = datetime.now()
+        """Fetch today's and tomorrow's Agile Outgoing rates."""
+        today = self.get_current_datetime()
         day = today.date()
-        rates = fetch_day_rates(
-            self.region, day, tariff_code=self.tariff_code
+        rates = fetch_rates(
+            self.region,
+            [day, day + timedelta(days=1)],
+            tariff_code=self.tariff_code,
         )
         if rates:
-            # Publish to the shared price book so the daily report can still
-            # price a slot after this tariff has been stopped.
+            # Publish each day to the shared price book so the daily report
+            # can still price a slot after this tariff has been stopped.
             from evse_controller.slot_prices import price_book
 
-            price_book.update_rates(day, rates)
+            by_day = {}
+            for rate in rates:
+                by_day.setdefault(rate["start"].date(), []).append(rate)
+            for rate_day, day_rates in by_day.items():
+                price_book.update_rates(rate_day, day_rates)
         return rates
 
     def _record_decision(
@@ -3541,6 +6542,83 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._last_info_log_minute = minute_key
         info(f"IOCTGO_AGILEOUT: Decision: {self._decision_summary_text(snapshot)}")
 
+    def _stable_mode(self, snapshot: DecisionSnapshot) -> str:
+        """A slot-stable, DP-like summary of the heuristic's armed policy.
+
+        The detailed ``snapshot.mode`` follows the live decision and can flip
+        when the surplus crosses the charge floor.  The dashboard should not
+        flicker like that: it shows the armed floor and gate, which only
+        change when the plan or its triggers change.
+        """
+        cap = (
+            snapshot.charge_cap_percent
+            if snapshot.charge_cap_percent is not None
+            else self.charge_cap_percent()
+        )
+        if (
+            not snapshot.decision_tier
+            and snapshot.charge_min_a is None
+            and snapshot.discharge_activation_w is None
+            and not snapshot.store_decision
+            and not snapshot.shortfall
+        ):
+            # Synthetic/manual snapshots without armed ranges keep their
+            # detailed mode text.
+            return snapshot.mode
+        at_cap = snapshot.soc_percent >= cap
+        charge = snapshot.charge_min_a
+        if at_cap:
+            charge_text = "no solar charge (at cap)"
+        elif charge is not None and charge > 0:
+            charge_text = f"solar from +{charge:.0f}A"
+        else:
+            charge_text = "no solar charge"
+
+        discharge_w = snapshot.discharge_activation_w
+        if snapshot.shortfall:
+            prefix = "Reserve for export"
+            discharge_text = ""
+        elif snapshot.store_decision:
+            prefix = "Store solar"
+            discharge_text = ""
+        else:
+            prefix = "Bidir"
+            if (
+                discharge_w is not None
+                and discharge_w < self.NEVER_DISCHARGE_ACTIVATION_W
+            ):
+                voltage = float(
+                    snapshot.voltage_v or config.WALLBOX_NOMINAL_VOLTAGE
+                )
+                amps = discharge_w / voltage if voltage > 0 else 0.0
+                variant = (
+                    "aggr" if snapshot.discharge_aggressive else "cons"
+                )
+                discharge_text = (
+                    f"house {variant} from {discharge_w:.0f}W "
+                    f"(~{amps:.1f}A)"
+                )
+            else:
+                discharge_text = "no house discharge"
+
+        if prefix == "Store solar":
+            if charge is not None and charge > 0:
+                return f"Store solar from +{charge:.0f}A"
+            return "Store solar"
+        if prefix == "Bidir":
+            base = (
+                f"Bidir {charge_text}"
+                if charge_text.startswith("solar")
+                else f"Bidir · {charge_text}"
+            )
+            if discharge_text:
+                base += f" · {discharge_text}"
+            return base
+        parts = [prefix, charge_text]
+        if discharge_text:
+            parts.append(discharge_text)
+        return " · ".join(parts)
+
     def _mode_line_html(self) -> str:
         """One-line mode/reason summary, wrapping on narrow screens."""
         snapshot = self._decision_snapshot
@@ -3562,7 +6640,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             )
 
         parts = [
-            f'<span class="ioctgo-mode">{html_module.escape(snapshot.mode)}</span>'
+            f'<span class="ioctgo-mode">{html_module.escape(self._stable_mode(snapshot))}</span>'
         ]
         if snapshot.reason:
             parts.append(
@@ -3597,7 +6675,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 "efficiency-adjusted break-even spread: covering the "
                 "round-trip loss and earning this margin needs "
                 f"{self.minimum_round_trip_saving_grid_p():.1f}p/kWh on the "
-                f"input price for grid charging at {config.IMPORT_LOW:.1f}p, "
+                f"input price for grid charging at {self._import_cheap_p():.1f}p, "
                 f"and {self.minimum_round_trip_saving_solar_p():.1f}p/kWh "
                 "for free solar.",
                 quote=True,
@@ -3859,7 +6937,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     else (
                         f"The ledger is below the {min_basis:.2f} kWh trust "
                         f"floor, so the off-peak fallback "
-                        f"({config.IMPORT_LOW:.1f}p/kWh ÷ "
+                        f"({self._import_cheap_p():.1f}p/kWh ÷ "
                         f"{charge_reference_eff:.0%} charge efficiency at "
                         f"{charge_reference_a:.0f} A) gives "
                         f"{fallback_p:.1f}p/kWh in the pack."
@@ -3930,7 +7008,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 "calculation": (
                     f"Below {min_basis:.2f} kWh the ledger is not trusted as "
                     f"a price basis. Existing charge is seeded at the "
-                    f"off-peak replacement price: {config.IMPORT_LOW:.1f}p/kWh "
+                    f"off-peak replacement price: {self._import_cheap_p():.1f}p/kWh "
                     f"÷ {charge_reference_eff:.0%} = {fallback_p:.1f}p/kWh DC."
                 ),
                 "result": (
@@ -4089,6 +7167,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         free_import_slots = self._free_import_slots_today()
         grid_support_slots = self._grid_support_slots_today()
         away_slots = self._away_slots_today()
+        away_loss_by_slot = self._away_loss_by_slot_today()
         planned_export_slots = set(
             snap.planned_export_slots
             if snap.planned_export_slots is not None
@@ -4116,11 +7195,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             )
             rate_by_slot[slot] = float(rate_data['rate'])
 
-        aggressive_floor_soc = float(config.AGGRESSIVE_SOC_LOWER_LIMIT)
-        bulk_floor_soc = float(config.BULK_DISCHARGE_SOC_LOWER_LIMIT)
-        absolute_min_soc = self.absolute_min_soc_percent()
-        target_soc = aggressive_floor_soc
-        house_floor_soc = float(config.CONSERVATIVE_SOC_LOWER_LIMIT)
+        bulk_floor_soc = float(config.BULK_FLOOR_SOC)
+        absolute_min_soc = self.hard_floor_soc()
+        target_soc = bulk_floor_soc
+        house_floor_soc = float(config.BUFFER_FLOOR_SOC)
         export_loss = self._export_slot_soc_loss_percent()
         non_export_loss = self.NON_EXPORT_SLOT_SOC_LOSS_PERCENT
         full_charge_gain = self._full_charge_slot_soc_gain_percent()
@@ -4138,7 +7216,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             sum(1 for item in profile if item.available) if profile else 0
         )
         min_export_rate_p = self.export_min_rate_p()
-        default_break_even_p = self.export_house_break_even_p(config.IMPORT_HIGH)
+        default_break_even_p = self.export_house_break_even_p(self._import_standard_p())
 
         if current_soc is None:
             baseline_projection = None
@@ -4176,8 +7254,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 export_slots=planned_export_slots,
             )
             headroom = baseline_projection - target_soc
-            # High-value slots may spend below the aggressive floor, down to
-            # the bulk discharge floor, so their budget is wider.
+            # Planned exports stop at the bulk floor, so their budget is
+            # measured against it.
             priority_headroom = baseline_projection - bulk_floor_soc
 
         rows: list[dict] = []
@@ -4190,14 +7268,14 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 grid_support_slots=grid_support_slots,
                 away_slots=away_slots,
                 planned_export_slots=planned_export_slots,
-                charge_cap=charge_cap,
                 full_charge_gain=full_charge_gain,
                 export_loss=export_loss,
                 non_export_loss=non_export_loss,
                 slot_actions=planned_slot_actions,
+                away_loss_by_slot=away_loss_by_slot,
             )
             if projected is not None:
-                projected += delta
+                projected = max(0.0, projected + delta)
 
             rate = rate_by_slot.get(slot)
             import_price_p = self._current_import_rate_p(slot * 30)
@@ -4354,7 +7432,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 reason = (
                     "Conservative house coverage — about 3 A, using "
                     f"{abs(delta):.1f}% of SoC this slot and stopping "
-                    f"at the {house_floor_soc:.0f}% house floor."
+                    f"at the {house_floor_soc:.0f}% buffer floor."
                 )
                 if qualifies:
                     reason += (
@@ -4377,17 +7455,17 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                             f"Qualifies at {rate:.1f}p, but the no-load "
                             f"baseline already reaches {baseline_projection:.0f}% "
                             f"at 23:30, at or below the "
-                            f"{bulk_floor_soc:.0f}% bulk discharge floor, so "
+                            f"{bulk_floor_soc:.0f}% bulk floor, so "
                             "there is no headroom."
                         )
                     else:
                         reason = (
                             f"Qualifies at {rate:.1f}p, but the "
                             f"{priority_headroom:.1f}% headroom above the "
-                            f"{bulk_floor_soc:.0f}% bulk discharge floor was "
+                            f"{bulk_floor_soc:.0f}% bulk floor was "
                             "used by higher-priced slots. The remaining "
                             f"budget is below the {house_floor_soc:.0f}% "
-                            "house floor, so it stays idle rather than "
+                            "buffer floor, so it stays idle rather than "
                             "load-following."
                         )
                 else:
@@ -4403,7 +7481,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     else:
                         reason = (
                             "Left idle to protect the "
-                            f"{house_floor_soc:.0f}% house floor — "
+                            f"{house_floor_soc:.0f}% buffer floor — "
                             f"{rate:.1f}p is below the "
                             f"{break_even_p:.1f}p house-offset break-even, "
                             "and the remaining budget went to higher-value "
@@ -4429,7 +7507,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     reason = (
                         f"Qualifies at {rate:.1f}p, but the "
                         f"{priority_headroom:.1f}% headroom above the "
-                        f"{bulk_floor_soc:.0f}% bulk discharge floor was used by "
+                        f"{bulk_floor_soc:.0f}% bulk floor was used by "
                         "higher-priced slots."
                     )
             else:
@@ -4570,7 +7648,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 diagnosis = (
                     "No export is planned. With ordinary slots idle, the "
                     "weakest point before 23:30 is at or below the "
-                    f"{bulk_floor_soc:.0f}% bulk discharge floor, so there is no "
+                    f"{bulk_floor_soc:.0f}% bulk floor, so there is no "
                     "headroom to spend."
                 )
                 if skipped_qualifying:
@@ -4584,7 +7662,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 diagnosis = (
                     f"No export is planned. The no-load baseline leaves "
                     f"{priority_headroom:.1f}% above the "
-                    f"{bulk_floor_soc:.0f}% bulk discharge floor, which is less "
+                    f"{bulk_floor_soc:.0f}% bulk floor, which is less "
                     f"than the {additional_cost:.1f}% cost of one export slot."
                 )
                 if skipped_qualifying:
@@ -4596,7 +7674,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 diagnosis = (
                     f"No export is planned even though "
                     f"{priority_headroom:.1f}% is available above the "
-                    f"{bulk_floor_soc:.0f}% bulk discharge floor. "
+                    f"{bulk_floor_soc:.0f}% bulk floor. "
                     f"{len(skipped_qualifying)} slot(s) beat the "
                     f"{default_break_even_p:.1f}p house-offset break-even, but "
                     "none could be fitted without crossing the floor."
@@ -4605,19 +7683,17 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 diagnosis = (
                     f"No export is planned. The no-load baseline leaves "
                     f"{priority_headroom:.1f}% above the "
-                    f"{bulk_floor_soc:.0f}% bulk discharge floor, but no future "
+                    f"{bulk_floor_soc:.0f}% bulk floor, but no future "
                     f"slot reaches the {min_export_rate_p:.1f}p export minimum."
                 )
         else:
             diagnosis = (
                 f"{len(planned_rows)} export slot(s) planned. With ordinary "
                 f"slots idle, the day ends at {baseline_projection:.0f}%; the "
-                f"plan ends at {plan_projection:.0f}%. High-value slots may "
-                f"spend down to the {bulk_floor_soc:.0f}% bulk discharge floor; "
-                f"ordinary slots stop at the {target_soc:.0f}% target. "
-                "Aggressive house coverage also stops at that target, and "
-                f"conservative coverage stops at the {house_floor_soc:.0f}% "
-                "house floor."
+                f"plan ends at {plan_projection:.0f}%. Planned exports may "
+                f"spend down to the {bulk_floor_soc:.0f}% bulk floor; house "
+                f"and grid-load coverage may spend down to the "
+                f"{house_floor_soc:.0f}% buffer floor with either bias."
             )
             if aggressive_rows:
                 diagnosis += (
@@ -4648,7 +7724,6 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             "baseline_projection": baseline_projection,
             "plan_projection": plan_projection,
             "target_soc": target_soc,
-            "aggressive_floor_soc": aggressive_floor_soc,
             "bulk_floor_soc": bulk_floor_soc,
             "house_floor_soc": house_floor_soc,
             "absolute_min_soc": absolute_min_soc,
@@ -4732,9 +7807,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             snap.import_rate_p
             if snap.import_rate_p is not None
             else (
-                config.IMPORT_LOW
+                self._import_cheap_p()
                 if self.is_off_peak(snap.updated_at.hour * 60 + snap.updated_at.minute)
-                else config.IMPORT_HIGH
+                else self._import_standard_p()
             )
         )
         export_p = max(0.0, snap.current_rate_p or 0.0)
@@ -5028,13 +8103,13 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             if projected is not None:
                 projection_text = f"{math.floor(projected)}%"
                 comparison = (
-                    f"Projected 23:30 SoC = {projection_text}; house floor = "
+                    f"Projected 23:30 SoC = {projection_text}; buffer floor = "
                     f"{floor:.0f}%."
                     if floor is not None
                     else f"Projected 23:30 SoC = {projection_text}."
                 )
                 conclusion = (
-                    "The projection is below the house floor, so the pack must "
+                    "The projection is below the buffer floor, so the pack must "
                     "not be spent on exports or extra charging."
                     if floor is not None and projected < floor
                     else "The projection is below the target, so the controller "
@@ -5049,9 +8124,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             add_step(
                 "Will the battery last until 23:30?",
                 "The controller projects the state of charge at the end of "
-                "the cheap window and compares it with the house floor.",
+                "the cheap window and compares it with the buffer floor.",
                 (
-                    f"Conservative floor = {floor:.0f}%; aggressive floor = "
+                    f"Buffer floor = {floor:.0f}%; bulk floor = "
                     f"{bulk:.0f}%."
                     if bulk is not None and floor is not None
                     else comparison
@@ -5095,7 +8170,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 "heading": "Conserve energy for the house",
                 "summary": (
                     f"The pack is projected to finish below its "
-                    f"{floor:.0f}% house floor, so today's energy is kept for "
+                    f"{floor:.0f}% buffer floor, so today's energy is kept for "
                     "the house rather than sold or used to charge the car."
                     if floor is not None
                     and projected is not None
@@ -5168,11 +8243,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     "Will the battery last until 23:30?",
                     "Does pausing house discharge protect the planned export?",
                     (
-                        f"Projected 23:30 SoC = {projection_text}; house floor = "
+                        f"Projected 23:30 SoC = {projection_text}; buffer floor = "
                         f"{floor:.0f}%. Planned high-value slots: "
                         f"{slot_text or 'none'}."
                     ),
-                    f"{projection_text} is below the {floor:.0f}% house floor.",
+                    f"{projection_text} is below the {floor:.0f}% buffer floor.",
                     "Yes. The planned export slots are reserved rather than "
                     "spent on the house at the 3 A minimum.",
                 )
@@ -5180,7 +8255,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 "heading": "Reserve the pack for high-value export",
                 "summary": (
                     f"The pack is projected to finish at {projection_text}, "
-                    f"below its {floor:.0f}% house floor, but the planned "
+                    f"below its {floor:.0f}% buffer floor, but the planned "
                     f"export at {target_rate_p:.1f}p beats covering the house "
                     f"at {import_p:.1f}p. House load is imported for now."
                     if floor is not None
@@ -5214,7 +8289,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     "What is the surplus worth if the house uses it later?",
                     "Storing the solar to cover the house avoids importing at "
                     "the peak rate.",
-                    f"(peak import {config.IMPORT_HIGH:.1f}p − {margin:.1f}p "
+                    f"(best remaining import {self._best_remaining_import_p():.1f}p − {margin:.1f}p "
                     f"margin) × {self_use_rt * 100:.0f}% round trip at "
                     f"{harvest_a:.0f} A = {self_use_value_p:.1f}p/kWh.",
                     f"{self_use_value_p:.1f}p/kWh.",
@@ -5250,7 +8325,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             elif tier == "self-use":
                 remaining_slots = max(0, 47 - slot)
                 dynamic_floor = (
-                    config.AGGRESSIVE_SOC_LOWER_LIMIT
+                    config.BULK_FLOOR_SOC
                     + remaining_slots * self.NON_EXPORT_SLOT_SOC_LOSS_PERCENT
                 )
                 because = (
@@ -5286,8 +8361,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     "headline": (
                         "No charging — at the cap"
                         if at_cap
-                        else f"Charge from surplus at "
-                        f"≥{charge_floor_a or 3:.0f} A "
+                        else f"Charge from surplus ≥"
+                        f"{charge_floor_a or 3:.0f} A "
                         f"(≈{charge_activation_w:.0f} W)"
                     ),
                     "because": (
@@ -5328,7 +8403,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     "What is the surplus worth if the house uses it later?",
                     "Storing the solar to cover the house avoids importing at "
                     "the peak rate.",
-                    f"(peak import {config.IMPORT_HIGH:.1f}p − {margin:.1f}p "
+                    f"(best remaining import {self._best_remaining_import_p():.1f}p − {margin:.1f}p "
                     f"margin) × {self_use_rt * 100:.0f}% round trip at "
                     f"{harvest_a:.0f} A = {self_use_value_p:.1f}p/kWh.",
                     f"{self_use_value_p:.1f}p/kWh.",
@@ -5428,7 +8503,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     "battery covers the house."
                 )
             elif not charge_floor_a:
-                heading = "Sell the surplus; do not charge"
+                heading = (
+                    "Sell the surplus; no measured current beats the export "
+                    "price"
+                )
                 summary = (
                     f"This surplus is worth more exported at {export_p:.1f}p "
                     "than kept for the house or a later sale."
@@ -5471,29 +8549,29 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             }
 
         elif snap.decision_tier == "absolute_floor":
-            absolute_floor = self.absolute_min_soc_percent()
+            absolute_floor = self.hard_floor_soc()
             projected = snap.projected_soc_at_2330
             if snap.soc_percent <= absolute_floor:
                 comparison = (
                     f"SoC {snap.soc_percent}% is at or below the "
-                    f"{absolute_floor:.0f}% absolute minimum."
+                    f"{absolute_floor:.0f}% hard floor."
                 )
             elif projected is not None:
                 comparison = (
                     f"Projected 23:30 SoC {math.floor(projected)}% is below "
-                    f"the {absolute_floor:.0f}% absolute minimum."
+                    f"the {absolute_floor:.0f}% hard floor."
                 )
             else:
                 comparison = (
                     f"The pack is at or below the {absolute_floor:.0f}% "
-                    "absolute minimum."
+                    "hard floor."
                 )
             add_step(
                 "Why is the pack not discharging?",
                 "Can the pack still cover the house or export today?",
                 comparison,
                 "Discharge is inhibited.",
-                "The absolute minimum is a hard floor: the controller stops "
+                "The hard floor is the protection limit: the controller stops "
                 "discharging and exporting there even when the price is "
                 "attractive. Surplus solar may still refill the pack.",
             )
@@ -5510,7 +8588,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             if not at_cap and solar_floor_a > 0:
                 add_step(
                     "Will the car still take surplus solar?",
-                    "Does the absolute minimum close the charge path as well?",
+                    "Does the hard floor close the charge path as well?",
                     f"Discharge floor = {absolute_floor:.0f}%. Charge floor = "
                     f"{solar_floor_a:.0f} A "
                     f"(≈{solar_activation_w:.0f} W); cap = {cap:.0f}%.",
@@ -5524,12 +8602,12 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             elif not at_cap:
                 add_step(
                     "Will the car still take surplus solar?",
-                    "Does the absolute minimum close the charge path as well?",
+                    "Does the hard floor close the charge path as well?",
                     f"Discharge floor = {absolute_floor:.0f}%. No measured "
                     f"charge current clears the {export_p:.1f}p export price "
                     "now.",
                     "The surplus is worth more exported, so charging stays off.",
-                    "The absolute minimum stops discharge; it does not force "
+                    "The hard floor stops discharge; it does not force "
                     "the pack to accept a poorly performing trickle charge.",
                 )
             charge_answer = {
@@ -5540,7 +8618,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                         f"Charge from surplus solar at ≥{solar_floor_a:.0f} A "
                         f"(≈{solar_activation_w:.0f} W)"
                         if solar_floor_a > 0
-                        else "Do not charge — surplus worth more exported"
+                        else "Do not charge — no solar current beats the export price"
                     )
                 ),
                 "because": self._solar_charge_floor_text(
@@ -5552,13 +8630,13 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             discharge_answer = {
                 "headline": "Do not discharge",
                 "because": (
-                    f"The {absolute_floor:.0f}% absolute minimum is a hard "
-                    "floor for discharge and export, regardless of the "
+                    f"The {absolute_floor:.0f}% hard floor is the protection "
+                    "limit for discharge and export, regardless of the "
                     "quoted price."
                 ),
             }
             answer = {
-                "heading": "Hold at the absolute minimum",
+                "heading": "Hold at the hard floor",
                 "summary": comparison,
                 "charge": charge_answer,
                 "discharge": discharge_answer,
@@ -5789,24 +8867,24 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     "value": f"{math.floor(plan['plan_projection'])}%",
                 }
             )
-        if plan.get("aggressive_floor_soc") is not None:
+        if plan.get("bulk_floor_soc") is not None:
             state.append(
                 {
-                    "label": "Aggressive floor",
-                    "value": f"{plan['aggressive_floor_soc']:.0f}%",
+                    "label": "Bulk floor",
+                    "value": f"{plan['bulk_floor_soc']:.0f}%",
                 }
             )
         if plan.get("house_floor_soc") is not None:
             state.append(
                 {
-                    "label": "Conservative floor",
+                    "label": "Buffer floor",
                     "value": f"{plan['house_floor_soc']:.0f}%",
                 }
             )
         if plan.get("bulk_floor_soc") is not None:
             state.append(
                 {
-                    "label": "Bulk discharge floor",
+                    "label": "Bulk floor",
                     "value": f"{plan['bulk_floor_soc']:.0f}%",
                 }
             )
@@ -5819,14 +8897,14 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         if plan["headroom_soc"] is not None:
             state.append(
                 {
-                    "label": "SoC headroom above aggressive floor",
+                    "label": "SoC headroom above bulk floor",
                     "value": f"{max(0.0, plan['headroom_soc']):.1f}%",
                 }
             )
         if plan.get("priority_headroom_soc") is not None:
             state.append(
                 {
-                    "label": "SoC headroom above absolute minimum",
+                    "label": "SoC headroom above hard floor",
                     "value": f"{max(0.0, plan['priority_headroom_soc']):.1f}%",
                 }
             )
@@ -5918,7 +8996,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             "The house-offset break-even is a pure efficiency ratio: "
             "η_house ÷ η_export × the import price. No profit margin is added, "
             "because both options use energy that is already in the pack.",
-            "The absolute minimum SoC is a hard floor for discharge and "
+            "The hard floor SoC is the protection limit for discharge and "
             "export. It can be raised above the 25% physical reserve but not "
             "lowered.",
             f"The 23:30 projection applies {self.NON_EXPORT_SLOT_SOC_LOSS_PERCENT:.1f}% "
@@ -5936,7 +9014,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             "snapshot_at": snap.updated_at,
             "slot": slot,
             "slot_label": slot_label,
-            "mode": snap.mode,
+            "mode": self._stable_mode(snap),
             "reason": snap.reason,
             "detail": snap.detail,
             "state": state,
@@ -6012,7 +9090,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             }
         if not floor_a:
             return {
-                "headline": "Do not charge — sell the surplus",
+                "headline": (
+                    "Do not charge — no measured current beats the export "
+                    "price"
+                ),
                 "because": (
                     "No measured charge current makes the stored energy worth "
                     "more than exporting it now."
@@ -6026,7 +9107,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         if waiting:
             return {
                 "headline": (
-                    f"Not yet — charging starts at ≥{floor_a:.0f} A "
+                    f"Not yet — will charge from ≥{floor_a:.0f} A "
                     f"(≈{activation_w:.0f} W) of surplus"
                 ),
                 "because": (
@@ -6038,7 +9119,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             }
         return {
             "headline": (
-                f"Charge from surplus at ≥{floor_a:.0f} A "
+                f"Charge from surplus ≥{floor_a:.0f} A "
                 f"(≈{activation_w:.0f} W)"
             ),
             "because": (
@@ -6048,7 +9129,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         }
 
     def get_dashboard_html(self) -> str:
-        """Return HTML for Agile Outgoing rate display.
+        """Return HTML for the export-rate display.
 
         Returns a 48-cell visual strip showing today's export rates with
         red→green gradient coloring. Responsive design adapts to viewport width.
@@ -6059,18 +9140,25 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         """
         with self._rates_lock:
             mode_line = self._mode_line_html()
+            mode_line += self._agile_import_strip_html()
             # Only today's rates are valid.  Empty (no fetch yet, or only
             # stale data) shows the loading placeholder rather than yesterday's
             # prices.
             rates = self._today_rates()
             if not rates:
+                table = self.resolved_price_table()
+                message = (
+                    "No export tariff configured"
+                    if table is not None and not table.dynamic_export
+                    else "Loading Agile Outgoing rates..."
+                )
                 return (
                     mode_line
-                    + """
+                    + f"""
                 <div class="agile-rate-strip" style="height:40px;display:flex;
                     align-items:center;justify-content:center;background:#f5f5f5;
                     border-radius:4px;margin:10px 0;">
-                    <span style="color:#666;font-size:12px;">Loading Agile Outgoing rates...</span>
+                    <span style="color:#666;font-size:12px;">{message}</span>
                 </div>
                 """
                 )
@@ -6096,6 +9184,14 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             away_slots = (
                 store.away_slots(now.date()) if store is not None else set()
             )
+            planned_import_slots = set(self._planned_import_slots)
+            for slot_idx in range(48):
+                if (
+                    self.is_off_peak(slot_idx * 30)
+                    and slot_idx not in away_slots
+                    and slot_idx not in grid_support_slots
+                ):
+                    planned_import_slots.add(slot_idx)
 
             # Create a dict for quick lookup by slot index
             # Each slot is 30 minutes, so slot 0 = 00:00, slot 1 = 00:30, etc.
@@ -6115,7 +9211,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 
                 # Calculate available energy
                 battery_capacity_kwh = self.SOC_CAPACITY_KWH
-                min_soc_kwh = (config.AGGRESSIVE_SOC_LOWER_LIMIT / 100.0) * battery_capacity_kwh
+                min_soc_kwh = (config.BULK_FLOOR_SOC / 100.0) * battery_capacity_kwh
                 current_soc = 0
                 try:
                     from evse_controller.drivers.evse.async_interface import EvseThreadInterface
@@ -6189,6 +9285,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     
                     # Check if this slot is planned for export, already exported, or in the past
                     is_planned = slot_idx in planned_slots
+                    is_import = slot_idx in planned_import_slots
                     is_exported = slot_idx in self._exported_slots
                     is_past = slot_idx < current_slot_idx
                     
@@ -6197,10 +9294,19 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     
                     # Determine visual indication - all cells have same border width for consistent sizing
                     if is_past and not is_exported:
-                        # Past slot that wasn't used - dim it with grey border
-                        extra_style = "opacity:0.5;border:2px solid #bbb;"
-                        tooltip_extra = " (past)"
-                        label = ""
+                        if is_import:
+                            extra_style = (
+                                "opacity:0.5;border:2px solid #2563eb;"
+                            )
+                            tooltip_extra = " - IMPORTED (past)"
+                            label = (
+                                '<span class="agile-rate-badge" '
+                                f'style="color:{text_color};">IM</span>'
+                            )
+                        else:
+                            extra_style = "opacity:0.5;border:2px solid #bbb;"
+                            tooltip_extra = " (past)"
+                            label = ""
                     elif is_exported:
                         # Already exported - show green border, checkmark in text color
                         extra_style = "border:2px solid #4caf50;"
@@ -6216,6 +9322,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                         extra_style = "border:2px solid #ff9800;"
                         tooltip_extra = " - PLANNED EXPORT"
                         label = f'<span class="agile-rate-badge" style="color:{text_color};">EX</span>'
+                    elif is_import:
+                        # Planned grid charge / off-peak import - blue IM badge
+                        extra_style = "border:2px solid #2563eb;"
+                        tooltip_extra = " - PLANNED IMPORT / CHARGE"
+                        label = f'<span class="agile-rate-badge" style="color:{text_color};">IM</span>'
                     else:
                         # Normal future slot - grey border
                         extra_style = "border:2px solid #ddd;"
@@ -6223,7 +9334,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                         label = ""
                     
                     html.append(f'''
-                    <div class="agile-rate-cell" data-rate="{rate}" data-rate-int="{rate_int}" data-planned="{is_planned}" data-exported="{is_exported}" data-past="{is_past}" style="
+                    <div class="agile-rate-cell" data-rate="{rate}" data-rate-int="{rate_int}" data-planned="{is_planned}" data-import="{is_import}" data-exported="{is_exported}" data-past="{is_past}" style="
                         flex:1;
                         min-width:0;
                         height:100%;
@@ -6312,21 +9423,34 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             html.append(time_axis)
             html.append('</div>')  # Close outer wrapper
 
-            if free_import_slots or grid_support_slots or away_slots:
+            if (
+                free_import_slots
+                or grid_support_slots
+                or away_slots
+                or planned_import_slots
+            ):
                 legend_items = []
+                if planned_import_slots:
+                    legend_items.append(
+                        '<span><span style="display:inline-block;width:10px;'
+                        'height:10px;background:#fff;border:2px solid #2563eb;'
+                        'border-radius:2px;margin-right:4px;'
+                        'vertical-align:middle;"></span>'
+                        'Planned import / charge (IM)</span>'
+                    )
                 if free_import_slots:
                     legend_items.append(
                         '<span><span style="display:inline-block;width:10px;'
                         'height:10px;background:#2563eb;border-radius:2px;'
                         'margin-right:4px;vertical-align:middle;"></span>'
-                        'Free Energy Session</span>'
+                        'Free Energy Session (Max Charge)</span>'
                     )
                 if grid_support_slots:
                     legend_items.append(
                         '<span><span style="display:inline-block;width:10px;'
                         'height:10px;background:#d97706;border-radius:2px;'
                         'margin-right:4px;vertical-align:middle;"></span>'
-                        'Save Energy Session (grid support)</span>'
+                        'Save Energy Session (Max Discharge)</span>'
                     )
                 if away_slots:
                     legend_items.append(
@@ -6370,7 +9494,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             html.append(f'''
             <div style="display:flex;justify-content:space-between;font-size:10px;color:#666;margin-top:2px;">
                 <span>Low: {min_rate:.1f}p</span>
-                <span>Agile Outgoing Export (Region {self.region}){f" - Est. £{expected_revenue_gbp:.2f} ({num_slots} slots)" if num_slots > 0 else ""}</span>
+                <span>{self._export_rate_label()}{f" - Est. £{expected_revenue_gbp:.2f} ({num_slots} slots)" if num_slots > 0 else ""}</span>
                 <span>High: {max_rate:.1f}p | SoC: {soc_drop_per_slot:.1f}%/slot</span>
             </div>
             ''')
@@ -6433,15 +9557,15 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 # slots did clear the break-even, say explicitly that the SoC
                 # floor, not the prices, is what stopped the export.
                 target = max(
-                    config.AGGRESSIVE_SOC_LOWER_LIMIT,
-                    self.absolute_min_soc_percent(),
+                    config.BULK_FLOOR_SOC,
+                    self.hard_floor_soc(),
                 )
-                absolute_floor = self.absolute_min_soc_percent()
+                absolute_floor = self.hard_floor_soc()
                 projected = self._projected_soc_at_2330
                 if priority:
                     qualifier = (
                         f"{len(priority)} slot(s) beat the "
-                        f"{self.export_house_break_even_p(config.IMPORT_HIGH):.1f}p "
+                        f"{self.export_house_break_even_p(self._import_standard_p()):.1f}p "
                         "break-even, but "
                     )
                     if projected is None:
@@ -6453,7 +9577,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                         plan_text = (
                             "Export plan: none planned — " + qualifier
                             + f"the 23:30 projection is {projected:.0f}% "
-                            f"against the {absolute_floor:.0f}% absolute minimum"
+                            f"against the {absolute_floor:.0f}% hard floor"
                         )
                     elif projected <= target:
                         plan_text = (
@@ -6465,7 +9589,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                         plan_text = (
                             "Export plan: none planned — " + qualifier
                             + f"the remaining {projected - absolute_floor:.1f}% "
-                            f"above the {absolute_floor:.0f}% absolute minimum "
+                            f"above the {absolute_floor:.0f}% hard floor "
                             "is less than one export slot"
                         )
                     plan_colour = "#a15c00"
@@ -6479,6 +9603,27 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 + html_module.escape(plan_text)
                 + "</div>"
             )
+            import_slots = sorted(self._planned_import_slots)
+            if import_slots:
+                import_items = [
+                    f"{self._slot_range_label(idx)} @ "
+                    f"{self._current_import_rate_p(idx * 30):.1f}p"
+                    for idx in import_slots[:6]
+                ]
+                if len(import_slots) > 6:
+                    import_items.append(
+                        f"+{len(import_slots) - 6} more"
+                    )
+                html.append(
+                    '<div style="font-size:10px;color:#2563eb;'
+                    'margin-top:1px;" title="Slots the planner will import '
+                    'or charge in. They carry a blue border and an IM badge '
+                    'on the strip.">'
+                    + html_module.escape(
+                        "Import plan: " + " · ".join(import_items)
+                    )
+                    + "</div>"
+                )
             
             # Add CSS for responsive behavior with progressive degradation
             html.append('''
@@ -6551,11 +9696,27 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             return ''.join(html)
 
     def is_off_peak(self, dayMinute: int) -> bool:
-        """Check if current time is during off-peak period (23:30-05:30)"""
+        """Whether the slot is inside a cheap import window.
+
+        For Agile import there is no fixed cheap window.  A negative import
+        price is treated as an off-peak charging opportunity; positive Agile
+        slots are left to the DP or the normal price-based heuristic.
+        """
+        if self.dynamic_import:
+            price = self.import_price_p(
+                self.get_current_datetime().date(), dayMinute // 30
+            )
+            return price is not None and float(price) < 0.0
+        table = self.resolved_price_table()
+        if table is not None:
+            return table.is_cheap(dayMinute)
         return dayMinute >= 1410 or dayMinute < 330
 
     def is_expensive_period(self, dayMinute: int) -> bool:
-        """No specifically expensive periods in Intelligent Octopus Go"""
+        """Whether the slot is inside a configured peak import window."""
+        table = self.resolved_price_table()
+        if table is not None:
+            return table.is_peak(dayMinute)
         return False
 
     def calculate_target_discharge_current(self, current_soc: float, dayMinute: int) -> float:
@@ -6590,6 +9751,106 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         return required_amps
 
     def get_control_state(self, state: EvseAsyncState, dayMinute: int) -> tuple:
+        """Return the heuristic decision, or the DP action in control modes.
+
+        The heuristic is always evaluated first so its observer history and
+        export plan stay warm.  In a control mode the DP action then replaces
+        the actuator tuple.  If the DP plan is unavailable or fails, the
+        heuristic result is the fallback.
+        """
+        previous = self._decision_snapshot
+        result = self._decide_control_state(state, dayMinute)
+        self._last_live_override = None
+        if self._decision_snapshot is not previous:
+            self._record_decision_history(self._decision_snapshot, result)
+        now = self.get_current_datetime()
+        target = ev_readiness_store.active()
+        if (
+            target is not None
+            and now >= target.ready_by
+            and getattr(state, "evse_state", None) in DISCONNECTED_STATES
+        ):
+            ev_readiness_store.complete(target.id)
+        override = self._readiness_charge_override(state, now)
+        if override is not None:
+            self._last_dp_action = None
+            return override
+        if self._readiness_floor_blocks(state, now, result):
+            self._last_dp_action = None
+            return (
+                ControlState.DORMANT,
+                None,
+                None,
+                "EV readiness floor",
+            )
+        if not self._dp_control_enabled:
+            return result
+        # A missing or failed DP plan must leave no stale action behind for
+        # set_home_demand_levels(); the heuristic result is the fallback.
+        self._last_dp_action = None
+        self._last_dp_blocked = False
+        try:
+            current_slot = int(dayMinute) // 30
+            self._shadow_plan(state, current_slot, now)
+            dp_result = self._dp_control_result(state, dayMinute)
+        except Exception as exc:
+            warning(
+                "IOCTGO_AGILEOUT: DP control failed; using the heuristic: "
+                f"{exc}"
+            )
+            self._last_dp_blocked = True
+            return result
+        if dp_result is None:
+            debug(
+                "IOCTGO_AGILEOUT: DP action unavailable; using the heuristic"
+            )
+            self._last_dp_blocked = True
+            return result
+        action = self._last_dp_action
+        if action and self._dp_action_blocked(state, action):
+            debug(
+                "IOCTGO_AGILEOUT: DP action blocked by the SoC guard; "
+                "using the heuristic"
+            )
+            self._last_dp_action = None
+            self._last_dp_blocked = True
+            return result
+        if self._readiness_floor_blocks(state, now, dp_result):
+            self._last_dp_action = None
+            return (
+                ControlState.DORMANT,
+                None,
+                None,
+                "EV readiness floor",
+            )
+        if getattr(state, "evse_state", None) not in DISCONNECTED_STATES:
+            try:
+                live_override = self._live_spike_override(
+                    current_slot, action, now
+                )
+            except Exception as exc:
+                debug(
+                    "IOCTGO_AGILEOUT: Live spike override skipped: "
+                    f"{exc}"
+                )
+                live_override = None
+            if live_override is not None:
+                self._last_live_override = live_override
+                return (
+                    (
+                        ControlState.LOAD_FOLLOW_DISCHARGE
+                        if live_override.kind == "load"
+                        else ControlState.LOAD_FOLLOW_CHARGE
+                    ),
+                    live_override.min_current_a,
+                    live_override.max_current_a,
+                    live_override.reason,
+                )
+        return dp_result
+
+    def _decide_control_state(
+        self, state: EvseAsyncState, dayMinute: int
+    ) -> tuple:
         """Determine charging strategy based on time, battery level, and export plan.
 
         Logic:
@@ -6609,18 +9870,40 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         """
         battery_level = state.battery_level
         current_slot = dayMinute // 30
-        target_soc = config.AGGRESSIVE_SOC_LOWER_LIMIT
-        charge_cap = self.charge_cap_percent()
+        target_soc = config.BULK_FLOOR_SOC
+        absolute_charge_cap = self.charge_cap_percent()
+        # Routine heuristic charging stays within the buffer envelope.  Free
+        # import sessions use the absolute cap below; planned export recharge
+        # uses the narrower bulk ceiling.
+        charge_cap = self.buffer_charge_cap_percent()
+        now = self.get_current_datetime()
+
+        # Keep the continuous SoC estimate warm even when the DP is only
+        # running in shadow mode.  It is an observer: never let an estimator
+        # error escape into the heuristic's control decision.
+        try:
+            self._update_soc_estimator(state, now)
+        except Exception as exc:
+            warning(
+                f"IOCTGO_AGILEOUT: SoC estimator update failed: {exc}"
+            )
 
         # Roll the dashboard saving forward with the latest power sample.
         self._accumulate_daily_savings()
 
         # If we have just reached the 00:00 slot or the 16:00 slot then we should schedule fetching
         # the rates again.
-        should_fetch_rates = (current_slot != self._last_plan_slot) and (current_slot == 0 or current_slot == 32)
+        should_fetch_rates = (
+            (self.dynamic_export or self.dynamic_import)
+            and (current_slot != self._last_plan_slot)
+            and (current_slot == 0 or current_slot == 32)
+        )
 
         if should_fetch_rates:
-            self._fetch_rates_async()
+            if self.dynamic_export:
+                self._fetch_rates_async()
+            if self.dynamic_import:
+                self._fetch_import_rates_async()
 
         # Recalculate export plan only at slot boundaries (every 30 minutes)
         # unless we triggered fetching the rates again (which should trigger a
@@ -6650,6 +9933,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
 
         self._prev_battery_level = battery_level
 
+        # The DP observes; the heuristic below still decides what to execute.
+        self._shadow_plan(state, current_slot, now)
+
         power_snapshot = self._read_power_snapshot()
         surplus_w = power_snapshot["surplus_w"] if power_snapshot else None
 
@@ -6666,7 +9952,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     self.GRID_CHARGE_REFERENCE_CURRENT
                 ) * 100
             )
-            if battery_level < charge_cap:
+            if battery_level < absolute_charge_cap:
                 self._record_decision(
                     mode=(
                         f"Free energy {session.start:%H:%M}–{session.end:%H:%M}"
@@ -6675,14 +9961,14 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     reason=(
                         f"{session.label} — your supplier is offering free "
                         f"energy; charging at {self.MAX_CHARGE_CURRENT:.0f} A "
-                        f"to the {charge_cap:.0f}% cap"
+                        f"to the {absolute_charge_cap:.0f}% cap"
                     ),
                     soc_percent=battery_level,
                     detail=(
                         f"Import is 0p for {session.start:%H:%M}–"
                         f"{session.end:%H:%M}, so the pack is filled regardless "
                         f"of the normal price comparison. SoC {battery_level}%, "
-                        f"cap {charge_cap:.0f}%, charge efficiency "
+                        f"cap {absolute_charge_cap:.0f}%, charge efficiency "
                         f"{charge_efficiency:.0f}% at "
                         f"{self.GRID_CHARGE_REFERENCE_CURRENT:.0f} A. The "
                         "ledger books this energy at 0p."
@@ -6696,7 +9982,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     charge_activation_w=0,
                     decision_tier="free",
                     import_rate_p=0.0,
-                    charge_cap_percent=charge_cap,
+                    charge_cap_percent=absolute_charge_cap,
                 )
                 return (
                     ControlState.CHARGE,
@@ -6707,22 +9993,22 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             self._record_decision(
                 mode=(
                     f"Free energy {session.start:%H:%M}–{session.end:%H:%M}"
-                    f" · SoC at {charge_cap:.0f}% cap"
+                    f" · SoC at {absolute_charge_cap:.0f}% cap"
                 ),
                 reason=(
                     f"{session.label} — free import, but SoC {battery_level}% "
-                    f"is at the {charge_cap:.0f}% cap"
+                    f"is at the {absolute_charge_cap:.0f}% cap"
                 ),
                 soc_percent=battery_level,
                 detail=(
                     f"Import is 0p for {session.start:%H:%M}–"
                     f"{session.end:%H:%M}, but the pack is already at its "
-                    f"{charge_cap:.0f}% charge cap, so no energy is taken."
+                    f"{absolute_charge_cap:.0f}% charge cap, so no energy is taken."
                 ),
                 current_rate_p=0.0,
                 decision_tier="free",
                 import_rate_p=0.0,
-                charge_cap_percent=charge_cap,
+                charge_cap_percent=absolute_charge_cap,
             )
             return (
                 ControlState.DORMANT,
@@ -6731,10 +10017,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 f"IOCTGO_AGILEOUT {session.label}: SoC at cap",
             )
 
-        # OFF-PEAK CHARGING HAS ABSOLUTE PRIORITY (23:30-05:30)
+        # OFF-PEAK CHARGING HAS ABSOLUTE PRIORITY (the preset's cheap windows)
         # Charge at max rate regardless of SoC or other states
         if self.is_off_peak(dayMinute):
-            cap = self.charge_cap_percent()
+            cap = self.buffer_charge_cap_percent(dayMinute)
+            off_peak_price_p = self._current_import_rate_p(dayMinute)
             charge_efficiency = (
                 self.EFFICIENCY_MODEL.charge_efficiency(
                     self.GRID_CHARGE_REFERENCE_CURRENT
@@ -6743,7 +10030,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             if battery_level < cap:
                 mode = f"Max charge ({self.MAX_CHARGE_CURRENT:.0f} A)"
                 reason = (
-                    f"off-peak {config.IMPORT_LOW:.1f}p — charging to the "
+                    f"off-peak {off_peak_price_p:.1f}p — charging to the "
                     f"{cap:.0f}% cap"
                 )
                 self._record_decision(
@@ -6751,12 +10038,12 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     reason=reason,
                     soc_percent=battery_level,
                     detail=(
-                        f"Off-peak import at {config.IMPORT_LOW:.1f}p/kWh. "
+                        f"Off-peak import at {off_peak_price_p:.1f}p/kWh. "
                         f"SoC {battery_level}%, cap {cap:.0f}%. Charge "
                         f"efficiency {charge_efficiency:.0f}% at "
                         f"{self.GRID_CHARGE_REFERENCE_CURRENT:.0f} A."
                     ),
-                    current_rate_p=config.IMPORT_LOW,
+                    current_rate_p=off_peak_price_p,
                     efficiency_pct=charge_efficiency,
                     efficiency_label="charge",
                     min_gain_p=self.MIN_PROFIT_MARGIN_P_PER_KWH,
@@ -6764,7 +10051,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     charge_max_a=self.MAX_CHARGE_CURRENT,
                     charge_activation_w=0,
                     decision_tier="off_peak",
-                    import_rate_p=config.IMPORT_LOW,
+                    import_rate_p=off_peak_price_p,
                     charge_cap_percent=cap,
                 )
                 return (
@@ -6777,18 +10064,18 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 self._record_decision(
                     mode=f"Idle — SoC at {cap:.0f}% cap",
                     reason=(
-                        f"off-peak {config.IMPORT_LOW:.1f}p — no charge needed "
+                        f"off-peak {off_peak_price_p:.1f}p — no charge needed "
                         f"at SoC {battery_level}%"
                     ),
                     soc_percent=battery_level,
                     detail=(
-                        f"Off-peak import at {config.IMPORT_LOW:.1f}p/kWh. "
+                        f"Off-peak import at {off_peak_price_p:.1f}p/kWh. "
                         f"SoC {battery_level}% is at or above the {cap:.0f}% "
                         "charge cap, so the battery is left alone."
                     ),
-                    current_rate_p=config.IMPORT_LOW,
+                    current_rate_p=off_peak_price_p,
                     decision_tier="off_peak",
-                    import_rate_p=config.IMPORT_LOW,
+                    import_rate_p=off_peak_price_p,
                     charge_cap_percent=cap,
                 )
                 return ControlState.DORMANT, None, None, "IOCTGO_AGILEOUT Off-peak: SoC max, dormant"
@@ -6821,6 +10108,80 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             )
             return ControlState.CHARGE, 3, 3, "IOCTGO_AGILEOUT SoC unknown, charge at 3A"
 
+        # Planned high-value export recharge.  This buys energy before an
+        # expensive export only when the planner has established that the
+        # spread covers the round trip and margin.
+        slot_action = self._planned_slot_actions.get(current_slot)
+        if slot_action == "charge":
+            recharge_cap = self.bulk_charge_cap_percent()
+            if battery_level < recharge_cap:
+                import_price_p = self._current_import_rate_p(dayMinute)
+                target_rate_p = max(
+                    (
+                        self._current_export_rate_p(slot)
+                        for slot in self._planned_export_slots
+                        if slot > current_slot
+                    ),
+                    default=0.0,
+                )
+                self._record_decision(
+                    mode=(
+                        f"Charge for export ({self.MAX_CHARGE_CURRENT:.0f} A)"
+                    ),
+                    reason=(
+                        f"import {import_price_p:.1f}p now to serve a later "
+                        f"export at up to {target_rate_p:.1f}p"
+                    ),
+                    soc_percent=battery_level,
+                    detail=(
+                        f"The export plan needs more stored energy than the "
+                        f"pack currently holds. SoC {battery_level}%, charge "
+                        f"cap {recharge_cap:.0f}%, import "
+                        f"{import_price_p:.1f}p/kWh, later export up to "
+                        f"{target_rate_p:.1f}p/kWh. The spread covers the "
+                        "measured round trip and margin."
+                    ),
+                    current_rate_p=target_rate_p,
+                    efficiency_pct=(
+                        self.EFFICIENCY_MODEL.charge_efficiency(
+                            self.GRID_CHARGE_REFERENCE_CURRENT
+                        ) * 100
+                    ),
+                    efficiency_label="charge",
+                    min_gain_p=self.MIN_PROFIT_MARGIN_P_PER_KWH,
+                    charge_min_a=self.MAX_CHARGE_CURRENT,
+                    charge_max_a=self.MAX_CHARGE_CURRENT,
+                    charge_activation_w=0,
+                    decision_tier="export_recharge",
+                    import_rate_p=import_price_p,
+                    charge_cap_percent=recharge_cap,
+                )
+                return (
+                    ControlState.CHARGE,
+                    self.MAX_CHARGE_CURRENT,
+                    self.MAX_CHARGE_CURRENT,
+                    "IOCTGO_AGILEOUT Export recharge: CHARGE AT MAX RATE",
+                )
+            self._record_decision(
+                mode=f"Idle — SoC at {recharge_cap:.0f}% cap",
+                reason="export recharge planned, but the pack is at its cap",
+                soc_percent=battery_level,
+                detail=(
+                    f"An export recharge slot is planned, but SoC "
+                    f"{battery_level}% is at or above the {recharge_cap:.0f}% "
+                    "charge cap."
+                ),
+                decision_tier="export_recharge",
+                import_rate_p=self._current_import_rate_p(dayMinute),
+                charge_cap_percent=recharge_cap,
+            )
+            return (
+                ControlState.DORMANT,
+                None,
+                None,
+                "IOCTGO_AGILEOUT Export recharge: SoC at cap",
+            )
+
         # Battery depleted - protect battery
         if battery_level <= self.BATTERY_PROTECTION_RESERVE_SOC:
             self._record_decision(
@@ -6847,7 +10208,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         # minimum and when the 23:30 projection is below it.  Charging from
         # solar remains allowed, so this is not a DORMANT decision except for
         # grid-support, which is an export mode.
-        absolute_floor = self.absolute_min_soc_percent()
+        absolute_floor = self.hard_floor_soc()
         at_absolute_floor = battery_level <= absolute_floor
         discharge_inhibited = at_absolute_floor or self._discharge_inhibited
         if discharge_inhibited:
@@ -6857,31 +10218,31 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         if at_absolute_floor:
             floor_reason = (
                 f"SoC {battery_level}% is at or below the "
-                f"{absolute_floor:.0f}% absolute minimum"
+                f"{absolute_floor:.0f}% hard floor"
             )
             floor_detail = (
                 f"SoC {battery_level}% has reached the configured "
-                f"{absolute_floor:.0f}% absolute minimum."
+                f"{absolute_floor:.0f}% hard floor."
             )
         else:
             floor_reason = (
                 "the projected 23:30 SoC would fall below the "
-                f"{absolute_floor:.0f}% absolute minimum"
+                f"{absolute_floor:.0f}% hard floor"
             )
             floor_detail = (
                 f"The 23:30 projection is "
                 f"{math.floor(self._projected_soc_at_2330)}%, below the "
-                f"configured {absolute_floor:.0f}% absolute minimum."
+                f"configured {absolute_floor:.0f}% hard floor."
                 if self._projected_soc_at_2330 is not None
                 else "The 23:30 projection is below the configured "
-                f"{absolute_floor:.0f}% absolute minimum."
+                f"{absolute_floor:.0f}% hard floor."
             )
 
         # Save Energy Session: the supplier has asked for reduced grid demand,
         # and for a battery-backed installation the useful response is to push
         # as much out as possible.  This sits above the export planner because
         # the reason for exporting is the request, not the quoted export price.
-        # The absolute floor is the limit: at or below it the pack idles
+        # The hard floor is the limit: at or below it the pack idles
         # instead of exporting, even though the mode is explicit.
         if (
             session is not None
@@ -6890,12 +10251,12 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         ):
             self._record_decision(
                 mode=(
-                    f"Save Energy Session {session.start:%H:%M}–"
+                    f"{session.label} {session.start:%H:%M}–"
                     f"{session.end:%H:%M} · export inhibited"
                 ),
                 reason=(
                     f"{session.label} — SoC {battery_level}% is at or below "
-                    f"the {absolute_floor:.0f}% absolute minimum, so the pack "
+                    f"the {absolute_floor:.0f}% hard floor, so the pack "
                     "will not export"
                 ),
                 soc_percent=battery_level,
@@ -6903,8 +10264,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     f"{session.start:%H:%M}–{session.end:%H:%M} is a "
                     "supplier-requested grid support window, but SoC "
                     f"{battery_level}% has reached the configured "
-                    f"{absolute_floor:.0f}% absolute minimum. The pack idles "
-                    "instead of exporting. Raise absolute_min_soc_percent only "
+                    f"{absolute_floor:.0f}% hard floor. The pack idles "
+                    "instead of exporting. Raise hard_floor_soc only "
                     "after checking the battery reserve."
                 ),
                 current_rate_p=self._current_export_rate_p(current_slot),
@@ -6919,7 +10280,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 ControlState.DORMANT,
                 None,
                 None,
-                "IOCTGO_AGILEOUT Grid support inhibited at absolute minimum SoC",
+                "IOCTGO_AGILEOUT Grid support inhibited at hard floor SoC",
             )
 
         if session is not None and session.kind == GRID_SUPPORT:
@@ -6934,7 +10295,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             )
             self._record_decision(
                 mode=(
-                    f"Save Energy Session {session.start:%H:%M}–"
+                    f"{session.label} {session.start:%H:%M}–"
                     f"{session.end:%H:%M} · max export"
                 ),
                 reason=(
@@ -6947,7 +10308,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     f"{session.start:%H:%M}–{session.end:%H:%M} is a "
                     "supplier-requested grid support window. SoC "
                     f"{battery_level}% is above the "
-                    f"{absolute_floor:.0f}% absolute minimum, so the "
+                    f"{absolute_floor:.0f}% hard floor, so the "
                     f"pack exports at {self.EXPORT_POWER_KW:.2f} kW. The quoted "
                     f"export price is {export_rate_p:.1f}p (expected "
                     f"£{expected_gbp:.2f} for the slot at "
@@ -7002,7 +10363,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                         f"{self.MAX_CHARGE_CURRENT:.0f} A"
                     )
             self._record_decision(
-                mode="Idle — absolute minimum SoC",
+                mode="Idle — hard floor SoC",
                 reason=(
                     f"{floor_reason}, so the pack will not discharge; "
                     f"{solar_reason}"
@@ -7035,29 +10396,22 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 ControlState.LOAD_FOLLOW_BIDIRECTIONAL,
                 None,
                 None,
-                "IOCTGO_AGILEOUT Absolute minimum SoC - discharge inhibited",
+                "IOCTGO_AGILEOUT Hard floor SoC - discharge inhibited",
             )
 
-        # Check if current slot is a planned export slot.  A normal export
-        # stops at its economic floor: high-value priority exports at the
-        # bulk discharge floor, surplus exports at the aggressive floor.
-        # Scheduled grid-support sessions sit above this guard and may still
-        # run down to the hard protection floor.
+        # Check if current slot is a planned export slot.  Every planned
+        # export stops at the bulk floor.  Scheduled grid-support sessions sit
+        # above this guard and may still run down to the hard protection floor.
         planned_export = current_slot in self._planned_export_slots
         export_is_priority = (
             planned_export
             and current_slot in self._export_priority_slots(current_slot)
         )
-        export_floor = (
-            config.BULK_DISCHARGE_SOC_LOWER_LIMIT
-            if export_is_priority
-            else config.AGGRESSIVE_SOC_LOWER_LIMIT
-        )
+        export_floor = config.BULK_FLOOR_SOC
         if planned_export and battery_level <= export_floor:
             debug(
                 f"IOCTGO_AGILEOUT: Planned export in slot {current_slot} "
-                f"stopped at the {export_floor}% "
-                f"{'bulk' if export_is_priority else 'aggressive'} floor"
+                f"stopped at the {export_floor}% bulk floor"
             )
         if planned_export and battery_level > export_floor:
             # Export at maximum rate during planned slots
@@ -7134,13 +10488,12 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             )
 
         # A planned aggressive slot is a conditional house-load action.  It
-        # only forces aggressive while the policy is still in the aggressive
-        # band; if the projection has fallen below the bulk target, the
-        # current policy wins and the pack is conserved instead.
+        # forces aggressive in the buffer zone and above the bulk floor; below
+        # the buffer the current policy wins and the pack is conserved instead.
         slot_action = self._planned_slot_actions.get(current_slot)
         force_aggressive = (
             slot_action == "aggressive"
-            and self._discharge_policy == "aggressive"
+            and self._discharge_policy in ("aggressive", "buffer")
         )
 
         # Shortfall with a high-value export still ahead: keep the energy for
@@ -7171,7 +10524,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 if projected is not None
                 else "23:30 SoC projection unavailable"
             )
-            house_floor = self._house_load_floor_soc()
+            house_floor = self._buffer_floor_soc()
             slot_text = ", ".join(
                 f"{self._slot_range_label(slot)} @ "
                 f"{self._current_export_rate_p(slot):.1f}p"
@@ -7192,8 +10545,13 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 )
                 if charge_min_a <= 0:
                     charge_mode = (
-                        "Do not charge — surplus worth more exported · "
+                        "Do not charge — no solar current beats the export price · "
                         "reserve for export"
+                    )
+                elif harvest_current_a < charge_min_a:
+                    charge_mode = (
+                        f"Do not charge yet — will charge from "
+                        f"≥{charge_min_a:.0f} A surplus · reserve for export"
                     )
                 else:
                     charge_mode = (
@@ -7204,7 +10562,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 mode=charge_mode,
                 reason=(
                     f"projected 23:30 SoC {projection_text} < "
-                    f"{house_floor:.0f}% house floor — holding for "
+                    f"{house_floor:.0f}% buffer floor — holding for "
                     f"{target_rate_p:.1f}p export"
                 ),
                 soc_percent=battery_level,
@@ -7255,9 +10613,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 "IOCTGO_AGILEOUT Shortfall: reserve energy for planned export",
             )
 
-        # Below the house floor: no discretionary house discharge.  Planned
-        # exports may still run down to the absolute minimum, but the house
-        # imports rather than spending the pack below its conservative floor.
+        # Below the buffer floor: no discretionary house discharge.  Planned
+        # exports may still run down to the hard floor, but the house
+        # imports rather than spending the pack below its buffer floor.
         if self._house_discharge_inhibited and not force_aggressive:
             harvest_current_a = self._estimate_solar_harvest_current()
             charge_at_cap = battery_level >= charge_cap
@@ -7265,7 +10623,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 charge_min_a, charge_activation_w = 0.0, 0.0
                 mode = (
                     f"Do not charge — SoC at {charge_cap:.0f}% cap · "
-                    "house floor"
+                    "buffer floor"
                 )
             else:
                 charge_min_a, charge_activation_w = (
@@ -7273,13 +10631,13 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 )
                 if charge_min_a <= 0:
                     mode = (
-                        "Do not charge — surplus worth more exported · "
-                        "house floor"
+                        "Do not charge — no solar current beats the export price · "
+                        "buffer floor"
                     )
                 else:
                     mode = (
                         f"Charge from surplus ≥{charge_min_a:.0f} A · "
-                        "house floor"
+                        "buffer floor"
                     )
             projected = self._projected_soc_at_2330
             projection_text = (
@@ -7292,18 +10650,18 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 if projected is not None
                 else "23:30 SoC projection unavailable"
             )
-            house_floor = self._house_load_floor_soc()
+            house_floor = self._buffer_floor_soc()
             self._record_decision(
                 mode=mode,
                 reason=(
                     f"projected 23:30 SoC {projection_text} < "
-                    f"{house_floor:.0f}% house floor — no house discharge"
+                    f"{house_floor:.0f}% buffer floor — no house discharge"
                 ),
                 soc_percent=battery_level,
                 detail=(
                     f"SoC {battery_level}%, {detail_projection}. "
-                    f"House floor {house_floor:.0f}% "
-                    f"(aggressive floor {target_soc:.0f}%). Discharge is "
+                    f"Buffer floor {house_floor:.0f}% "
+                    f"(bulk floor {target_soc:.0f}%). Discharge is "
                     "paused so the pack is not spent below its conservative "
                     "floor. "
                     + self._solar_charge_floor_text(
@@ -7340,7 +10698,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 ControlState.LOAD_FOLLOW_BIDIRECTIONAL,
                 None,
                 None,
-                "IOCTGO_AGILEOUT House floor: no discretionary discharge",
+                "IOCTGO_AGILEOUT Buffer floor: no discretionary discharge",
             )
 
         # Energy shortfall: conserve energy for the house rather than exporting.
@@ -7365,7 +10723,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 )
                 if charge_min_a <= 0:
                     mode = (
-                        "Do not charge — surplus worth more exported · "
+                        "Do not charge — no solar current beats the export price · "
                         "conservative discharge"
                     )
                 else:
@@ -7376,7 +10734,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             projected = self._projected_soc_at_2330
             # Display the projection floored, not rounded.  With a 45% house
             # floor a projection of 44.6% would otherwise read
-            # "45% < 45% house floor", which looks like a contradiction even
+            # "45% < 45% buffer floor", which looks like a contradiction even
             # though the comparison itself is correct.
             projection_text = (
                 f"{math.floor(projected)}%" if projected is not None else "below floor"
@@ -7386,11 +10744,14 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 if projected is not None
                 else "23:30 SoC projection unavailable"
             )
-            house_floor = self._house_load_floor_soc()
+            house_floor = self._buffer_floor_soc()
             # Conservative discharge deliberately refuses to start below the
             # Wallbox's minimum output, so this is usually the 3 A floor.
             activation_w = self._current_discharge_activation_w(
-                current_slot, dayMinute, aggressive=False
+                current_slot,
+                dayMinute,
+                aggressive=False,
+                discharge_on=self._discharge_is_active(state),
             )
             activation_text = self._activation_note(activation_w)
             if charge_at_cap:
@@ -7401,7 +10762,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             elif projected is not None:
                 reason = (
                     f"projected 23:30 SoC {projection_text} < "
-                    f"{target_soc:.0f}% aggressive floor — conserving energy "
+                    f"{target_soc:.0f}% bulk floor — conserving energy "
                     "with conservative discharge"
                 )
             else:
@@ -7415,8 +10776,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 soc_percent=battery_level,
                 detail=(
                     f"SoC {battery_level}%, {detail_projection}. "
-                    f"House floor {house_floor:.0f}% "
-                    f"(aggressive floor {target_soc:.0f}%). "
+                    f"Buffer floor {house_floor:.0f}% "
+                    f"(bulk floor {target_soc:.0f}%). "
                     f"Conservative discharge {activation_text}. "
                     f"Stored energy costs "
                     f"{self._delivered_cost_per_kwh_p():.1f}p/kWh delivered "
@@ -7489,7 +10850,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             )
             charge_at_cap = battery_level >= charge_cap
             activation_w = self._current_discharge_activation_w(
-                current_slot, dayMinute, aggressive=True
+                current_slot,
+                dayMinute,
+                aggressive=True,
+                discharge_on=self._discharge_is_active(state),
             )
             activation_text = self._activation_note(activation_w)
             if charge_at_cap:
@@ -7546,7 +10910,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 min_gain_p=self.MIN_PROFIT_MARGIN_P_PER_KWH,
                 charge_min_a=0 if charge_at_cap else 3,
                 charge_max_a=0 if charge_at_cap else self.MAX_CHARGE_CURRENT,
-                charge_activation_w=720,
+                charge_activation_w=self._charge_activation_w_for_current(
+                    config.WALLBOX_MIN_CHARGE_CURRENT
+                ),
                 discharge_min_a=3,
                 discharge_max_a=self.MAX_DISCHARGE_CURRENT,
                 discharge_aggressive=True,
@@ -7554,7 +10920,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 decision_tier=decision.tier,
                 store_decision=True,
                 import_rate_p=self._current_import_rate_p(dayMinute),
-                house_floor_soc=self._house_load_floor_soc(),
+                house_floor_soc=self._buffer_floor_soc(),
                 charge_cap_percent=charge_cap,
                 stored_cost_p=self._delivered_cost_per_kwh_p(),
                 voltage_v=power_snapshot["voltage"] if power_snapshot else None,
@@ -7573,7 +10939,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             )
             charge_at_cap = battery_level >= charge_cap
             activation_w = self._current_discharge_activation_w(
-                current_slot, dayMinute, aggressive=True
+                current_slot,
+                dayMinute,
+                aggressive=True,
+                discharge_on=self._discharge_is_active(state),
             )
             activation_text = self._activation_note(activation_w)
             committed_slot, committed_rate = self._best_planned_export_slot_rate(
@@ -7620,7 +10989,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 charge_min_a = 0.0
                 best_value_p, best_current_a = self._best_self_use_value_p()
                 mode = (
-                    "Do not charge — surplus worth more exported · "
+                    "Do not charge — no solar current beats the export price · "
                     f"aggressive discharge ≥{self.MIN_DISCHARGE_CURRENT:.0f} A"
                 )
                 charge_note = (
@@ -7751,7 +11120,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 decision_tier=decision.tier,
                 store_decision=False,
                 import_rate_p=self._current_import_rate_p(dayMinute),
-                house_floor_soc=self._house_load_floor_soc(),
+                house_floor_soc=self._buffer_floor_soc(),
                 charge_cap_percent=charge_cap,
                 stored_cost_p=self._delivered_cost_per_kwh_p(),
                 voltage_v=power_snapshot["voltage"] if power_snapshot else None,
@@ -7788,13 +11157,20 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         mode uses the same break-even floor as the normal self-use branch, so
         a high export price can close it instead of accepting a 3 A trickle.
         """
-        if self.SMART_OCPP_OPERATION:
-            self._ocpp_check_turn_on(state, dayMinute)
-
         if not hasattr(self, 'evseController'):
             self.evseController = evseController
             self.original_calculation_method = evseController.use_new_current_calculation
             evseController.use_new_current_calculation = True
+
+        if self._last_live_override is not None:
+            if self._apply_live_override(evseController):
+                return
+
+        if self._dp_control_enabled:
+            if self._apply_dp_home_demand_levels(
+                evseController, state, dayMinute
+            ):
+                return
 
         battery_level = state.battery_level
         current_slot = dayMinute // 30
@@ -7802,7 +11178,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         # At or above the effective ceiling the pack must not accept charge from
         # any source, including surplus solar.  Outside off-peak/export slots
         # that means a zero charge range rather than the usual 3 A floor.
-        charge_at_cap = battery_level >= self.charge_cap_percent()
+        charge_at_cap = battery_level >= self.buffer_charge_cap_percent()
 
         # Supplier-requested sessions command a single fixed mode, so
         # load-follow ranges must not be configured on top of them.
@@ -7828,18 +11204,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             debug(f"IOCTGO_AGILEOUT: Off-peak hours - skipping load-following configuration")
             return  # Don't configure load-following during off-peak charging
 
-        # If we're in an export slot, don't configure load-following.  The
-        # export stops at its economic floor; below it the normal house
+        # If we're in an export slot, don't configure load-following.  Every
+        # planned export stops at the bulk floor; below it the normal house
         # configuration resumes.
         if current_slot in self._planned_export_slots:
-            export_is_priority = (
-                current_slot in self._export_priority_slots(current_slot)
-            )
-            export_floor = (
-                config.BULK_DISCHARGE_SOC_LOWER_LIMIT
-                if export_is_priority
-                else config.AGGRESSIVE_SOC_LOWER_LIMIT
-            )
+            export_floor = config.BULK_FLOOR_SOC
             if battery_level > export_floor:
                 # Export slot - max discharge already commanded by
                 # get_control_state().  Just track that we're exporting.
@@ -7853,17 +11222,23 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 f"{export_floor}% floor - configuring house levels"
             )
 
+        if self._planned_slot_actions.get(current_slot) == "charge":
+            debug(
+                "IOCTGO_AGILEOUT: Export recharge slot - fixed CHARGE at "
+                "max current, skipping load-following configuration"
+            )
+            return
+
         # A planned aggressive slot is a conditional house-load action.  It
-        # only forces aggressive while the policy is still in the aggressive
-        # band; if the projection has fallen below the bulk target, the
-        # current policy wins and the pack is conserved instead.
+        # forces aggressive in the buffer zone and above the bulk floor; below
+        # the buffer the current policy wins and the pack is conserved instead.
         slot_action = self._planned_slot_actions.get(current_slot)
         force_aggressive = (
             slot_action == "aggressive"
-            and self._discharge_policy == "aggressive"
+            and self._discharge_policy in ("aggressive", "buffer")
         )
 
-        # Absolute floor: close the discharge range entirely.  The pack may
+        # Hard floor: close the discharge range entirely.  The pack may
         # still absorb surplus solar, so charging stays available unless the
         # battery is already at its cap.
         if self._discharge_inhibited:
@@ -7896,7 +11271,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 discharge_activation_w=self.NEVER_DISCHARGE_ACTIVATION_W,
             )
             debug(
-                "IOCTGO_AGILEOUT: Absolute minimum SoC - discharge range "
+                "IOCTGO_AGILEOUT: Hard floor SoC - discharge range "
                 f"closed (0 A), solar charge floor {charge_min_a:.0f} A"
             )
             return
@@ -7943,8 +11318,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             )
             return
 
-        # Below the house floor: close discretionary house discharge.  Planned
-        # exports may still run down to the absolute minimum; surplus solar
+        # Below the buffer floor: close discretionary house discharge.  Planned
+        # exports may still run down to the hard floor; surplus solar
         # can still charge.
         if self._house_discharge_inhibited and not force_aggressive:
             if charge_at_cap:
@@ -7976,7 +11351,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 discharge_activation_w=self.NEVER_DISCHARGE_ACTIVATION_W,
             )
             debug(
-                "IOCTGO_AGILEOUT: House floor - discharge closed, solar "
+                "IOCTGO_AGILEOUT: Buffer floor - discharge closed, solar "
                 f"charge floor {charge_min_a:.0f} A"
             )
             return
@@ -7990,7 +11365,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             # minimum output (3 A, ~720 W), so it never starts a discharge
             # that would have to export at the activation point.
             activation_w = self._current_discharge_activation_w(
-                current_slot, dayMinute, aggressive=False
+                current_slot,
+                dayMinute,
+                aggressive=False,
+                discharge_on=self._discharge_is_active(state),
             )
             if charge_at_cap:
                 charge_min_a, charge_activation_w = 0.0, 0.0
@@ -8050,7 +11428,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         # 720 W for cheap energy, but never at the old blanket 1 W, which
         # exported at a loss.
         activation_w = self._current_discharge_activation_w(
-            current_slot, dayMinute, aggressive=True
+            current_slot,
+            dayMinute,
+            aggressive=True,
+            discharge_on=self._discharge_is_active(state),
         )
 
         if decision.use_bidirectional:
@@ -8061,7 +11442,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 self.AGGRESSIVE_DISCHARGE_BIAS_A
             )
             evseController.setDischargeCurrentRange(3, self.MAX_DISCHARGE_CURRENT)
-            evseController.setChargeActivationPower(720)
+            evseController.setChargeActivationPower(
+                self._charge_activation_w_for_current(
+                    config.WALLBOX_MIN_CHARGE_CURRENT
+                )
+            )
             evseController.setChargeCurrentBias(-0.5)
             if charge_at_cap:
                 evseController.setChargeCurrentRange(0, 0)
@@ -8070,7 +11455,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             self._update_snapshot_ranges(
                 charge_min_a=0 if charge_at_cap else 3,
                 charge_max_a=0 if charge_at_cap else self.MAX_CHARGE_CURRENT,
-                charge_activation_w=720,
+                charge_activation_w=self._charge_activation_w_for_current(
+                    config.WALLBOX_MIN_CHARGE_CURRENT
+                ),
                 discharge_min_a=3,
                 discharge_max_a=self.MAX_DISCHARGE_CURRENT,
                 discharge_aggressive=True,
@@ -8134,20 +11521,175 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
 
     def cleanup(self):
         """Persist the ledger, then restore the original calculation mode."""
+        self._last_live_override = None
         self.save_state()
         if hasattr(self, 'original_calculation_method') and hasattr(self, 'evseController'):
             self.evseController.use_new_current_calculation = self.original_calculation_method
 
     # === OCPP Management Methods (copied from IOCTGO) ===
-    
+
+    def idle_ocpp_source(self) -> str:
+        """Which plan defines idle slots under the current control selection."""
+        return "dp" if self._dp_control_enabled else "heuristic"
+
+    def idle_ocpp_settle_remaining(
+        self, now: Optional[datetime] = None
+    ) -> float:
+        """Seconds left in the post-mode-change settling period."""
+        if self._mode_changed_at is None:
+            return 0.0
+        now = now or self.get_current_datetime()
+        elapsed = (now - self._mode_changed_at).total_seconds()
+        return max(0.0, self.IDLE_OCPP_SETTLE_SECONDS - elapsed)
+
+    def idle_ocpp_window(
+        self, now: datetime | None = None
+    ) -> Optional[tuple[datetime, datetime]]:
+        """Return the current contiguous planned-idle run, if enabled.
+
+        The source follows the control selection:
+
+        * ``control_hist`` / ``control_comp`` use the selected DP run.  A
+          slot is idle only when the DP would actually leave the Wallbox
+          idle.  The previous plan is retained while a new one is computed,
+          so a slot boundary does not release and re-arm OCPP.  If the DP
+          action is rejected and the heuristic is actually driving the slot,
+          the heuristic's idle plan is used instead.  If neither plan has an
+          idle action for the current slot, the window is ``None``.
+        * ``off`` / ``preview`` use the heuristic export plan, which is what
+          the live heuristic executes.
+
+        Free-import, grid-support and EV-away sessions, off-peak charging and
+        any planned charge/export/follow action all break the run.  A control
+        or hybrid-mode change also suppresses the handoff for
+        ``IDLE_OCPP_SETTLE_SECONDS`` so the new plan can settle.
+        """
+        if not config.OCPP_IDLE_ENABLED or not self.AUTO_OCPP_SUPPORTED:
+            return None
+        now = now or self.get_current_datetime()
+        if self.idle_ocpp_settle_remaining(now) > 0:
+            return None
+        if self._dp_control_enabled:
+            window = self._dp_idle_window(now)
+            if window is not None:
+                return window
+            # If the DP action was rejected and the controller is actually
+            # running the heuristic for this slot, the heuristic decision is
+            # the effective actuator owner.  Allow an idle run on that plan
+            # too, rather than suppressing OCPP merely because the DP could
+            # not provide an action.
+            if self._last_dp_blocked:
+                return self._export_plan_idle_window(now)
+            return None
+        return self._export_plan_idle_window(now)
+
+    @staticmethod
+    def _idle_run_window(
+        now: datetime,
+        slot: int,
+        is_idle,
+        plan_start: int,
+        horizon: int,
+    ) -> Optional[tuple[datetime, datetime]]:
+        """Expand the contiguous idle run containing *slot*."""
+        if slot < plan_start or slot > horizon or not is_idle(slot):
+            return None
+        start_slot = slot
+        while start_slot > plan_start and is_idle(start_slot - 1):
+            start_slot -= 1
+        end_slot = slot + 1
+        while end_slot <= horizon and is_idle(end_slot):
+            end_slot += 1
+        midnight = datetime.combine(now.date(), time())
+        return (
+            midnight + timedelta(minutes=30 * start_slot),
+            midnight + timedelta(minutes=30 * end_slot),
+        )
+
+    def _session_slots_for_day(
+        self, day
+    ) -> tuple[set[int], set[int], set[int]]:
+        """Free-import, grid-support and EV-away slots for *day*."""
+        store = getattr(self, "session_store", None)
+        if store is None:
+            return set(), set(), set()
+        return (
+            store.free_import_slots(day),
+            store.slots_for_kind(day, GRID_SUPPORT),
+            store.away_slots(day),
+        )
+
+    def _export_plan_idle_window(
+        self, now: datetime
+    ) -> Optional[tuple[datetime, datetime]]:
+        """Idle run from the heuristic's export plan."""
+        actions = dict(self._planned_slot_actions)
+        if not actions:
+            return None
+        slot = now.hour * 2 + (1 if now.minute >= 30 else 0)
+        free, grid, away = self._session_slots_for_day(now.date())
+
+        def planned_idle(index: int) -> bool:
+            if index in free or index in grid or index in away:
+                return False
+            if self.is_off_peak(index * 30):
+                return False
+            return actions.get(index) in (None, "idle")
+
+        return self._idle_run_window(
+            now, slot, planned_idle, min(actions), max(actions)
+        )
+
+    def _dp_idle_window(
+        self, now: datetime
+    ) -> Optional[tuple[datetime, datetime]]:
+        """Idle run from the DP run that is actually driving this slot."""
+        current_slot = now.hour * 2 + (1 if now.minute >= 30 else 0)
+        run = self._selected_dp_run()
+        # The previous plan is retained while a new one is computed, so an
+        # OCPP handoff is not released and re-armed at a slot boundary.
+        if not self._dp_run_usable(run, current_slot, now):
+            return None
+
+        actions: dict[int, str] = {}
+        for item in run.get("actions") or []:
+            try:
+                when = datetime.fromisoformat(str(item.get("start")))
+            except (TypeError, ValueError):
+                continue
+            if when.date() != now.date():
+                continue
+            slot = item.get("slot")
+            if isinstance(slot, int) and 0 <= slot <= 47:
+                actions[slot] = str(item.get("kind") or "")
+        if not actions or actions.get(current_slot) != "idle":
+            return None
+
+        free, grid, away = self._session_slots_for_day(now.date())
+
+        def planned_idle(index: int) -> bool:
+            if index in free or index in grid or index in away:
+                return False
+            if self.is_off_peak(index * 30):
+                return False
+            return actions.get(index) == "idle"
+
+        return self._idle_run_window(
+            now, current_slot, planned_idle, min(actions), max(actions)
+        )
+
     def should_enable_ocpp_due_to_soc(self, state):
         """Check if OCPP should be enabled due to low SoC."""
+        if not self.AUTO_OCPP_SUPPORTED:
+            return False
         if state.battery_level < 0:
             return False
         return state.battery_level < self.OCPP_ENABLE_SOC_THRESHOLD
     
     def should_enable_ocpp_due_to_time(self, dayMinute):
         """Check if OCPP should be enabled due to time (23:30)."""
+        if not self.AUTO_OCPP_SUPPORTED:
+            return False
         return dayMinute >= self.OCPP_ENABLE_TIME or dayMinute <= 5 * 60 + 30 # between OCPP_ENABLE_TIME and 05:30, wrapping around midnight
 
     def _schedule_return_to_smart(self):
@@ -8216,6 +11758,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         """
         should_enable_due_to_soc = self.should_enable_ocpp_due_to_soc(state)
         should_enable_due_to_time = self.should_enable_ocpp_due_to_time(dayMinute)
+
+        if not self.AUTO_OCPP_SUPPORTED:
+            return
 
         # Handle OCPP enable (both SoC and time triggers use the command queue)
         if should_enable_due_to_soc or should_enable_due_to_time:

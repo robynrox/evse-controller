@@ -2,7 +2,7 @@
 
 {% block head %}
 <title>EVSE Control</title>
-<script src="https://cdn.plot.ly/plotly-2.29.1.min.js"></script>
+<script src="{{ url_for('static', filename='js/plotly-2.29.1.min.js') }}"></script>
 <script>
     // Icon filename constants
         const ICONS = {
@@ -15,7 +15,8 @@
             PAUSE: "/static/images/On-Off_black.svg",
             SMART: "/static/images/SMART_black.svg",
             FREERUN: "/static/images/Freerun_black.svg",
-            OCPP: "/static/images/OCPP_ON_black.svg"
+            OCPP: "/static/images/OCPP_ON_black.svg",
+            RESET: "/static/images/RESET_red.svg"
         };
 </script>
 <style>
@@ -25,7 +26,70 @@
         margin: 10px;
         /* Keep some margin from the window edges */
     }
-    
+
+    /* Compact rolling poll-health row under the status panel. */
+    .link-health {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px 14px;
+        margin: 0 0 8px 0;
+        padding: 6px 10px;
+        font-size: 12px;
+        background: #f8f9fa;
+        border: 1px solid #dee2e6;
+        border-radius: 4px;
+    }
+
+    .health-title {
+        font-weight: 600;
+        color: #495057;
+    }
+
+    .health-device {
+        display: inline-flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 5px;
+    }
+
+    .health-device strong {
+        color: #495057;
+        font-weight: 600;
+    }
+
+    .health-pill {
+        padding: 1px 6px;
+        border-radius: 10px;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+    }
+
+    .health-pill.good {
+        background: #d4edda;
+        color: #155724;
+    }
+
+    .health-pill.warn {
+        background: #fff3cd;
+        color: #856404;
+    }
+
+    .health-pill.bad {
+        background: #f8d7da;
+        color: #721c24;
+    }
+
+    .health-pill.unknown {
+        background: #e9ecef;
+        color: #6c757d;
+    }
+
+    .health-age {
+        color: #6c757d;
+        white-space: nowrap;
+    }
+
     @media (max-width: 600px) {
         body {
             margin: 4px;
@@ -219,11 +283,42 @@
         max-height: 500px;
     }
 
+    .chart-toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        margin: 8px 0 4px;
+        font-size: 13px;
+        color: #444;
+    }
+
+    .chart-toolbar select {
+        padding: 5px 8px;
+        border: 1px solid #b8c0c8;
+        border-radius: 4px;
+        background: #fff;
+        font-size: 13px;
+    }
+
+    .chart-toolbar .chart-status {
+        margin-left: auto;
+        color: #666;
+        font-size: 12px;
+    }
+
     .svg-button-container {
         margin-top: 15px;
         display: flex;
         flex-wrap: wrap;
         gap: 10px;
+    }
+
+    .idle-ocpp-cancel {
+        margin-left: 8px;
+        padding: 2px 9px;
+        font-size: 12px;
+        cursor: pointer;
     }
 </style>
 {% endblock %}
@@ -243,15 +338,90 @@
                     <strong>Controller State:</strong> <span id="current-state">Loading...</span>
                 </span>
                 <span class="separator">|</span>
+                <span class="status-info">
+                    <strong>Learning mode:</strong>
+                    <span id="learning-mode">{{ learning_mode_label }}</span><span
+                        id="learning-preview"
+                        class="learning-preview">{% if learning_preview %} · {{ learning_preview }}{% endif %}</span>
+                </span>
+                <span class="separator">|</span>
+                <span class="status-info">
+                    <strong>EV target:</strong>
+                    <span id="ev-target">{{ ev_target }}</span>
+                    <a href="{{ url_for('ev_readiness_page') }}">Manage →</a>
+                </span>
+                <span class="separator">|</span>
             </div>
             <div class="status-item">
                 <strong>Next Scheduled Event:</strong> <span id="next-event">Loading...</span>
             </div>
+            <div class="status-item" id="idle-ocpp-row" style="display:none;">
+                <strong>Idle OCPP:</strong>
+                <span id="idle-ocpp-detail"></span>
+                <button type="button" id="idle-ocpp-cancel"
+                        class="idle-ocpp-cancel">Cancel switch</button>
+            </div>
         </div>
+        <div class="mode-selector" id="learning-mode-selector"
+             role="group" aria-label="Control mode">
+            <span class="mode-label">Control</span>
+            <button type="button"
+                    class="mode-button{% if learning_mode == 'preview' %} active{% endif %}"
+                    data-mode="preview"
+                    title="Heuristic in control; Learning mode observes and records.">HEURISTIC</button>
+            <button type="button"
+                    class="mode-button{% if learning_mode == 'control_hist' %} active{% endif %}"
+                    data-mode="control_hist"
+                    title="DP control using the recorded grid-load profile.">LEARN HISTORY</button>
+            <button type="button"
+                    class="mode-button{% if learning_mode == 'control_comp' %} active{% endif %}"
+                    data-mode="control_comp"
+                    title="DP control using the weather-driven component forecast.">LEARN FORECAST</button>
+            <span id="mode-status" class="mode-status"></span>
+            <label class="idle-override-toggle"
+                   title="Let a live house-load spike replace an idle DP action with discharge. Solar-spike overrides are unaffected.">
+                <input type="checkbox" id="idle-load-override"
+                       {% if live_load_spike_override %}checked{% endif %}>
+                <span>Idle load override</span>
+            </label>
+            <span id="idle-load-override-status" class="mode-status"></span>
+        </div>
+        {% if setup_incomplete %}
+        <div class="setup-checklist" id="setup-checklist">
+            <h2>Finish setting up your controller</h2>
+            <p>
+                A few essentials are still missing. Each link opens the
+                relevant configuration section.
+            </p>
+            <ul>
+                {% for item in setup_checklist %}
+                <li class="{% if item.ready %}setup-ready{% else %}setup-missing{% endif %}">
+                    <span class="setup-mark">{{ "✓" if item.ready else "○" }}</span>
+                    <span class="setup-item-label">{{ item.label }}</span>
+                    <span class="setup-item-detail">{{ item.detail }}</span>
+                    <a href="{{ url_for('config_page') }}{{ item.anchor }}">{{ "Review" if item.ready else "Fix" }}</a>
+                </li>
+                {% endfor %}
+            </ul>
+            <a class="setup-open" href="{{ url_for('config_page') }}">Open configuration →</a>
+            <a class="setup-open" href="{{ url_for('setup_page') }}">Open setup wizard →</a>
+        </div>
+        {% endif %}
+        <div id="link-health" class="link-health" hidden></div>
         <div class="nav-links">
+            <a href="{{ url_for('setup_page') }}">Setup Wizard →</a>
             <a href="{{ url_for('decision_page') }}">Explanation →</a>
             <a href="{{ url_for('daily_report_today') }}">Energy Report →</a>
+            <a href="{{ url_for('plan_report_today') }}">Plan vs Actual →</a>
+            <a href="{{ url_for('value_report_page') }}">Battery Value →</a>
+            <a href="{{ url_for('component_report_today') }}">Components →</a>
+            <a href="{{ url_for('export_report_page') }}">Export →</a>
+            <a href="{{ url_for('data_quality_page') }}">Data Quality →</a>
+            <a href="{{ url_for('backtest_report_page') }}">DP Backtest →</a>
+            <a href="{{ url_for('policy_report_page') }}">DP Policy →</a>
+            <a href="/reports/battery-telemetry">Battery Data →</a>
             <a href="{{ url_for('sessions_page') }}">Energy Sessions →</a>
+            <a href="{{ url_for('ev_readiness_page') }}">EV Readiness →</a>
             <a href="{{ url_for('schedule_page') }}">Schedule Events →</a>
             <a href="{{ url_for('config_page') }}">Configuration →</a>
         </div>
@@ -265,42 +435,59 @@
     </div>
 </div>
 
-<div class="svg-button-container">
+<div class="svg-button-container{% if not use_icon_buttons %} text-buttons{% endif %}">
     <button class="svg-button" onclick="sendCommand('unplug')" title="Pause charging to allow the plug to be removed">
-        <img src="" id="unplug-icon" alt="Pause to remove plug">
+        <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" id="unplug-icon" alt="Pause to remove plug">
+        <span class="button-label">UNPLUG</span>
     </button>
     <button class="svg-button" onclick="sendCommand('solar')" title="Charge using only solar power">
-        <img src="" id="solar-icon" alt="Solar only charging">
+        <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" id="solar-icon" alt="Solar only charging">
+        <span class="button-label">SOLAR<br>CHG</span>
     </button>
     <button class="svg-button" onclick="sendCommand('charge')"
         title="Charge battery at maximum rate using all power sources">
-        <img src="" id="charge-icon" alt="Charge at maximum rate">
+        <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" id="charge-icon" alt="Charge at maximum rate">
+        <span class="button-label">MAX<br>CHG</span>
     </button>
     <button class="svg-button" onclick="sendCommand('discharge')"
         title="Discharge battery at maximum rate to power the home and send any excess back to the grid">
-        <img src="" id="discharge-icon" alt="Discharge">
+        <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" id="discharge-icon" alt="Discharge">
+        <span class="button-label">MAX<br>DIS</span>
     </button>
     <button class="svg-button" onclick="sendCommand('power-home')"
         title="Discharge battery when necessary to power the home only">
-        <img src="" id="power-home-icon" alt="Power Home">
+        <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" id="power-home-icon" alt="Power Home">
+        <span class="button-label">HOME<br>DIS</span>
     </button>
     <button class="svg-button" onclick="sendCommand('balance')"
         title="Minimise use of the grid (charge from solar and power the home)">
-        <img src="" id="balance-icon" alt="Balance">
+        <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" id="balance-icon" alt="Balance">
+        <span class="button-label">BAL<br>GRID</span>
     </button>
     <button class="svg-button" onclick="sendCommand('pause')" title="Pause all charging/discharging">
-        <img src="" id="pause-icon" alt="Pause">
+        <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" id="pause-icon" alt="Pause">
+        <span class="button-label">PAUSE</span>
     </button>
     <button class="svg-button" onclick="sendCommand('smart')" title="Use configured smart tariff (set in Configuration)">
-        <img src="" id="smart-icon" alt="Smart Tariff">
+        <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" id="smart-icon" alt="Smart Tariff">
+        <span class="button-label">SMART</span>
     </button>
     <button class="svg-button" onclick="sendCommand('freerun')" title="Allow EVSE to operate independently without Modbus control">
-        <img src="" id="free-run-icon" alt="Free Run Mode">
+        <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" id="free-run-icon" alt="Free Run Mode">
+        <span class="button-label">FREE<br>RUN</span>
     </button>
     <button class="svg-button" onclick="sendCommand('ocpp')" title="Enter OCPP mode - EVSE controlled via OCPP protocol">
-        <img src="" id="ocpp-icon" alt="OCPP Mode">
+        <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" id="ocpp-icon" alt="OCPP Mode">
+        <span class="button-label">OCPP<br>ON</span>
     </button>
+    {% if wallbox_reset_available %}
+    <button class="svg-button" onclick="resetWallbox()" title="Restart the Wallbox (asks for confirmation)">
+        <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" id="reset-icon" alt="Reset Wallbox">
+        <span class="button-label reset-label">RESET</span>
+    </button>
+    {% endif %}
     <button onclick="toggleLegend()">Help</button>
+    <span id="transition-status" class="transition-status" hidden></span>
 </div>
 
 <div class="legend-container">
@@ -308,72 +495,101 @@
         <h2>Command Reference</h2>
         <div class="legend-grid">
             <div class="legend-item">
-                <img src="" id="legend-unplug-icon" alt="Remove plug icon">
+                <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" id="legend-unplug-icon" alt="Remove plug icon">
                 <div class="legend-text">
                     <strong>Remove Plug:</strong> Pause charging to allow the plug to be removed
                 </div>
             </div>
             <div class="legend-item">
-                <img src="" id="legend-solar-icon" alt="Solar charging icon">
+                <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" id="legend-solar-icon" alt="Solar charging icon">
                 <div class="legend-text">
                     <strong>Solar Only:</strong> Charge using only solar power
                 </div>
             </div>
             <div class="legend-item">
-                <img src="" id="legend-charge-icon" alt="Maximum charge icon">
+                <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" id="legend-charge-icon" alt="Maximum charge icon">
                 <div class="legend-text">
                     <strong>Charge:</strong> Charge battery at maximum rate using all power sources
                 </div>
             </div>
             <div class="legend-item">
-                <img src="" id="legend-discharge-icon" alt="Discharge icon">
+                <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" id="legend-discharge-icon" alt="Discharge icon">
                 <div class="legend-text">
                     <strong>Discharge:</strong> Discharge battery at maximum rate to power the home and send any
                     excess back to the grid
                 </div>
             </div>
             <div class="legend-item">
-                <img src="" id="legend-power-home-icon" alt="Power Home icon">
+                <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" id="legend-power-home-icon" alt="Power Home icon">
                 <div class="legend-text">
                     <strong>Power Home:</strong> Discharge battery when necessary to power the home only
                 </div>
             </div>
             <div class="legend-item">
-                <img src="" id="legend-balance-icon" alt="Balance icon">
+                <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" id="legend-balance-icon" alt="Balance icon">
                 <div class="legend-text">
                     <strong>Balance:</strong> Minimise use of the grid (charge from solar and power the home)
                 </div>
             </div>
             <div class="legend-item">
-                <img src="" id="legend-pause-icon" alt="Pause icon">
+                <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" id="legend-pause-icon" alt="Pause icon">
                 <div class="legend-text">
                     <strong>Pause:</strong> Pause all charging/discharging
                 </div>
             </div>
             <div class="legend-item">
-                <img src="" id="legend-smart-icon" alt="Smart Tariff icon">
+                <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" id="legend-smart-icon" alt="Smart Tariff icon">
                 <div class="legend-text">
                     <strong>Smart Tariff:</strong> Use configured smart tariff (set in Configuration page)
                 </div>
             </div>
             <div class="legend-item">
-                <img src="" id="legend-free-run-icon" alt="Free Run icon">
+                <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" id="legend-free-run-icon" alt="Free Run icon">
                 <div class="legend-text">
                     <strong>Free Run:</strong> Turn off OCPP mode if it is on and allow EVSE to operate independently without Modbus control
                 </div>
             </div>
             <div class="legend-item">
-                <img src="" id="legend-ocpp-icon" alt="OCPP Mode icon">
+                <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" id="legend-ocpp-icon" alt="OCPP Mode icon">
                 <div class="legend-text">
                     <strong>OCPP Mode:</strong> Enter OCPP mode - EVSE controlled via OCPP protocol
                 </div>
             </div>
+            {% if wallbox_reset_available %}
+            <div class="legend-item">
+                <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" id="legend-reset-icon" alt="Reset Wallbox icon">
+                <div class="legend-text">
+                    <strong>Reset Wallbox:</strong> Restart the charger (asks for confirmation)
+                </div>
+            </div>
+            {% endif %}
         </div>
     </div>
 </div>
 
 <!-- Tariff dashboard display area -->
 <div id="tariff-dashboard-area" style="min-height:90px;margin:10px 0;"></div>
+
+<div class="chart-toolbar">
+    <label for="chart-window">Graph period:</label>
+    <select id="chart-window">
+        <option value="300" selected>5 minutes</option>
+        <option value="900">15 minutes</option>
+        <option value="1800">30 minutes</option>
+        <option value="3600">1 hour</option>
+        <option value="7200">2 hours</option>
+        <option value="10800">3 hours</option>
+        <option value="14400">4 hours</option>
+        <option value="21600">6 hours</option>
+        <option value="28800">8 hours</option>
+        <option value="36000">10 hours</option>
+        <option value="43200">12 hours</option>
+        <option value="54000">15 hours</option>
+        <option value="64800">18 hours</option>
+        <option value="86400">24 hours</option>
+    </select>
+    <span id="chart-status" class="chart-status"></span>
+</div>
 
 <div id="chart" style="width:100%;height:550px;"></div>
 
@@ -410,12 +626,141 @@
         color: #495057;
     }
 
+    .learning-preview {
+        color: #6c757d;
+    }
+
+    .mode-selector {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        margin: 8px 0 12px;
+    }
+    .mode-selector .mode-label {
+        font-weight: 700;
+        color: #495057;
+        font-size: 13px;
+    }
+    .mode-button {
+        padding: 6px 12px;
+        border: 1px solid #b8c0c8;
+        border-radius: 4px;
+        background: #fff;
+        color: #222;
+        font-weight: 600;
+        cursor: pointer;
+    }
+    .mode-button.active {
+        background: #0b5cad;
+        border-color: #0b5cad;
+        color: #fff;
+    }
+    .mode-button:disabled {
+        opacity: 0.55;
+        cursor: default;
+    }
+    .mode-status {
+        font-size: 12px;
+        color: #6c757d;
+    }
+
+    .setup-checklist {
+        border: 1px solid #e6c36a;
+        background: #fff9e8;
+        border-radius: 6px;
+        padding: 14px 16px;
+        margin: 10px 0 12px;
+    }
+    .setup-checklist h2 {
+        margin: 0 0 4px;
+        font-size: 18px;
+    }
+    .setup-checklist p {
+        margin: 4px 0 8px;
+        color: #5c4a1a;
+        font-size: 13px;
+    }
+    .setup-checklist ul {
+        list-style: none;
+        padding: 0;
+        margin: 8px 0;
+    }
+    .setup-checklist li {
+        margin: 6px 0;
+        font-size: 13px;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        align-items: baseline;
+    }
+    .setup-mark {
+        width: 16px;
+        font-weight: 700;
+    }
+    .setup-item-label {
+        font-weight: 600;
+    }
+    .setup-item-detail {
+        color: #6c5a2a;
+    }
+    .setup-checklist a {
+        color: #0b5cad;
+    }
+    .setup-ready .setup-mark {
+        color: #2e7d32;
+    }
+    .setup-missing .setup-mark {
+        color: #b26a00;
+    }
+    .setup-missing .setup-item-label {
+        color: #8a4b00;
+    }
+    .setup-open {
+        display: inline-block;
+        margin-top: 4px;
+        font-weight: 600;
+    }
+
+    .idle-override-toggle {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 6px;
+        font-size: 13px;
+        font-weight: 600;
+        color: #495057;
+        cursor: pointer;
+        user-select: none;
+    }
+
+    .idle-override-toggle input {
+        width: 16px;
+        height: 16px;
+        margin: 0;
+        accent-color: #0b5cad;
+        cursor: pointer;
+    }
+
     .svg-button-container {
         margin-top: 15px;
         display: flex;
         gap: 10px;
         flex-wrap: wrap;
         align-items: center;
+    }
+
+    .transition-status {
+        align-self: center;
+        padding: 0 4px;
+        font-size: 12px;
+        color: #6c757d;
+        white-space: nowrap;
+    }
+
+    .transition-status.active {
+        color: #b45309;
+        font-weight: 600;
     }
     
     @media (min-width: 801px) {
@@ -441,6 +786,20 @@
         .measurements-panel {
             flex-basis: 100%;
             order: -1; /* Place above the buttons on small screens */
+        }
+    }
+
+    /* Desktop: let the panel size to its content and grow to the left from
+       its right-hand anchor, rather than clipping or wrapping long values. */
+    @media (min-width: 801px) {
+        .measurements-panel.desktop-measurements {
+            width: auto;
+            min-width: 230px;
+            max-width: 320px;
+        }
+
+        .header-content {
+            margin-right: 340px;
         }
     }
 
@@ -471,6 +830,37 @@
     .svg-button img {
         height: 40px;
         width: auto;
+    }
+
+    .svg-button .button-label {
+        display: none;
+        height: 40px;
+        min-width: 64px;
+        align-items: center;
+        justify-content: center;
+        text-align: center;
+        font-size: 12px;
+        font-weight: 700;
+        line-height: 1.05;
+        color: #495057;
+        white-space: normal;
+    }
+
+    .text-buttons .svg-button {
+        min-width: 76px;
+        padding: 4px 8px !important;
+    }
+
+    .text-buttons .svg-button img {
+        display: none;
+    }
+
+    .text-buttons .svg-button .button-label {
+        display: flex;
+    }
+
+    .svg-button .button-label.reset-label {
+        color: #b02a37;
     }
 
     .legend-container {
@@ -586,6 +976,10 @@
         document.getElementById('smart-icon').src = ICONS.SMART;
         document.getElementById('free-run-icon').src = ICONS.FREERUN;
         document.getElementById('ocpp-icon').src = ICONS.OCPP;
+        const resetIcon = document.getElementById('reset-icon');
+        if (resetIcon) {
+            resetIcon.src = ICONS.RESET;
+        }
 
         // Set legend icons
         document.getElementById('legend-unplug-icon').src = ICONS.UNPLUG;
@@ -598,7 +992,20 @@
         document.getElementById('legend-smart-icon').src = ICONS.SMART;
         document.getElementById('legend-free-run-icon').src = ICONS.FREERUN;
         document.getElementById('legend-ocpp-icon').src = ICONS.OCPP;
+        const legendResetIcon = document.getElementById('legend-reset-icon');
+        if (legendResetIcon) {
+            legendResetIcon.src = ICONS.RESET;
+        }
     });
+
+    function resetWallbox() {
+        if (!window.confirm(
+            'Proceed to manually reset the Wallbox?'
+        )) {
+            return;
+        }
+        sendCommand('reset');
+    }
 
     async function sendCommand(command) {
         try {
@@ -609,7 +1016,6 @@
                 },
                 body: JSON.stringify({ command: command })
             });
-
             const data = await response.json();
 
             if (!response.ok) {
@@ -621,10 +1027,33 @@
         }
     }
 
-    async function fetchHistory() {
-        const response = await fetch('/api/status/history');
-        const data = await response.json();
-        return processHistoryData(data.entries, data.channel_metadata);
+    let chartWindowSeconds = 300;
+    let chartEntries = [];
+    let chartMetadata = null;
+    let chartRange = null;
+    let chartLastTimestamp = null;
+
+    async function fetchHistory(windowSeconds, since) {
+        const params = new URLSearchParams({
+            window: String(windowSeconds)
+        });
+        if (since !== null && since !== undefined) {
+            params.set('since', String(since));
+        }
+        const response = await fetch('/api/status/history?' + params.toString());
+        if (!response.ok) {
+            throw new Error('History request failed');
+        }
+        return response.json();
+    }
+
+    function mergeHistoryEntries(existing, incoming) {
+        const byTimestamp = new Map();
+        existing.forEach(entry => byTimestamp.set(entry.timestamp, entry));
+        incoming.forEach(entry => byTimestamp.set(entry.timestamp, entry));
+        return Array.from(byTimestamp.values()).sort(
+            (left, right) => left.timestamp - right.timestamp
+        );
     }
 
     function processHistoryData(entries, metadata) {
@@ -637,7 +1066,7 @@
             for (const channelKey in channelConfigs[device]) {
                 const channelConfig = channelConfigs[device][channelKey];
                 if (channelConfig.in_use) {
-                    channels[channelConfig.name] = new Array(entries.length).fill(0);
+                    channels[channelConfig.name] = new Array(entries.length).fill(null);
                 }
             }
         }
@@ -649,11 +1078,10 @@
         const gridName = gridDevice && gridChannel ?
             metadata.channels[gridDevice][`channel${gridChannel}`]?.name : null;
 
-        // Process each entry
+        // Missing values stay null so a comms gap is a gap.
         entries.forEach((entry, index) => {
             const entryChannels = entry.channels || {};
 
-            // Process each configured channel
             for (const device in channelConfigs) {
                 const deviceData = entryChannels[device] || {};
 
@@ -661,25 +1089,35 @@
                     const channelConfig = channelConfigs[device][channelKey];
                     if (channelConfig.in_use) {
                         const channelNum = parseInt(channelKey.replace('channel', ''));
-                        const power = deviceData[`channel${channelNum}`] || 0;
-                        channels[channelConfig.name][index] = power;
+                        const power = deviceData[`channel${channelNum}`];
+                        channels[channelConfig.name][index] =
+                            (power === undefined || power === null) ? null : power;
                     }
                 }
             }
         });
 
-        // Calculate home power only if we have grid and at least one other channel
+        // Calculate home power only where every contributing channel is present.
         let homePower = null;
         if (gridName && Object.keys(channels).length > 1) {
-            homePower = new Array(entries.length).fill(0);
+            homePower = new Array(entries.length).fill(null);
             for (let i = 0; i < entries.length; i++) {
                 let total = channels[gridName][i];
-                for (const [channelName, values] of Object.entries(channels)) {
-                    if (channelName !== gridName) {
-                        total -= values[i];
-                    }
+                if (total === null) {
+                    continue;
                 }
-                homePower[i] = total;
+                let complete = true;
+                for (const [channelName, values] of Object.entries(channels)) {
+                    if (channelName === gridName) {
+                        continue;
+                    }
+                    if (values[i] === null) {
+                        complete = false;
+                        break;
+                    }
+                    total -= values[i];
+                }
+                homePower[i] = complete ? total : null;
             }
         }
 
@@ -702,6 +1140,7 @@
                 title: 'Time',
                 tickmode: 'auto',
                 nticks: 10,
+                range: chartRange || undefined,
                 titlefont: { size: isMobileDevice ? 12 : 14 },
                 tickfont: { size: isMobileDevice ? 10 : 12 }
             },
@@ -733,33 +1172,76 @@
 
         let firstLoad = true;
 
-        async function updateChart() {
-            try {
-                const history = await fetchHistory();
-                const traces = [];
+        const windowSelect = document.getElementById('chart-window');
+        const chartStatus = document.getElementById('chart-status');
+        let chartRequestSeq = 0;
 
-                // Add a trace for each active channel
+        function formatSampleAge(seconds) {
+            if (seconds < 90) {
+                return Math.round(seconds) + 's';
+            }
+            if (seconds < 5400) {
+                return Math.round(seconds / 60) + ' min';
+            }
+            return (seconds / 3600).toFixed(1) + ' h';
+        }
+
+        async function refreshChart(reset) {
+            const requestSeq = ++chartRequestSeq;
+            try {
+                const since = reset ? null : chartLastTimestamp;
+                const data = await fetchHistory(chartWindowSeconds, since);
+                if (requestSeq !== chartRequestSeq) {
+                    return;
+                }
+                chartMetadata = data.channel_metadata || chartMetadata;
+                if (chartMetadata && !channelMetadata) {
+                    channelMetadata = chartMetadata;
+                }
+
+                const incoming = Array.isArray(data.entries) ? data.entries : [];
+                chartEntries = reset
+                    ? incoming.slice()
+                    : mergeHistoryEntries(chartEntries, incoming);
+
+                const from = data.from !== undefined
+                    ? data.from
+                    : (Date.now() / 1000 - chartWindowSeconds);
+                const to = data.to !== undefined
+                    ? data.to
+                    : Date.now() / 1000;
+                chartEntries = chartEntries.filter(
+                    entry => entry.timestamp >= from
+                );
+                chartLastTimestamp = chartEntries.length
+                    ? chartEntries[chartEntries.length - 1].timestamp
+                    : null;
+                chartRange = [new Date(from * 1000), new Date(to * 1000)];
+
+                const history = processHistoryData(
+                    chartEntries, chartMetadata || {}
+                );
+                const traces = [];
                 for (const [channelName, values] of Object.entries(history.channels)) {
                     traces.push({
                         x: history.timestamps,
                         y: values,
                         name: channelName,
-                        type: 'scatter'
+                        type: 'scatter',
+                        connectgaps: false
                     });
                 }
-
-                // Add home power trace if available
                 if (history.homePower) {
                     traces.push({
                         x: history.timestamps,
                         y: history.homePower,
                         name: 'Home',
-                        type: 'scatter'
+                        type: 'scatter',
+                        connectgaps: false
                     });
                 }
 
                 const layout = getLayout();
-
                 if (firstLoad) {
                     Plotly.newPlot('chart', traces, layout, {
                         displayModeBar: false,
@@ -772,9 +1254,38 @@
                         staticPlot: true
                     });
                 }
+
+                if (chartStatus) {
+                    const lastSample = data.last_sample !== undefined
+                        ? data.last_sample
+                        : chartLastTimestamp;
+                    if (lastSample === null || lastSample === undefined) {
+                        chartStatus.textContent = 'No samples in this period';
+                    } else {
+                        const age = Math.max(
+                            0, Date.now() / 1000 - lastSample
+                        );
+                        chartStatus.textContent =
+                            'Last sample ' + formatSampleAge(age) + ' ago';
+                    }
+                }
             } catch (error) {
                 console.error('Error updating chart:', error);
+                if (chartStatus) {
+                    chartStatus.textContent = 'Could not load history';
+                }
             }
+        }
+
+        if (windowSelect) {
+            chartWindowSeconds = Number(windowSelect.value) || 300;
+            windowSelect.addEventListener('change', function () {
+                chartWindowSeconds = Number(windowSelect.value) || 300;
+                chartEntries = [];
+                chartLastTimestamp = null;
+                firstLoad = true;
+                refreshChart(true);
+            });
         }
 
         // Load channel metadata on initial page load
@@ -788,6 +1299,273 @@
             }
         }
 
+        function healthClass(pct) {
+            if (pct === null || pct === undefined || Number.isNaN(pct)) {
+                return 'unknown';
+            }
+            if (pct >= 98) {
+                return 'good';
+            }
+            if (pct >= 90) {
+                return 'warn';
+            }
+            return 'bad';
+        }
+
+        function renderLinkHealth(devices) {
+            const box = document.getElementById('link-health');
+            if (!box) {
+                return;
+            }
+            const visible = Array.isArray(devices)
+                ? devices.filter(function (device) { return device.configured; })
+                : [];
+            if (visible.length === 0) {
+                box.hidden = true;
+                box.innerHTML = '';
+                return;
+            }
+
+            const parts = ['<span class="health-title">Link health</span>'];
+            const windows = [['1m', '60'], ['5m', '300'], ['1h', '3600']];
+
+            for (const device of visible) {
+                const pills = windows.map(function (pair) {
+                    const label = pair[0];
+                    const key = pair[1];
+                    const window = (device.windows || {})[key] || {};
+                    const pct = (window.pct === null || window.pct === undefined)
+                        ? null : Number(window.pct);
+                    const text = pct === null
+                        ? '—'
+                        : (pct >= 99.95 ? '100%' : pct.toFixed(1) + '%');
+                    const title = window.total
+                        ? window.success + '/' + window.total + ' polls'
+                        : 'no polls yet';
+                    return '<span class="health-pill ' + healthClass(pct) +
+                        '" title="' + label + ': ' + title + '">' +
+                        label + ' ' + text + '</span>';
+                }).join('');
+
+                const age = device.last_ok_seconds;
+                let ageText;
+                if (age === null || age === undefined) {
+                    ageText = 'no success yet';
+                } else if (age < 60) {
+                    ageText = 'last good ' + Math.round(age) + 's ago';
+                } else {
+                    ageText = 'last good ' + Math.round(age / 60) + 'm ago';
+                }
+
+                parts.push(
+                    '<span class="health-device"><strong>' + device.label +
+                    '</strong>' + pills +
+                    '<span class="health-age">' + ageText + '</span></span>'
+                );
+            }
+
+            box.innerHTML = parts.join('');
+            box.hidden = false;
+        }
+
+        function formatTransitionAge(seconds) {
+            const total = Math.max(0, Math.round(Number(seconds) || 0));
+            if (total < 3600) {
+                return total + 's';
+            }
+            const hours = Math.floor(total / 3600);
+            const minutes = Math.floor((total % 3600) / 60);
+            return hours + 'h ' + minutes + 'm';
+        }
+
+        function renderTransitionStatus(transition) {
+            const element = document.getElementById('transition-status');
+            if (!element) {
+                return;
+            }
+            if (!transition || !transition.label) {
+                element.hidden = true;
+                element.textContent = '';
+                return;
+            }
+            element.hidden = false;
+            element.textContent =
+                transition.label + ' ' +
+                formatTransitionAge(transition.elapsed_seconds) + ' ago';
+            element.classList.toggle('active', !!transition.active);
+            element.title = transition.active
+                ? 'Transition in progress'
+                : 'Last transition finished';
+        }
+
+        const modeSelector = document.getElementById('learning-mode-selector');
+        const modeStatus = document.getElementById('mode-status');
+        const modeButtons = modeSelector
+            ? Array.from(modeSelector.querySelectorAll('button[data-mode]'))
+            : [];
+        const modeLabels = {
+            preview: 'Heuristic',
+            control_hist: 'Learn history',
+            control_comp: 'Learn forecast',
+            off: 'Off'
+        };
+
+        function updateModeButtons(mode) {
+            modeButtons.forEach(button => {
+                button.classList.toggle(
+                    'active', button.dataset.mode === mode
+                );
+            });
+        }
+
+        async function changeLearningMode(mode) {
+            if (!modeButtons.length) return;
+            modeButtons.forEach(button => { button.disabled = true; });
+            if (modeStatus) modeStatus.textContent = 'Changing…';
+            try {
+                const response = await fetch('/api/learning-mode', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({mode: mode})
+                });
+                const data = await response.json();
+                if (!response.ok) {
+                    throw new Error(data.error || 'Could not change mode');
+                }
+                updateModeButtons(data.mode);
+                const modeElement = document.getElementById('learning-mode');
+                if (modeElement) {
+                    modeElement.textContent = data.label ||
+                        modeLabels[data.mode] || data.mode;
+                }
+                const previewElement = document.getElementById('learning-preview');
+                if (previewElement) {
+                    previewElement.textContent = data.preview
+                        ? ` · ${data.preview}` : '';
+                }
+                if (modeStatus) modeStatus.textContent = '';
+            } catch (error) {
+                if (modeStatus) modeStatus.textContent = error.message;
+            } finally {
+                modeButtons.forEach(button => { button.disabled = false; });
+            }
+        }
+
+        modeButtons.forEach(button => {
+            button.addEventListener('click', () => {
+                changeLearningMode(button.dataset.mode);
+            });
+        });
+
+        const idleLoadOverride = document.getElementById('idle-load-override');
+        const idleLoadOverrideStatus = document.getElementById(
+            'idle-load-override-status'
+        );
+
+        async function changeIdleLoadOverride(enabled) {
+            if (!idleLoadOverride) return;
+            const previous = !enabled;
+            idleLoadOverride.disabled = true;
+            if (idleLoadOverrideStatus) {
+                idleLoadOverrideStatus.textContent = 'Saving…';
+            }
+            try {
+                const response = await fetch('/api/idle-load-override', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({enabled: enabled})
+                });
+                const data = await response.json();
+                if (!response.ok) {
+                    throw new Error(
+                        data.error || 'Could not save the toggle'
+                    );
+                }
+                idleLoadOverride.checked = !!data.enabled;
+                if (idleLoadOverrideStatus) {
+                    idleLoadOverrideStatus.textContent = '';
+                }
+            } catch (error) {
+                idleLoadOverride.checked = previous;
+                if (idleLoadOverrideStatus) {
+                    idleLoadOverrideStatus.textContent = error.message;
+                }
+            } finally {
+                idleLoadOverride.disabled = false;
+            }
+        }
+
+        if (idleLoadOverride) {
+            idleLoadOverride.addEventListener('change', () => {
+                changeIdleLoadOverride(idleLoadOverride.checked);
+            });
+        }
+
+        const idleOcppCancel = document.getElementById('idle-ocpp-cancel');
+        if (idleOcppCancel) {
+            idleOcppCancel.addEventListener('click', async () => {
+                idleOcppCancel.disabled = true;
+                try {
+                    const response = await fetch('/api/ocpp/idle/cancel', {
+                        method: 'POST'
+                    });
+                    const data = await response.json();
+                    if (!response.ok) {
+                        throw new Error(
+                            data.error || 'Could not cancel the idle switch'
+                        );
+                    }
+                    renderIdleOcpp(data);
+                } catch (error) {
+                    idleOcppCancel.textContent = error.message;
+                } finally {
+                    idleOcppCancel.disabled = false;
+                }
+            });
+        }
+
+        function renderIdleOcpp(info) {
+            const row = document.getElementById('idle-ocpp-row');
+            const detail = document.getElementById('idle-ocpp-detail');
+            const button = document.getElementById('idle-ocpp-cancel');
+            if (!row || !detail) return;
+            if (!info || (!info.planned && !info.active)) {
+                if (info && info.enabled && info.settling_seconds > 0) {
+                    row.style.display = '';
+                    detail.textContent =
+                        'settling after mode change (' +
+                        Math.ceil(info.settling_seconds / 60) + ' min)';
+                    if (button) button.style.display = 'none';
+                    return;
+                }
+                row.style.display = 'none';
+                return;
+            }
+            row.style.display = '';
+            if (button) {
+                button.style.display = '';
+                button.textContent = info.active
+                    ? 'Return to smart'
+                    : 'Cancel switch';
+            }
+            const fmt = (iso) => {
+                if (!iso) return '—';
+                return new Date(iso).toLocaleTimeString(undefined, {
+                    hour: '2-digit',
+                    minute: '2-digit'
+                });
+            };
+            let text = info.active
+                ? `OCPP until ${fmt(info.switch_out)}`
+                : `planned ${fmt(info.switch_in)}–${fmt(info.switch_out)}`;
+            if (info.source) {
+                text += info.source === 'dp'
+                    ? ' · DP plan'
+                    : ' · heuristic plan';
+            }
+            detail.textContent = text;
+        }
+
         async function updateStatus() {
             try {
                 const response = await fetch('/api/ext_status');
@@ -796,6 +1574,26 @@
                 // Update controller state
                 const stateElement = document.getElementById('current-state');
                 stateElement.textContent = data.current_state.replace(/_/g, ' ');
+
+                // Update Learning mode and its preview action.
+                const learningModeElement = document.getElementById('learning-mode');
+                if (learningModeElement && data.learning_mode !== undefined) {
+                    const mode = String(data.learning_mode || '');
+                    learningModeElement.textContent =
+                        data.learning_mode_label ||
+                        mode.charAt(0).toUpperCase() + mode.slice(1);
+                    updateModeButtons(mode);
+                }
+                const learningPreviewElement = document.getElementById('learning-preview');
+                if (learningPreviewElement) {
+                    learningPreviewElement.textContent = data.learning_preview
+                        ? ` · ${data.learning_preview}`
+                        : '';
+                }
+                const evTargetElement = document.getElementById('ev-target');
+                if (evTargetElement && data.ev_target !== undefined) {
+                    evTargetElement.textContent = data.ev_target;
+                }
 
                 // Update battery SOC if available
                 const socElement = document.getElementById('battery-soc');
@@ -839,7 +1637,11 @@
                 } else {
                     nextEventElement.textContent = 'No events scheduled';
                 }
-                
+
+                renderLinkHealth(data.poll_health);
+                renderTransitionStatus(data.transition);
+                renderIdleOcpp(data.idle_ocpp);
+
                 // Update measurements display if available
                 if (data.measurements) {
                     // Add OCPP state to the measurements object
@@ -875,13 +1677,13 @@
         }
 
         // Set up update intervals
-        setInterval(updateChart, 2000);  // Every 2 seconds
+        setInterval(() => refreshChart(false), 5000);  // Incremental history poll
         setInterval(updateStatus, 1000); // Every 1 second to match measurement updates
-        setInterval(updateTariffDisplay, 5000); // Every 5 seconds for tariff display
+        setInterval(updateTariffDisplay, 10000); // Every 10 seconds for tariff display
 
         // Initial calls
         loadChannelMetadata(); // Load metadata first
-        updateChart();
+        refreshChart(true);
         updateStatus();
         updateTariffDisplay();
 
@@ -1012,12 +1814,20 @@
             wallboxStateRow.className = 'channel-power-row';
 
             let formattedChargerState = '';
-            // Map technical state names to more user-friendly terms
-            if (measurements.charger_state === 'WAITING_FOR_CAR_DEMAND') {
+            const rawChargerState = measurements.charger_state || '';
+            // Map technical state names to more user-friendly terms.  Keep
+            // transient switch/restart labels as-is so OCPP stays uppercase.
+            if (rawChargerState === 'WAITING_FOR_CAR_DEMAND') {
                 formattedChargerState = 'Preparing';  // More user-friendly term
+            } else if (
+                rawChargerState.startsWith('To OCPP') ||
+                rawChargerState.startsWith('From OCPP') ||
+                rawChargerState.startsWith('Restarting')
+            ) {
+                formattedChargerState = rawChargerState;
             } else {
                 // Format the state to convert underscores to spaces and have only first letter capitalized
-                formattedChargerState = measurements.charger_state.replace(/_/g, ' ');
+                formattedChargerState = rawChargerState.replace(/_/g, ' ');
                 formattedChargerState = formattedChargerState.charAt(0).toUpperCase() + 
                                     formattedChargerState.slice(1).toLowerCase();
             }

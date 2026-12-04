@@ -94,6 +94,8 @@ class TestConfig:
         assert config.IOCTGO_ENABLE_BULK_DISCHARGE is True
         assert config.WALLBOX_MIN_CHARGE_CURRENT == 3
         assert config.WALLBOX_MIN_DISCHARGE_CURRENT == 3
+        assert config.WALLBOX_NOMINAL_VOLTAGE == 240
+        assert config.LEARNING_HYBRID_DISCHARGE == "off"
         assert config.IOCTGO_SOC_THRESHOLD_FOR_STRATEGY == 50
         assert config.IOCTGO_GRID_IMPORT_THRESHOLD_HIGH_SOC == 0
         assert config.IOCTGO_GRID_IMPORT_THRESHOLD_LOW_SOC == 720
@@ -115,7 +117,6 @@ class TestConfig:
         config.IOCTGO_BULK_DISCHARGE_START_TIME = "17:00"
         config.IOCTGO_BULK_DISCHARGE_END_TIME = "19:00"
         config.IOCTGO_ENABLE_BULK_DISCHARGE = False
-        config.IOCTGO_MIN_DISCHARGE_CURRENT = 4
         config.IOCTGO_SOC_THRESHOLD_FOR_STRATEGY = 60
         config.IOCTGO_GRID_IMPORT_THRESHOLD_HIGH_SOC = 100
         config.IOCTGO_GRID_IMPORT_THRESHOLD_LOW_SOC = 800
@@ -131,7 +132,6 @@ class TestConfig:
         assert config.IOCTGO_BULK_DISCHARGE_START_TIME == "17:00"
         assert config.IOCTGO_BULK_DISCHARGE_END_TIME == "19:00"
         assert config.IOCTGO_ENABLE_BULK_DISCHARGE is False
-        assert config.IOCTGO_MIN_DISCHARGE_CURRENT == 4
         assert config.IOCTGO_SOC_THRESHOLD_FOR_STRATEGY == 60
         assert config.IOCTGO_GRID_IMPORT_THRESHOLD_HIGH_SOC == 100
         assert config.IOCTGO_GRID_IMPORT_THRESHOLD_LOW_SOC == 800
@@ -141,6 +141,95 @@ class TestConfig:
         assert config.IOCTGO_OCPP_ENABLE_TIME == "22:00"
         assert config.IOCTGO_OCPP_DISABLE_TIME == "10:00"
 
+    def test_live_model_defaults_and_setters(self):
+        config = Config()
+        _ = config.WALLBOX_URL
+
+        assert config.LIVE_MODEL_AUTO_ENABLED is True
+        assert config.LIVE_MODEL_FIT_HOUR == 3
+        assert config.LIVE_MODEL_MIN_DAYS == 14
+        assert config.LIVE_MODEL_HISTORY_DAYS == 400
+
+        config.LIVE_MODEL_AUTO_ENABLED = False
+        config.LIVE_MODEL_FIT_HOUR = 5
+        config.LIVE_MODEL_MIN_DAYS = 21
+        config.LIVE_MODEL_HISTORY_DAYS = 500
+
+        assert config.LIVE_MODEL_AUTO_ENABLED is False
+        assert config.LIVE_MODEL_FIT_HOUR == 5
+        assert config.LIVE_MODEL_MIN_DAYS == 21
+        assert config.LIVE_MODEL_HISTORY_DAYS == 500
+
+    def test_solar_model_configuration_requires_array_kwp(self):
+        config = Config()
+        _ = config.WALLBOX_URL
+        config.WEATHER_LATITUDE = 51.5
+        config.WEATHER_LONGITUDE = -3.2
+        config.WEATHER_PANEL_AZIMUTH = 180.0
+        config.WEATHER_PANEL_TILT = 35.0
+        config.SOLAR_AVAILABLE = True
+        config.SOLAR_MONITOR_DEVICE = "primary"
+        config.SOLAR_MONITOR_CHANNEL = 1
+        config.WEATHER_ARRAY_KWP = None
+
+        assert config.SOLAR_MODEL_CONFIGURED is False
+
+        config.WEATHER_ARRAY_KWP = 4.7
+
+        assert config.WEATHER_ARRAY_KWP == pytest.approx(4.7)
+        assert config.SOLAR_MODEL_CONFIGURED is True
+
+        # Without solar monitoring, the weather geometry is enough for the
+        # heat-pump and baseload components.
+        config.SOLAR_AVAILABLE = False
+        config.SOLAR_MONITOR_DEVICE = ""
+        config.SOLAR_MONITOR_CHANNEL = None
+        config.WEATHER_ARRAY_KWP = None
+        assert config.SOLAR_MODEL_CONFIGURED is True
+
+    def test_solar_and_heatpump_monitoring_configuration(self):
+        config = Config()
+        _ = config.WALLBOX_URL
+
+        assert config.SOLAR_AVAILABLE is False
+        assert config.SOLAR_MONITOR_DEVICE == ""
+        assert config.SOLAR_MONITOR_CHANNEL is None
+        assert config.HEATPUMP_AVAILABLE is False
+        assert config.HEATPUMP_MONITOR_DEVICE == ""
+        assert config.HEATPUMP_MONITOR_CHANNEL is None
+
+        config.SOLAR_AVAILABLE = True
+        config.SOLAR_MONITOR_DEVICE = "secondary"
+        config.SOLAR_MONITOR_CHANNEL = 2
+        config.HEATPUMP_AVAILABLE = True
+        config.HEATPUMP_MONITOR_DEVICE = "secondary"
+        config.HEATPUMP_MONITOR_CHANNEL = 1
+
+        assert config.SOLAR_AVAILABLE is True
+        assert config.SOLAR_MONITOR_DEVICE == "secondary"
+        assert config.SOLAR_MONITOR_CHANNEL == 2
+        assert config.SOLAR_MONITORED is True
+        assert config.HEATPUMP_AVAILABLE is True
+        assert config.HEATPUMP_MONITOR_DEVICE == "secondary"
+        assert config.HEATPUMP_MONITOR_CHANNEL == 1
+        assert config.HEATPUMP_MONITORED is True
+
+    def test_local_weather_configuration(self):
+        config = Config()
+        _ = config.WALLBOX_URL
+
+        assert config.LOCAL_WEATHER_ENABLED is False
+        assert config.LOCAL_WEATHER_INGEST_TOKEN == ""
+        assert config.LOCAL_WEATHER_TIMEZONE == "Europe/London"
+
+        config.LOCAL_WEATHER_ENABLED = True
+        config.LOCAL_WEATHER_INGEST_TOKEN = "secret"
+        config.LOCAL_WEATHER_TIMEZONE = "Europe/London"
+
+        assert config.LOCAL_WEATHER_ENABLED is True
+        assert config.LOCAL_WEATHER_INGEST_TOKEN == "secret"
+        assert config.LOCAL_WEATHER_TIMEZONE == "Europe/London"
+
     def test_charging_property_getters_and_setters(self):
         """Test charging property getters and setters"""
         config = Config()
@@ -149,7 +238,7 @@ class TestConfig:
 
         # Test initial values
         assert config.STARTUP_STATE == "FREERUN"
-        assert config.MAX_CHARGE_PERCENT == 90
+        assert config.MAX_CHARGE_PERCENT == 97
         assert config.SOLAR_PERIOD_MAX_CHARGE == 80
 
         # Test setting new values
@@ -251,7 +340,16 @@ class TestConfig:
         assert config_dict["tariffs"]["ioctgo"]["bulk_discharge_end_time"] == "19:00"
         assert config_dict["tariffs"]["ioctgo"]["enable_bulk_discharge"] is True
         assert config_dict["tariffs"]["ioctgo"]["min_profit_margin_p_per_kwh"] == 0.3
-        assert config_dict["tariffs"]["ioctgo"]["house_load_margin_percent"] == 5
+        assert config_dict["charging"]["min_discharge_percent"] == 25
+        assert config_dict["tariffs"]["ioctgo"]["buffer_floor_soc"] == 30
+        assert config_dict["tariffs"]["ioctgo"]["buffer_ceiling_soc"] == 92
+        assert config_dict["tariffs"]["ioctgo"]["bulk_floor_soc"] == 35
+        assert config_dict["tariffs"]["ioctgo"]["bulk_ceiling_soc"] == 87
+        assert (
+            config_dict["charging"]["min_discharge_percent"]
+            <= config_dict["tariffs"]["ioctgo"]["buffer_floor_soc"]
+            <= config_dict["tariffs"]["ioctgo"]["bulk_floor_soc"]
+        )
 
         # Update a value and check it appears in as_dict
         config.IOCTGO_BATTERY_CAPACITY_KWH = 70
@@ -349,6 +447,92 @@ class TestConfig:
         assert config.get_channel_abbreviation("primary", 1) == "SP1"
         assert config.is_channel_in_use("primary", 1) is False
 
+    def test_channel_dict_fills_a_partial_configuration(self):
+        """A wizard-created partial channel map must still render fully."""
+        config = Config()
+        _ = config.WALLBOX_URL
+        config._config_data["shelly"] = {
+            "secondary_url": "192.168.1.186",
+            "channels": {
+                "primary": {
+                    "channel1": {
+                        "name": "Grid",
+                        "abbreviation": "Grid",
+                        "in_use": True,
+                    }
+                }
+            },
+        }
+
+        channels = config.as_dict()["shelly"]["channels"]
+
+        assert channels["primary"]["channel1"]["name"] == "Grid"
+        assert channels["primary"]["channel2"]["name"] == "Channel 2"
+        assert channels["secondary"]["channel1"]["in_use"] is True
+        assert channels["secondary"]["channel2"]["abbreviation"] == "Ch2"
+
+    def test_ev_consumption_defaults_and_clamping(self):
+        config = Config()
+        _ = config.WALLBOX_URL
+
+        assert config.EV_MILES_PER_KWH == pytest.approx(3.5)
+        assert config.EV_AWAY_MARGIN_PERCENT == pytest.approx(10.0)
+
+        config.EV_MILES_PER_KWH = 4.2
+        config.EV_AWAY_MARGIN_PERCENT = 150
+        assert config.EV_MILES_PER_KWH == pytest.approx(4.2)
+        assert config.EV_AWAY_MARGIN_PERCENT == pytest.approx(100.0)
+
+        config.EV_MILES_PER_KWH = 0
+        assert config.EV_MILES_PER_KWH == pytest.approx(3.5)
+
+        ev = config.as_dict()["ev"]
+        assert ev["miles_per_kwh"] == pytest.approx(3.5)
+        assert ev["away_margin_percent"] == pytest.approx(100.0)
+
+    def test_dual_address_defaults_and_migration(self):
+        config = Config()
+        _ = config.WALLBOX_URL
+
+        config.WALLBOX_URL = "192.168.1.180"
+        assert config.WALLBOX_IP == "192.168.1.180"
+        assert config.WALLBOX_HOSTNAME == ""
+        assert config.WALLBOX_URL == "192.168.1.180"
+
+        config.WALLBOX_HOSTNAME = "WB123456.local"
+        assert config.WALLBOX_URL == "192.168.1.180"
+        assert config.WALLBOX_IDENTITY == "123456"
+
+        config.WALLBOX_IP = "192.168.1.181"
+        assert config.WALLBOX_URL == "192.168.1.181"
+        assert config.WALLBOX_HOSTNAME == "WB123456.local"
+
+        config.SHELLY_PRIMARY_URL = "shellyem-98cdac123456.local"
+        assert config.SHELLY_PRIMARY_IP == ""
+        assert config.SHELLY_PRIMARY_HOSTNAME == "shellyem-98cdac123456.local"
+        assert config.SHELLY_PRIMARY_IDENTITY == "98CDAC123456"
+        assert config.SHELLY_PRIMARY_URL == "shellyem-98cdac123456.local"
+
+        config.SHELLY_PRIMARY_IP = "192.168.1.118"
+        assert config.SHELLY_PRIMARY_URL == "192.168.1.118"
+        assert config.SHELLY_PRIMARY_HOSTNAME == "shellyem-98cdac123456.local"
+
+        address = config.as_dict()["wallbox"]["address"]
+        assert address["ip"] == "192.168.1.181"
+        assert address["hostname"] == "WB123456.local"
+
+    def test_idle_ocpp_settings_default_and_persist(self):
+        config = Config()
+        _ = config.WALLBOX_URL
+
+        assert config.OCPP_IDLE_ENABLED is False
+        assert config.OCPP_AUTO_RANDOMISE is False
+        config.OCPP_IDLE_ENABLED = True
+        config.OCPP_AUTO_RANDOMISE = True
+        ocpp = config.as_dict()["ocpp"]
+        assert ocpp["idle_enabled"] is True
+        assert ocpp["auto_randomise"] is True
+
     def test_backward_compatibility_for_use_simulator_flag(self):
         """Test that missing use_simulator flag is handled correctly"""
         # Save original state
@@ -394,7 +578,6 @@ class TestConfig:
             'IOCTGO_TARGET_SOC_AT_BULK_DISCHARGE_END': 65,
             'IOCTGO_BULK_DISCHARGE_END_TIME': "21:00",
             'IOCTGO_ENABLE_BULK_DISCHARGE': False,
-            'IOCTGO_MIN_DISCHARGE_CURRENT': 5,
             'IOCTGO_SOC_THRESHOLD_FOR_STRATEGY': 60,
             'IOCTGO_MIN_PROFIT_MARGIN_P_PER_KWH': 0.75
         }
@@ -446,6 +629,8 @@ class TestConfig:
         config.IOCTGO_ENABLE_BULK_DISCHARGE = False
         config.WALLBOX_MIN_CHARGE_CURRENT = 6
         config.WALLBOX_MIN_DISCHARGE_CURRENT = 6
+        config.WALLBOX_NOMINAL_VOLTAGE = 230
+        config.LEARNING_HYBRID_DISCHARGE = "aggressive"
         config.IOCTGO_SOC_THRESHOLD_FOR_STRATEGY = 55
         config.IOCTGO_GRID_IMPORT_THRESHOLD_HIGH_SOC = 200
         config.IOCTGO_GRID_IMPORT_THRESHOLD_LOW_SOC = 850
@@ -512,6 +697,8 @@ class TestConfig:
                     assert config2.IOCTGO_ENABLE_BULK_DISCHARGE is False
                     assert config2.WALLBOX_MIN_CHARGE_CURRENT == 6
                     assert config2.WALLBOX_MIN_DISCHARGE_CURRENT == 6
+                    assert config2.WALLBOX_NOMINAL_VOLTAGE == 230
+                    assert config2.LEARNING_HYBRID_DISCHARGE == "aggressive"
                     assert config2.IOCTGO_SOC_THRESHOLD_FOR_STRATEGY == 55
                     assert config2.IOCTGO_GRID_IMPORT_THRESHOLD_HIGH_SOC == 200
                     assert config2.IOCTGO_GRID_IMPORT_THRESHOLD_LOW_SOC == 850
@@ -673,7 +860,6 @@ class TestConfig:
 
         # Set values for all dotted sections
         config.IOCTGO_BATTERY_CAPACITY_KWH = 80
-        config.IOCTGO_TARGET_SOC_AT_CHEAP_START = 70
         
         config.SIMULATOR_INITIAL_BATTERY_LEVEL = 65
         config.SIMULATOR_BATTERY_CAPACITY_KWH = 60
@@ -739,24 +925,23 @@ class TestConfig:
                 assert saved_config['shelly']['evse']['device'] == "secondary"
 
 class TestWholeNumberSocSettings:
-    """SoC targets, thresholds and margins are whole percentages.
+    """SoC targets, thresholds and floors are whole percentages.
 
     The web form submits integers, but the YAML can be edited by hand.  A
     fractional value there used to survive into the decision line, where a
-    44.6% projection against a 45% house floor rendered as "45% < 45%".
+    44.6% projection against a 45% buffer floor rendered as "45% < 45%".
     """
 
     WHOLE_SOC_SETTINGS = [
         ("MAX_CHARGE_PERCENT", 89.6, 90),
         ("SOLAR_PERIOD_MAX_CHARGE", 79.6, 80),
-        ("IOCTGO_TARGET_SOC_AT_CHEAP_START", 53.6, 54),
         ("IOCTGO_TARGET_SOC_AT_BULK_DISCHARGE_END", 59.6, 60),
         ("IOCTGO_SOC_THRESHOLD_FOR_STRATEGY", 49.6, 50),
         ("IOCTGO_OCPP_ENABLE_SOC_THRESHOLD", 29.6, 30),
         ("IOCTGO_OCPP_DISABLE_SOC_THRESHOLD", 94.6, 95),
-        ("MIN_AGILE_DISCHARGE_SOC", 59.6, 60),
-        ("IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 39.6, 40),
-        ("HOUSE_LOAD_MARGIN_PERCENT", 4.6, 5),
+        ("HARD_FLOOR_SOC", 39.6, 40),
+        ("BUFFER_FLOOR_SOC", 44.6, 45),
+        ("BULK_FLOOR_SOC", 49.6, 50),
     ]
 
     @pytest.mark.parametrize("attribute,written,expected", WHOLE_SOC_SETTINGS)
@@ -773,44 +958,46 @@ class TestWholeNumberSocSettings:
         config = Config()
         _ = config.WALLBOX_URL
         config._config_data.setdefault("tariffs", {}).setdefault("ioctgo", {})[
-            "house_load_margin_percent"
-        ] = 4.6
+            "buffer_floor_soc"
+        ] = 44.6
 
-        assert config.HOUSE_LOAD_MARGIN_PERCENT == 5
+        assert config.BUFFER_FLOOR_SOC == 45
 
-    def test_absolute_minimum_defaults_to_the_physical_reserve(self):
+    def test_hard_floor_defaults_to_the_physical_reserve(self):
         config = Config()
         _ = config.WALLBOX_URL
-        config._config_data.setdefault("tariffs", {}).setdefault("ioctgo", {}).pop(
-            "absolute_min_soc_percent", None
+        ioctgo = config._config_data.setdefault("tariffs", {}).setdefault(
+            "ioctgo", {}
         )
+        ioctgo.pop("hard_floor_soc", None)
+        ioctgo.pop("absolute_min_soc_percent", None)
 
-        assert config.IOCTGO_ABSOLUTE_MIN_SOC_PERCENT == 25
+        assert config.HARD_FLOOR_SOC == 25
 
-    def test_absolute_minimum_cannot_be_set_below_the_physical_reserve(self):
+    def test_hard_floor_cannot_be_set_below_the_physical_reserve(self):
         config = Config()
         _ = config.WALLBOX_URL
 
-        config.IOCTGO_ABSOLUTE_MIN_SOC_PERCENT = 10
+        config.HARD_FLOOR_SOC = 10
 
-        assert config.IOCTGO_ABSOLUTE_MIN_SOC_PERCENT == 25
+        assert config.HARD_FLOOR_SOC == 25
 
-    def test_absolute_minimum_is_capped_at_one_hundred(self):
+    def test_hard_floor_is_capped_at_one_hundred(self):
         config = Config()
         _ = config.WALLBOX_URL
 
-        config.IOCTGO_ABSOLUTE_MIN_SOC_PERCENT = 120
+        config.HARD_FLOOR_SOC = 120
 
-        assert config.IOCTGO_ABSOLUTE_MIN_SOC_PERCENT == 100
+        assert config.HARD_FLOOR_SOC == 100
 
     def test_non_numeric_value_falls_back_to_the_default(self):
         config = Config()
         _ = config.WALLBOX_URL
         config._config_data.setdefault("tariffs", {}).setdefault("ioctgo", {})[
-            "min_agile_discharge_soc"
+            "hard_floor_soc"
         ] = "not a number"
 
-        assert config.MIN_AGILE_DISCHARGE_SOC == 50
+        assert config.HARD_FLOOR_SOC == 25
 
     def test_per_slot_soc_loss_rates_stay_fractional(self):
         """These are rates, not thresholds, so 0.5%/slot must survive."""
@@ -826,8 +1013,8 @@ class TestWholeNumberSocSettings:
         assert config.IOCTGO_FULL_CHARGE_SLOT_SOC_GAIN_PERCENT == pytest.approx(6.5)
 
 
-class TestExplicitSocLimits:
-    """The three economic limits and the separate hard protection floor."""
+class TestExplicitSocFloors:
+    """Three explicit floors, always ordered hard <= buffer <= bulk."""
 
     @staticmethod
     def _config():
@@ -835,57 +1022,92 @@ class TestExplicitSocLimits:
         _ = config.WALLBOX_URL  # force initialisation
         return config
 
-    def test_new_keys_override_the_old_derived_settings(self):
+    def test_new_keys_override_the_old_keys(self):
         config = self._config()
         config._config_data.setdefault("tariffs", {})["ioctgo"] = {
-            "aggressive_soc_lower_limit": 55,
-            "conservative_soc_lower_limit": 48,
-            "bulk_discharge_soc_lower_limit": 42,
-            "absolute_min_soc_percent": 40,
+            "hard_floor_soc": 40,
+            "buffer_floor_soc": 48,
+            "bulk_floor_soc": 55,
+            "absolute_min_soc_percent": 30,
+            "conservative_soc_lower_limit": 44,
+            "aggressive_soc_lower_limit": 50,
             "min_agile_discharge_soc": 60,
-            "house_load_margin_percent": 5,
         }
 
-        assert config.AGGRESSIVE_SOC_LOWER_LIMIT == 55
-        assert config.CONSERVATIVE_SOC_LOWER_LIMIT == 48
-        assert config.BULK_DISCHARGE_SOC_LOWER_LIMIT == 42
-        assert config.IOCTGO_ABSOLUTE_MIN_SOC_PERCENT == 40
+        assert config.HARD_FLOOR_SOC == 40
+        assert config.BUFFER_FLOOR_SOC == 48
+        assert config.BULK_FLOOR_SOC == 55
 
     def test_old_keys_migrate(self):
         config = self._config()
         config._config_data.setdefault("tariffs", {})["ioctgo"] = {
+            "absolute_min_soc_percent": 40,
+            "conservative_soc_lower_limit": 48,
+            "aggressive_soc_lower_limit": 55,
+            "min_agile_discharge_soc": 60,
+        }
+
+        assert config.HARD_FLOOR_SOC == 40
+        assert config.BUFFER_FLOOR_SOC == 48
+        assert config.BULK_FLOOR_SOC == 55
+
+    def test_old_min_agile_and_margin_migrate(self):
+        config = self._config()
+        config._config_data.setdefault("tariffs", {})["ioctgo"] = {
             "min_agile_discharge_soc": 60,
             "house_load_margin_percent": 5,
             "absolute_min_soc_percent": 40,
         }
 
-        assert config.AGGRESSIVE_SOC_LOWER_LIMIT == 60
-        assert config.CONSERVATIVE_SOC_LOWER_LIMIT == 55
-        assert config.BULK_DISCHARGE_SOC_LOWER_LIMIT == 40
+        assert config.HARD_FLOOR_SOC == 40
+        assert config.BUFFER_FLOOR_SOC == 55
+        assert config.BULK_FLOOR_SOC == 60
 
     def test_limits_are_clamped_into_order(self):
         config = self._config()
         config._config_data.setdefault("tariffs", {})["ioctgo"] = {
-            "aggressive_soc_lower_limit": 20,
-            "conservative_soc_lower_limit": 20,
-            "bulk_discharge_soc_lower_limit": 20,
-            "absolute_min_soc_percent": 25,
+            "hard_floor_soc": 25,
+            "buffer_floor_soc": 20,
+            "bulk_floor_soc": 20,
         }
 
-        assert config.BULK_DISCHARGE_SOC_LOWER_LIMIT == 25
-        assert config.CONSERVATIVE_SOC_LOWER_LIMIT == 25
-        assert config.AGGRESSIVE_SOC_LOWER_LIMIT == 25
+        assert config.HARD_FLOOR_SOC == 25
+        assert config.BUFFER_FLOOR_SOC == 25
+        assert config.BULK_FLOOR_SOC == 25
 
-    def test_aggressive_cannot_sit_below_conservative(self):
+    def test_hard_floor_above_buffer_raises_the_effective_floors(self):
         config = self._config()
         config._config_data.setdefault("tariffs", {})["ioctgo"] = {
-            "aggressive_soc_lower_limit": 45,
-            "conservative_soc_lower_limit": 50,
-            "bulk_discharge_soc_lower_limit": 40,
-            "absolute_min_soc_percent": 25,
+            "hard_floor_soc": 60,
+            "buffer_floor_soc": 45,
+            "bulk_floor_soc": 50,
         }
 
-        assert config.AGGRESSIVE_SOC_LOWER_LIMIT == 50
+        assert config.HARD_FLOOR_SOC == 60
+        assert config.BUFFER_FLOOR_SOC == 60
+        assert config.BULK_FLOOR_SOC == 60
+
+    def test_bulk_cannot_sit_below_buffer(self):
+        config = self._config()
+        config._config_data.setdefault("tariffs", {})["ioctgo"] = {
+            "hard_floor_soc": 25,
+            "buffer_floor_soc": 50,
+            "bulk_floor_soc": 45,
+        }
+
+        assert config.BUFFER_FLOOR_SOC == 50
+        assert config.BULK_FLOOR_SOC == 50
+
+    def test_retired_bulk_discharge_floor_is_ignored(self):
+        config = self._config()
+        config._config_data.setdefault("tariffs", {})["ioctgo"] = {
+            "hard_floor_soc": 25,
+            "buffer_floor_soc": 45,
+            "bulk_floor_soc": 50,
+            "bulk_discharge_soc_lower_limit": 20,
+        }
+
+        assert config.BULK_FLOOR_SOC == 50
 
     def test_old_negative_margin_is_treated_as_zero(self):
         config = self._config()
@@ -895,4 +1117,382 @@ class TestExplicitSocLimits:
             "absolute_min_soc_percent": 25,
         }
 
-        assert config.CONSERVATIVE_SOC_LOWER_LIMIT == 60
+        assert config.BUFFER_FLOOR_SOC == 60
+        assert config.BULK_FLOOR_SOC == 60
+
+    def test_charging_min_discharge_wins_over_the_legacy_key(self):
+        config = self._config()
+        config._config_data.setdefault("charging", {})[
+            "min_discharge_percent"
+        ] = 55
+        config._config_data.setdefault("tariffs", {})["ioctgo"] = {
+            "hard_floor_soc": 40,
+        }
+
+        assert config.MIN_DISCHARGE_PERCENT == 55
+
+    def test_save_moves_the_legacy_floor_to_charging(self, tmp_path):
+        config = self._config()
+        config._config_data.pop("charging", None)
+        config._config_data.setdefault("tariffs", {})["ioctgo"] = {
+            "hard_floor_soc": 40,
+        }
+        target = tmp_path / "config.yaml"
+
+        with patch(
+            "evse_controller.utils.config.get_config_file",
+            return_value=target,
+        ):
+            config.save()
+
+        saved = yaml.safe_load(target.read_text())
+        assert saved["charging"]["min_discharge_percent"] == 40
+        assert "hard_floor_soc" not in saved["tariffs"]["ioctgo"]
+
+    def test_save_drops_the_legacy_key_when_both_exist(self, tmp_path):
+        config = self._config()
+        config._config_data.setdefault("charging", {})[
+            "min_discharge_percent"
+        ] = 55
+        config._config_data.setdefault("tariffs", {})["ioctgo"] = {
+            "hard_floor_soc": 40,
+        }
+        target = tmp_path / "config.yaml"
+
+        with patch(
+            "evse_controller.utils.config.get_config_file",
+            return_value=target,
+        ):
+            config.save()
+
+        saved = yaml.safe_load(target.read_text())
+        assert saved["charging"]["min_discharge_percent"] == 55
+        assert "hard_floor_soc" not in saved["tariffs"]["ioctgo"]
+
+    def test_default_ceilings_follow_the_hardware_maximum(self):
+        config = self._config()
+
+        assert config.BUFFER_FLOOR_SOC == 30
+        assert config.BULK_FLOOR_SOC == 35
+        assert config.BULK_CEILING_SOC == 87
+        assert config.BUFFER_CEILING_SOC == 92
+
+    def test_lowering_the_cap_clamps_the_ceilings(self):
+        config = self._config()
+
+        config.MAX_CHARGE_PERCENT = 90
+
+        assert config.BUFFER_CEILING_SOC == 90
+        assert config.BULK_CEILING_SOC == 87
+
+    def test_soft_soc_defaults_are_off_and_linear(self):
+        config = self._config()
+
+        assert config.SOFT_SOC_ENABLED is False
+        assert config.SOFT_SOC_FLOOR_PERCENT == 50
+        assert config.SOFT_SOC_CEILING_PERCENT == 80
+        assert (
+            config.SOFT_SOC_LOW_PENALTY_P_PER_PERCENT_PER_SLOT == 0.1
+        )
+        assert (
+            config.SOFT_SOC_HIGH_PENALTY_P_PER_PERCENT_PER_SLOT == 0.1
+        )
+        assert config.SOFT_SOC_MAX_PENALTY_P_PER_SLOT == 3.0
+        soft = config.as_dict()["planner"]["soft_soc"]
+        assert soft["enabled"] is False
+        assert soft["floor_percent"] == 50
+        assert soft["ceiling_percent"] == 80
+
+
+class TestWeatherConfig:
+    """Weather geometry is optional and has no hidden defaults."""
+
+    @staticmethod
+    def _config():
+        config = Config()
+        _ = config.WALLBOX_URL
+        config._config_data.pop("weather", None)
+        return config
+
+    def test_weather_is_unconfigured_without_all_four_values(self):
+        config = self._config()
+        assert config.WEATHER_CONFIGURED is False
+        assert config.WEATHER_LATITUDE is None
+        assert config.WEATHER_LONGITUDE is None
+        assert config.WEATHER_PANEL_AZIMUTH is None
+        assert config.WEATHER_PANEL_TILT is None
+
+        config.WEATHER_LATITUDE = 51.5
+        config.WEATHER_LONGITUDE = -3.2
+        config.WEATHER_PANEL_AZIMUTH = 180
+        assert config.WEATHER_CONFIGURED is False
+        config.WEATHER_PANEL_TILT = 35
+        assert config.WEATHER_CONFIGURED is True
+
+    def test_weather_values_round_trip(self):
+        config = self._config()
+        config.WEATHER_LATITUDE = 51.5
+        config.WEATHER_LONGITUDE = -3.2
+        config.WEATHER_PANEL_AZIMUTH = 180
+        config.WEATHER_PANEL_TILT = 35
+
+        assert config.WEATHER_LATITUDE == pytest.approx(51.5)
+        assert config.WEATHER_LONGITUDE == pytest.approx(-3.2)
+        assert config.WEATHER_PANEL_AZIMUTH == pytest.approx(180.0)
+        assert config.WEATHER_PANEL_TILT == pytest.approx(35.0)
+
+        again = Config()
+        again._config_data = config._config_data
+        assert again.WEATHER_CONFIGURED is True
+
+    def test_invalid_weather_values_become_none(self):
+        config = self._config()
+        config.WEATHER_LATITUDE = 100
+        config.WEATHER_LONGITUDE = -200
+        config.WEATHER_PANEL_AZIMUTH = 400
+        config.WEATHER_PANEL_TILT = -5
+
+        assert config.WEATHER_LATITUDE is None
+        assert config.WEATHER_LONGITUDE is None
+        assert config.WEATHER_PANEL_AZIMUTH is None
+        assert config.WEATHER_PANEL_TILT is None
+        assert config.WEATHER_CONFIGURED is False
+
+
+class TestPriceTiers:
+    """The preset carries windows; the six prices are normally the only edit."""
+
+    @staticmethod
+    def _config():
+        config = Config()
+        _ = config.WALLBOX_URL  # force initialisation
+        return config
+
+    def test_preset_defaults_from_the_configured_tariff(self):
+        config = self._config()
+        config._config_data.setdefault("tariffs", {}).pop("preset", None)
+
+        config.STARTUP_STATE = "COSY"
+        assert config.TARIFF_PRESET == "cosy"
+
+        config.STARTUP_STATE = "OCTGO"
+        assert config.TARIFF_PRESET == "octopus_go"
+
+        config.STARTUP_STATE = "IOCTGO_AGILEOUT"
+        assert config.TARIFF_PRESET == "iog_agile"
+
+    def test_explicit_preset_wins(self):
+        config = self._config()
+        config.TARIFF_PRESET = "iog_prime"
+
+        assert config.TARIFF_PRESET == "iog_prime"
+
+    def test_smart_tariff_comes_from_the_preset(self):
+        config = self._config()
+        config._config_data.setdefault("tariffs", {})["preset"] = "iog_agile"
+
+        assert config.SMART_TARIFF == "IOCTGO_AGILEOUT"
+
+        config.TARIFF_PRESET = "iog_prime"
+        assert config.SMART_TARIFF == "IOCTGO_AGILEOUT"
+
+        config.TARIFF_PRESET = "octopus_go"
+        assert config.SMART_TARIFF == "IOCTGO_AGILEOUT"
+        assert config.AUTO_OCPP_SUPPORTED is False
+
+        config.TARIFF_PRESET = "iog_agile"
+        assert config.AUTO_OCPP_SUPPORTED is True
+
+        config.TARIFF_PRESET = "cosy"
+        assert config.SMART_TARIFF == "IOCTGO_AGILEOUT"
+        assert config.AUTO_OCPP_SUPPORTED is False
+
+        config.TARIFF_PRESET = "flux"
+        assert config.SMART_TARIFF == "IOCTGO_AGILEOUT"
+        assert config.AUTO_OCPP_SUPPORTED is False
+
+        config.TARIFF_PRESET = "agile_import"
+        assert config.SMART_TARIFF == "IOCTGO_AGILEOUT"
+        assert config.AUTO_OCPP_SUPPORTED is False
+
+    def test_agile_import_product_defaults_and_overrides(self):
+        config = self._config()
+        octopus = config._config_data.setdefault("octopus", {})
+        octopus.pop("agile_import_product", None)
+
+        assert config.OCTOPUS_AGILE_IMPORT_PRODUCT == "AGILE-24-10-01"
+
+        config.OCTOPUS_AGILE_IMPORT_PRODUCT = "AGILE-25-01-01"
+        assert config.OCTOPUS_AGILE_IMPORT_PRODUCT == "AGILE-25-01-01"
+
+    def test_legacy_startup_state_survives_without_a_preset(self):
+        config = self._config()
+        config._config_data.setdefault("tariffs", {}).pop("preset", None)
+
+        config.STARTUP_STATE = "IOCTGO"
+        assert config.SMART_TARIFF == "IOCTGO"
+
+        config.STARTUP_STATE = "IOCTGO_AGILEOUT"
+        assert config.SMART_TARIFF == "IOCTGO_AGILEOUT"
+
+    def test_startup_mode_derives_from_the_legacy_state(self):
+        config = self._config()
+        config._config_data.setdefault("charging", {}).pop(
+            "startup_mode", None
+        )
+
+        config.STARTUP_STATE = "FREERUN"
+        assert config.STARTUP_MODE == "FREERUN"
+
+        config.STARTUP_STATE = "IOCTGO_AGILEOUT"
+        assert config.STARTUP_MODE == "SMART"
+
+        config.STARTUP_MODE = "freerun"
+        assert config.STARTUP_MODE == "FREERUN"
+
+    def test_build_table_uses_prices_and_preset_windows(self):
+        config = self._config()
+        config.TARIFF_PRESET = "iog_prime"
+        config.IMPORT_STANDARD_P = 31.0
+        config.IMPORT_CHEAP_P = 7.5
+        config.IMPORT_PEAK_P = 33.0
+        config.EXPORT_STANDARD_P = 9.0
+        config.EXPORT_CHEAP_P = 9.0
+        config.EXPORT_PEAK_P = 16.0
+        config.EXPORT_SOURCE = None
+
+        table = config.build_price_table()
+
+        assert table.import_price_p(0) == pytest.approx(7.5)
+        assert table.import_price_p(12 * 60) == pytest.approx(31.0)
+        assert table.export_price_p(17 * 60) == pytest.approx(16.0)
+        assert table.export_price_p(12 * 60) == pytest.approx(9.0)
+
+    def test_window_override_is_stored_and_can_be_cleared(self):
+        config = self._config()
+        config.TARIFF_PRESET = "iog_agile"
+
+        config.set_price_windows("import", "cheap", ["01:00-02:00"])
+        assert config.IMPORT_CHEAP_WINDOWS == ["01:00-02:00"]
+
+        config.set_price_windows("import", "cheap", None)
+        assert config.IMPORT_CHEAP_WINDOWS is None
+
+    def test_overlapping_windows_are_rejected_before_running(self):
+        config = self._config()
+        config.TARIFF_PRESET = "iog_prime"
+
+        config.set_price_windows("import", "cheap", ["12:00-14:00"])
+        config.set_price_windows("import", "peak", ["13:00-15:00"])
+
+        with pytest.raises(ValueError, match="overlaps"):
+            config.build_price_table()
+
+
+class TestAutoOcppConfig:
+    @staticmethod
+    def _config():
+        config = Config()
+        _ = config.WALLBOX_URL  # force initialisation
+        return config
+
+    def test_defaults_are_weekly_overnight(self):
+        config = self._config()
+
+        assert config.OCPP_AUTO_ENABLED is False
+        assert config.OCPP_AUTO_FREQUENCY_DAYS == 7
+        assert config.OCPP_AUTO_DURATION_SLOTS == 2
+        assert config.OCPP_AUTO_WINDOW_START == "23:30"
+        assert config.OCPP_AUTO_WINDOW_END == "05:30"
+
+    def test_values_round_trip_and_appear_in_the_page_dict(self):
+        config = self._config()
+        config.OCPP_AUTO_ENABLED = True
+        config.OCPP_AUTO_FREQUENCY_DAYS = 30
+        config.OCPP_AUTO_DURATION_SLOTS = 4
+        config.OCPP_AUTO_WINDOW_START = "01:00"
+        config.OCPP_AUTO_WINDOW_END = "04:00"
+
+        row = config.as_dict()["ocpp"]
+
+        assert row["auto_enabled"] is True
+        assert row["frequency_days"] == 30
+        assert row["duration_slots"] == 4
+        assert row["window_start"] == "01:00"
+        assert row["window_end"] == "04:00"
+
+
+class TestLearningMode:
+    @staticmethod
+    def _config():
+        config = Config()
+        _ = config.WALLBOX_URL  # force initialisation
+        return config
+
+    def test_preview_is_the_default(self):
+        config = self._config()
+
+        assert config.LEARNING_MODE == "preview"
+        assert config.as_dict()["learning"]["mode"] == "preview"
+
+    def test_off_round_trips_and_appears_in_the_page_dict(self):
+        config = self._config()
+        config.LEARNING_MODE = "off"
+
+        assert config.LEARNING_MODE == "off"
+        assert config.as_dict()["learning"]["mode"] == "off"
+
+
+class TestLiveLoadSpikeOverride:
+    @staticmethod
+    def _config():
+        config = Config()
+        _ = config.WALLBOX_URL  # force initialisation
+        return config
+
+    def test_enabled_is_the_default(self):
+        config = self._config()
+
+        assert config.LIVE_LOAD_SPIKE_OVERRIDE is True
+        assert (
+            config.as_dict()["control"]["live_load_spike_override"] is True
+        )
+
+    def test_can_be_disabled(self):
+        config = self._config()
+        config.LIVE_LOAD_SPIKE_OVERRIDE = False
+
+        assert config.LIVE_LOAD_SPIKE_OVERRIDE is False
+        assert (
+            config.as_dict()["control"]["live_load_spike_override"] is False
+        )
+
+
+class TestDashboardButtonStyle:
+    @staticmethod
+    def _config():
+        config = Config()
+        _ = config.WALLBOX_URL  # force initialisation
+        return config
+
+    def test_icons_are_the_default(self):
+        config = self._config()
+
+        assert config.UI_USE_ICON_BUTTONS is True
+        assert config.as_dict()["ui"]["use_icon_buttons"] is True
+
+    def test_text_abbreviations_can_be_selected(self):
+        config = self._config()
+        config.UI_USE_ICON_BUTTONS = False
+
+        assert config.UI_USE_ICON_BUTTONS is False
+        assert config.as_dict()["ui"]["use_icon_buttons"] is False
+
+    def test_empty_channel_name_and_abbreviation_fall_back(self):
+        config = Config()
+        _ = config.WALLBOX_URL
+        config.set_channel_name("primary", 1, "   ")
+        config.set_channel_abbreviation("primary", 1, "")
+
+        assert config.get_channel_name("primary", 1) == "Channel 1"
+        assert config.get_channel_abbreviation("primary", 1) == "Ch1"

@@ -19,16 +19,22 @@ class TariffManager:
             "COSY": CosyOctopusTariff,
             "FLUX": OctopusFluxTariff
         }
-        # Check if startup state is a tariff that exists in our tariffs dictionary
-        if config.STARTUP_STATE in self.tariff_classes:
-            # Instantiate the tariff for the startup state
-            self.current_tariff = self.tariff_classes[config.STARTUP_STATE](command_queue=self._command_queue)
-            self.tariff_name = config.STARTUP_STATE
+        # The preset is the single tariff selector.  Startup mode only decides
+        # whether to begin in SMART or FREE RUN.
+        tariff_name = config.SMART_TARIFF
+        if (
+            config.STARTUP_MODE == "SMART"
+            and tariff_name in self.tariff_classes
+        ):
+            self.current_tariff = self.tariff_classes[tariff_name](
+                command_queue=self._command_queue
+            )
+            self.tariff_name = tariff_name
         else:
-            # For non-tariff startup states (like FREERUN), set to None
             self.current_tariff = None
             self.tariff_name = None
         self._sync_report_savings_provider()
+        self._sync_report_price_source()
 
     def _sync_report_savings_provider(self) -> None:
         """Tell the daily report which tariff can attribute slot savings.
@@ -42,6 +48,23 @@ class TariffManager:
         provider = getattr(self.current_tariff, "saved_for_slot", None)
         daily_log.set_savings_provider(provider if callable(provider) else None)
 
+    def _sync_report_price_source(self) -> None:
+        """Publish the active tariff through the normalised source contract.
+
+        The report keeps its price-book fallback for FREERUN, PAUSE and OCPP.
+        When a tariff is active its adapter is authoritative, so every tariff
+        prices the report through the same 48-row contract.
+        """
+        from evse_controller.daily_report import daily_log
+        from evse_controller.tariffs.source import TariffSourceAdapter
+
+        source = (
+            TariffSourceAdapter(self.current_tariff)
+            if self.current_tariff is not None
+            else None
+        )
+        daily_log.set_price_source(source)
+
     def set_tariff(self, tariff_name):
         if tariff_name in self.tariff_classes:
             self.stop_tariff()
@@ -50,15 +73,17 @@ class TariffManager:
             # The initialization now happens in the tariff's constructor
             self.tariff_name = tariff_name
             self._sync_report_savings_provider()
+            self._sync_report_price_source()
             return True
         return False
     
     def start_tariff(self):
-        """Start the tariff configured in config.STARTUP_STATE."""
+        """Start the tariff selected by the price preset."""
         # Always use the current config value, not the cached tariff_name
         # This allows config changes to take effect when switching to SMART mode
-        if config.STARTUP_STATE in self.tariff_classes:
-            return self.set_tariff(config.STARTUP_STATE)
+        tariff_name = config.SMART_TARIFF
+        if tariff_name in self.tariff_classes:
+            return self.set_tariff(tariff_name)
         return False
 
     def get_tariff(self) -> Tariff:
@@ -70,6 +95,17 @@ class TariffManager:
             self.current_tariff.cleanup()
         self.current_tariff = None
         self._sync_report_savings_provider()
+        self._sync_report_price_source()
+
+    def refresh_hardware_limits(self):
+        """Re-apply the EVSE limits to the active tariff, if supported."""
+        tariff = self.current_tariff
+        refresh = getattr(tariff, "refresh_configuration", None)
+        if callable(refresh):
+            try:
+                refresh()
+            except Exception as exc:
+                error(f"TariffManager: Failed to refresh hardware limits: {exc}")
 
     def save_state(self):
         """Persist the active tariff's state on a clean shutdown.
@@ -102,12 +138,26 @@ class TariffManager:
             # Get the appropriate EVSE instance using the factory method
             evse = EvseThreadInterface.get_instance()
             evse_state = evse.get_state()
-            debug(f"TariffManager: Non-tariff state active ({config.STARTUP_STATE}), state={evse_state}")
+            debug(f"TariffManager: Non-tariff state active ({config.STARTUP_MODE}), state={evse_state}")
             # Return values that keep the system in its current state
-            return EvseState.FREERUN, 0, 0, f"{config.STARTUP_STATE} - Manual Control Mode"
+            return EvseState.FREERUN, 0, 0, f"{config.STARTUP_MODE} - Manual Control Mode"
         
         # Get the appropriate EVSE instance using the factory method
         evse = EvseThreadInterface.get_instance()
         evse_state = evse.get_state()
         debug(f"TariffManager: Getting control state with state={evse_state}")
+        return self.current_tariff.get_control_state(evse_state, dayMinute)
+
+    def observe(self, dayMinute):
+        """Run the active tariff as an observer, without applying its command.
+
+        Temporary execution overrides still need planner history, SoC samples
+        and decision records.  This calls the tariff's normal decision method
+        but the caller deliberately ignores the actuator tuple.  It does not
+        call ``set_home_demand_levels``.
+        """
+        if self.current_tariff is None:
+            return None
+        evse = EvseThreadInterface.get_instance()
+        evse_state = evse.get_state()
         return self.current_tariff.get_control_state(evse_state, dayMinute)

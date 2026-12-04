@@ -93,17 +93,17 @@ def test_simulator_full_battery(simulator):
 
 def test_simulator_empty_battery(simulator):
     """Test that the simulator stops discharging when battery is empty."""
-    # Set initial battery level close to empty
-    simulator.state.battery_level = 6
+    # Set initial battery level at the Wallbox discharge floor
+    simulator.state.battery_level = 26
     
     # Set discharging current
     command = EvseCommandData(command=EvseCommand.SET_CURRENT, value=-10)
     simulator.send_command(command)
     
-    # Wait for battery to discharge to empty
+    # Wait for battery to discharge to the hardware floor
     time.sleep(1)
     
-    # Check that discharging stopped
+    # Check that discharging stopped at the 25% device floor
     state = simulator.get_state()
     assert state.evse_state == EvseState.PAUSED
-    assert state.battery_level <= 5  # Empty threshold is 5%
+    assert state.battery_level <= 25

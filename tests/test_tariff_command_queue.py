@@ -242,6 +242,8 @@ class TestTariffManagerCommandQueuePropagation:
         """Test TariffManager passes queue to OctopusGoTariff."""
         with patch('evse_controller.tariffs.manager.config') as mock_config:
             mock_config.STARTUP_STATE = 'OCTGO'
+            mock_config.STARTUP_MODE = 'SMART'
+            mock_config.SMART_TARIFF = 'OCTGO'
             from evse_controller.tariffs.manager import TariffManager
             manager = TariffManager(mock_command_queue)
             assert manager.current_tariff.command_queue is mock_command_queue
@@ -250,6 +252,8 @@ class TestTariffManagerCommandQueuePropagation:
         """Test TariffManager passes queue to OctopusFluxTariff."""
         with patch('evse_controller.tariffs.manager.config') as mock_config:
             mock_config.STARTUP_STATE = 'FLUX'
+            mock_config.STARTUP_MODE = 'SMART'
+            mock_config.SMART_TARIFF = 'FLUX'
             from evse_controller.tariffs.manager import TariffManager
             manager = TariffManager(mock_command_queue)
             assert manager.current_tariff.command_queue is mock_command_queue
@@ -258,6 +262,8 @@ class TestTariffManagerCommandQueuePropagation:
         """Test TariffManager passes queue to CosyOctopusTariff."""
         with patch('evse_controller.tariffs.manager.config') as mock_config:
             mock_config.STARTUP_STATE = 'COSY'
+            mock_config.STARTUP_MODE = 'SMART'
+            mock_config.SMART_TARIFF = 'COSY'
             from evse_controller.tariffs.manager import TariffManager
             manager = TariffManager(mock_command_queue)
             assert manager.current_tariff.command_queue is mock_command_queue
@@ -266,6 +272,8 @@ class TestTariffManagerCommandQueuePropagation:
         """Test TariffManager passes queue to IntelligentOctopusGoTariff."""
         with patch('evse_controller.tariffs.manager.config') as mock_config:
             mock_config.STARTUP_STATE = 'IOCTGO'
+            mock_config.STARTUP_MODE = 'SMART'
+            mock_config.SMART_TARIFF = 'IOCTGO'
             from evse_controller.tariffs.manager import TariffManager
             manager = TariffManager(mock_command_queue)
             assert manager.current_tariff.command_queue is mock_command_queue
@@ -274,6 +282,8 @@ class TestTariffManagerCommandQueuePropagation:
         """Test TariffManager passes queue to IOctGoWithAgileOutgoingTariff."""
         with patch('evse_controller.tariffs.manager.config') as mock_config:
             mock_config.STARTUP_STATE = 'IOCTGO_AGILEOUT'
+            mock_config.STARTUP_MODE = 'SMART'
+            mock_config.SMART_TARIFF = 'IOCTGO_AGILEOUT'
             from evse_controller.tariffs.manager import TariffManager
             manager = TariffManager(mock_command_queue)
             assert manager.current_tariff.command_queue is mock_command_queue
@@ -282,12 +292,38 @@ class TestTariffManagerCommandQueuePropagation:
         """Test TariffManager.set_tariff passes queue to new tariff."""
         with patch('evse_controller.tariffs.manager.config') as mock_config:
             mock_config.STARTUP_STATE = 'FLUX'
+            mock_config.STARTUP_MODE = 'SMART'
+            mock_config.SMART_TARIFF = 'FLUX'
             from evse_controller.tariffs.manager import TariffManager
             manager = TariffManager(mock_command_queue)
             
             # Switch to a different tariff
             manager.set_tariff('OCTGO')
             assert manager.current_tariff.command_queue is mock_command_queue
+
+    def test_manager_publishes_and_clears_the_report_price_source(
+        self, mock_command_queue, mock_wallbox
+    ):
+        from evse_controller.daily_report import daily_log
+        from evse_controller.tariffs.source import TariffSourceAdapter
+
+        with patch('evse_controller.tariffs.manager.config') as mock_config:
+            mock_config.STARTUP_STATE = 'OCTGO'
+            mock_config.STARTUP_MODE = 'SMART'
+            mock_config.SMART_TARIFF = 'OCTGO'
+            from evse_controller.tariffs.manager import TariffManager
+
+            manager = TariffManager(mock_command_queue)
+
+            source = daily_log.price_source
+            assert isinstance(source, TariffSourceAdapter)
+            assert source.tariff is manager.current_tariff
+
+            manager.set_tariff('COSY')
+            assert daily_log.price_source.tariff is manager.current_tariff
+
+            manager.stop_tariff()
+            assert daily_log.price_source is None
 
 
 class TestTariffManagerStatePersistence:

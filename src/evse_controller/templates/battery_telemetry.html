@@ -1,0 +1,366 @@
+{% extends "base.html" %}
+
+{% block head %}
+<title>Battery telemetry</title>
+<style>
+    body {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+        background: #f4f5f7;
+        color: #222;
+        margin: 0;
+        padding: 0;
+    }
+    .page {
+        max-width: 1500px;
+        margin: 0 auto;
+        padding: 24px 20px 60px;
+    }
+    h1 { margin: 0 0 6px; font-size: 26px; }
+    h2 { margin: 30px 0 8px; font-size: 19px; }
+    h3 { margin: 22px 0 8px; font-size: 16px; }
+    p { color: #555; line-height: 1.5; }
+    .nav-links {
+        margin: 14px 0 18px;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 14px;
+        align-items: center;
+    }
+    .nav-links a { color: #0b5cad; font-weight: 600; text-decoration: none; }
+    .nav-links a:hover { text-decoration: underline; }
+    .nav-links .spacer { flex: 1; }
+    .picker {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        align-items: center;
+        margin: 8px 0;
+    }
+    .picker .label {
+        color: #666;
+        font-size: 12px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: .04em;
+        margin-right: 4px;
+    }
+    .picker a, .picker span.current {
+        display: inline-block;
+        padding: 4px 9px;
+        border-radius: 4px;
+        background: #fff;
+        border: 1px solid #d9dde2;
+        color: #0b5cad;
+        text-decoration: none;
+        font-variant-numeric: tabular-nums;
+        font-size: 12px;
+    }
+    .picker span.current {
+        background: #0b5cad;
+        border-color: #0b5cad;
+        color: #fff;
+        font-weight: 700;
+    }
+    .cards {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+        margin: 18px 0 6px;
+    }
+    .card {
+        background: #fff;
+        border: 1px solid #d9dde2;
+        border-radius: 7px;
+        padding: 12px 14px;
+        min-width: 150px;
+        flex: 1 1 150px;
+    }
+    .card .label {
+        color: #666;
+        font-size: 12px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: .04em;
+    }
+    .card .value {
+        font-size: 21px;
+        font-weight: 700;
+        margin-top: 4px;
+        font-variant-numeric: tabular-nums;
+    }
+    .card .note { color: #666; font-size: 12px; margin-top: 3px; }
+    .table-wrap {
+        overflow: auto;
+        max-height: 640px;
+        border: 1px solid #d9dde2;
+        border-radius: 6px;
+        background: #fff;
+    }
+    table {
+        border-collapse: collapse;
+        width: 100%;
+        font-size: 12px;
+        font-variant-numeric: tabular-nums;
+    }
+    th, td {
+        border-bottom: 1px solid #e6e9ed;
+        padding: 5px 8px;
+        text-align: right;
+        white-space: nowrap;
+    }
+    th {
+        position: sticky;
+        top: 0;
+        z-index: 1;
+        background: #f0f3f6;
+        color: #333;
+        font-weight: 700;
+    }
+    th:first-child, td:first-child { text-align: left; }
+    tbody tr:hover { background: #f7fafc; }
+    .matrix td { min-width: 66px; }
+    .matrix td .sub {
+        color: #888;
+        font-size: 10px;
+        font-weight: 400;
+    }
+    .muted { color: #777; font-size: 12px; }
+    .empty {
+        background: #fff;
+        border: 1px dashed #c9ced5;
+        border-radius: 6px;
+        padding: 16px;
+        color: #666;
+    }
+    .legend { color: #666; font-size: 12px; margin: 6px 0 10px; }
+    .dir-charge { color: #1565c0; font-weight: 700; }
+    .dir-discharge { color: #b26a00; font-weight: 700; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="page">
+    <div class="page-header">
+        <h1>Battery telemetry</h1>
+        <p>
+            Passive measurements only. The page does not change charging or
+            discharging. It records the reported SoC, the DC energy flowing
+            into or out of the pack, and the commanded current setpoint so the
+            planner's linear SoC model can later be replaced with measured
+            values. Power is averaged over settled charge/discharge segments:
+            the first 30 seconds of every run are ignored.
+        </p>
+        <p class="muted">
+            A power cell is only shown once there is settled data for that
+            SoC and current pair. Each cell is a time-weighted average, not a
+            count of instant samples. There is currently no temperature sensor
+            in the controller, so thermal throttling must be inferred from an
+            unexplained fall in power at a familiar setpoint and SoC.
+        </p>
+    </div>
+
+    <div class="nav-links">
+        <a href="/">← Dashboard</a>
+        <a href="/reports/daily">Daily energy report</a>
+        <a href="/reports/plan">Plan vs actual</a>
+        <a href="/reports/backtest">DP backtest</a>
+        <a href="/reports/policy">DP policy</a>
+        <a href="/reports/data-quality">Data quality</a>
+        <span class="spacer"></span>
+    </div>
+
+    <div class="picker">
+        <span class="label">Window</span>
+        {% for choice in window_choices %}
+            {% if window_label == choice|string %}
+                <span class="current">{{ choice }} days</span>
+            {% else %}
+                <a href="/reports/battery-telemetry?days={{ choice }}">{{ choice }} days</a>
+            {% endif %}
+        {% endfor %}
+        {% if window_label == 'all' %}
+            <span class="current">all</span>
+        {% else %}
+            <a href="/reports/battery-telemetry?days=all">all</a>
+        {% endif %}
+        <span class="muted">{{ date_range }}</span>
+    </div>
+
+    <div class="cards">
+        <div class="card">
+            <div class="label">Days with data</div>
+            <div class="value">{{ days_available }}</div>
+            <div class="note">{{ date_range }}</div>
+        </div>
+        <div class="card">
+            <div class="label">Power segments</div>
+            <div class="value">{{ fmt_int(segment_count) }}</div>
+            <div class="note">settled, time-weighted</div>
+        </div>
+        <div class="card">
+            <div class="label">SoC transitions</div>
+            <div class="value">{{ fmt_int(transition_count) }}</div>
+            <div class="note">one record per observed SoC change</div>
+        </div>
+        <div class="card">
+            <div class="label">Latest power segment</div>
+            <div class="value" style="font-size:14px;">{{ latest_segment or '—' }}</div>
+            <div class="note">local time</div>
+        </div>
+        <div class="card">
+            <div class="label">SoC bins measured</div>
+            <div class="value">{{ charge_soc_count }} / {{ discharge_soc_count }}</div>
+            <div class="note">charge / discharge</div>
+        </div>
+    </div>
+
+    <h2>Energy per one-point SoC step</h2>
+    <p>
+        Each row is the measured DC energy to move one percentage point. For
+        charging, the row is the lower SoC; for discharging, it is the higher
+        SoC. The mean is over all accepted transitions, with the sample count
+        and standard deviation alongside. Short transitions, large SoC jumps
+        and intervals without meaningful DC power are excluded.
+    </p>
+    <p class="legend">
+        The reported SoC is not always continuous. A jump of 2–5 points is
+        accepted, and its measured energy is split evenly across the missing
+        one-point steps. A jump larger than 5 points is ignored because it is
+        more likely to be a BMS recalibration or a missed reading; the raw
+        transition is still stored for later analysis.
+    </p>
+    {% if charge_soc_count == 0 and discharge_soc_count == 0 %}
+        <div class="empty">
+            No SoC-step data yet. Leave the controller running through a few
+            charge and discharge cycles; the table fills in automatically.
+        </div>
+    {% else %}
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr>
+                    <th>SoC</th>
+                    <th>Charge to +1%</th>
+                    <th>Samples</th>
+                    <th>Charge SD</th>
+                    <th>Discharge to −1%</th>
+                    <th>Samples</th>
+                    <th>Discharge SD</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for row in soc_rows %}
+                <tr>
+                    <td>{{ row.soc }}%</td>
+                    <td>{{ fmt_wh(row.charge.mean) if row.charge else '—' }}</td>
+                    <td>{{ row.charge.samples if row.charge else '—' }}</td>
+                    <td>{{ fmt_wh(row.charge.stdev) if row.charge and row.charge.stdev is not none else '—' }}</td>
+                    <td>{{ fmt_wh(row.discharge.mean) if row.discharge else '—' }}</td>
+                    <td>{{ row.discharge.samples if row.discharge else '—' }}</td>
+                    <td>{{ fmt_wh(row.discharge.stdev) if row.discharge and row.discharge.stdev is not none else '—' }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+
+    {% for title, data, css in [
+        ('Charge power by SoC and current', charge_power, 'dir-charge'),
+        ('Discharge power by SoC and current', discharge_power, 'dir-discharge')
+    ] %}
+    <h2 class="{{ css }}">{{ title }}</h2>
+    <p class="legend">
+        Time-weighted mean absolute AC power in each SoC/current cell. A
+        current-setpoint or direction change starts a new run and another
+        30-second settling period; a SoC change starts a new row without
+        restarting that delay. Hover a cell for the segment count, settled
+        time, mean DC power, efficiency and watts per amp.
+    </p>
+    {% if data.rows %}
+    <div class="table-wrap">
+        <table class="matrix">
+            <thead>
+                <tr>
+                    <th>SoC</th>
+                    {% for current in data.currents %}
+                        <th>{{ current }} A</th>
+                    {% endfor %}
+                </tr>
+            </thead>
+            <tbody>
+                {% for row in data.rows %}
+                <tr>
+                    <th>{{ row.soc }}%</th>
+                    {% for cell in row.cells %}
+                        {% if cell %}
+                        <td title="{{ cell.ac_w.segments }} segments · {{ fmt_duration(cell.ac_w.duration_s) }} · DC {{ fmt_w(cell.dc_w.mean) }} · {{ fmt_pct(cell.efficiency.mean) }} · {{ fmt_wpa(cell.w_per_a.mean) }}">
+                            {{ fmt_w(cell.ac_w.mean) }}
+                            <div class="sub">{{ fmt_duration(cell.ac_w.duration_s) }}</div>
+                        </td>
+                        {% else %}
+                        <td>—</td>
+                        {% endif %}
+                    {% endfor %}
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+        <div class="empty">
+            No settled {{ 'charge' if css == 'dir-charge' else 'discharge' }} power segments yet.
+            The table fills in as the car runs at different currents and SoCs.
+        </div>
+    {% endif %}
+    {% endfor %}
+
+    <h2>Power by current setpoint</h2>
+    <p class="legend">
+        The same settled segments averaged across all SoC values. A healthy
+        charge or discharge current should settle near its usual W/A ratio; a
+        sustained drop at the same setpoint is the pattern to investigate for
+        thermal throttling or a vehicle limit.
+    </p>
+    {% if current_rows %}
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr>
+                    <th>Direction</th>
+                    <th>Setpoint</th>
+                    <th>Mean AC</th>
+                    <th>W/A</th>
+                    <th>Mean DC</th>
+                    <th>Efficiency</th>
+                    <th>Segments</th>
+                    <th>Settled time</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for row in current_rows %}
+                <tr>
+                    <td class="{{ 'dir-charge' if row.direction == 'Charge' else 'dir-discharge' }}">{{ row.direction }}</td>
+                    <td>{{ row.current_a }} A</td>
+                    <td>{{ fmt_w(row.ac_w.mean) }}</td>
+                    <td>{{ fmt_wpa(row.w_per_a.mean) }}</td>
+                    <td>{{ fmt_w(row.dc_w.mean) }}</td>
+                    <td>{{ fmt_pct(row.efficiency.mean) }}</td>
+                    <td>{{ fmt_int(row.ac_w.segments) }}</td>
+                    <td>{{ fmt_duration(row.ac_w.duration_s) }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+        <div class="empty">No current-setpoint segments yet.</div>
+    {% endif %}
+
+    <p class="muted">
+        Data is stored under <code>state/battery_telemetry/</code> as one
+        append-only JSONL file per local day. Power records are settled
+        segment averages; nothing is uploaded.
+    </p>
+</div>
+{% endblock %}

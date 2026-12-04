@@ -1,15 +1,16 @@
-"""Rolling house-load profile from the sparse per-slot power histograms.
+"""Rolling per-series load profile from sparse per-slot power histograms.
 
 The daily report writes one profile file per day under
 ``data/state/load_profile``.  Each file stores, for every half-hour slot and
 meter, a sparse time-weighted power histogram.  This module merges the recent
-files and produces the per-slot load estimates used by the export planner.
+files and produces the per-slot estimates used by the export planner and the
+load-profile reports.
 
-The profile is intentionally a persistence forecast: it says what the house
-has done at this time of day over the last few weeks, not what it will do
-tomorrow.  That is enough to stop the planner from assuming a flat 1.1% of
-SoC per slot, and it degrades to the old constants when there is not enough
-history.
+The profile is intentionally a persistence forecast: it says what a meter has
+done at this time of day over the last few weeks, not what it will do
+tomorrow.  It uses measured days only.  Missing days are not synthesised as
+zero or as a base-load prior: a short window simply means a less confident
+forecast, and the report exposes the number of measured days.
 """
 
 from __future__ import annotations
@@ -33,12 +34,20 @@ DEFAULT_MIN_COVERAGE_S = 600.0  # ten minutes of valid samples
 
 @dataclass(frozen=True)
 class SlotLoad:
-    """House-load estimate for one half-hour slot."""
+    """One half-hour distribution, or a merged forecast for it."""
 
     median_w: Optional[float]
     p90_w: Optional[float]
     days: int
     coverage_s: float
+    p10_w: Optional[float] = None
+    mean_w: Optional[float] = None
+    #: Sparse time-weighted samples as ``(watts, weight)``.  Condensed into a
+    #: small number of adjacent-bin groups when a slot contains many bins.
+    samples: tuple[tuple[float, float], ...] = ()
+    #: Retained for compatibility with older report payloads.  New profiles
+    #: use measured days only, so this is always 0.
+    prior_days: int = 0
 
     @property
     def available(self) -> bool:
@@ -59,11 +68,12 @@ class LoadProfile:
     ):
         self._dir_override = Path(directory) if directory else None
         self.window_days = max(1, int(window_days))
+        #: Confidence threshold for callers and reports.  Forecasts are built
+        #: from measured days only; ``min_days`` no longer synthesises days.
         self.min_days = max(1, int(min_days))
         self.min_coverage_s = max(0.0, float(min_coverage_s))
         self.bin_width_w = float(bin_width_w)
-        self._cached_day: Optional[date] = None
-        self._cached_profile: Optional[list[SlotLoad]] = None
+        self._cache: dict[tuple[date, str], list[SlotLoad]] = {}
 
     @property
     def directory(self) -> Path:
@@ -76,17 +86,21 @@ class LoadProfile:
         self.reset()
 
     def reset(self) -> None:
-        self._cached_day = None
-        self._cached_profile = None
+        self._cache.clear()
 
-    def for_date(self, day: date) -> list[SlotLoad]:
+    def for_date(
+        self, day: date, series: str = "house"
+    ) -> list[SlotLoad]:
         """Per-slot estimates for *day*, newest data first.
 
-        The cache is keyed by the requested day.  The planner calls this at
-        slot boundaries, so a day's worth of files is read at most once.
+        The cache is keyed by the requested day and series.  The planner calls
+        this at slot boundaries, so a day's worth of files is read at most
+        once.
         """
-        if self._cached_day == day and self._cached_profile is not None:
-            return self._cached_profile
+        key = (day, series)
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached
 
         merged: list[dict[int, float]] = [dict() for _ in range(SLOTS_PER_DAY)]
         days = [0] * SLOTS_PER_DAY
@@ -100,45 +114,160 @@ class LoadProfile:
             for index, slot in enumerate(data["slots"]):
                 if not slot.get("closed"):
                     continue
-                house_coverage = float(
-                    (slot.get("coverage_s") or {}).get("house", 0.0)
+                series_coverage = float(
+                    (slot.get("coverage_s") or {}).get(series, 0.0)
                 )
-                if house_coverage < self.min_coverage_s:
+                if series_coverage < self.min_coverage_s:
                     continue
-                house_bins = (slot.get("bins_s") or {}).get("house") or {}
-                if not house_bins:
+                series_bins = (slot.get("bins_s") or {}).get(series) or {}
+                if not series_bins:
                     continue
                 target = merged[index]
-                for bin_index, seconds in house_bins.items():
+                for bin_index, seconds in series_bins.items():
                     target[bin_index] = target.get(bin_index, 0.0) + seconds
                 days[index] += 1
-                coverage[index] += house_coverage
+                coverage[index] += series_coverage
 
         profile: list[SlotLoad] = []
         for index in range(SLOTS_PER_DAY):
-            if days[index] < self.min_days or not merged[index]:
-                profile.append(SlotLoad(None, None, days[index], coverage[index]))
+            if days[index] == 0 or not merged[index]:
+                profile.append(
+                    SlotLoad(None, None, days[index], coverage[index])
+                )
                 continue
-            median = self._percentile(merged[index], 0.50)
-            p90 = self._percentile(merged[index], 0.90)
+            # Only measured days contribute.  A short window is a confidence
+            # problem, not evidence that the missing days were zero.
             profile.append(
-                SlotLoad(
-                    median_w=median,
-                    p90_w=p90,
+                self._slot_load(
+                    merged[index],
                     days=days[index],
                     coverage_s=coverage[index],
                 )
             )
 
-        self._cached_day = day
-        self._cached_profile = profile
+        self._cache[key] = profile
         if any(item.available for item in profile):
             used = sum(1 for item in profile if item.available)
             debug(
                 f"LOAD_PROFILE: {used}/{SLOTS_PER_DAY} slots have a forecast "
-                f"from up to {self.window_days} day(s)"
+                f"for {series} from up to {self.window_days} day(s)"
             )
         return profile
+
+    def day_stats(
+        self, day: date, series: str = "house"
+    ) -> list[SlotLoad]:
+        """The actual distribution on *day* for every slot.
+
+        Unlike :meth:`for_date`, this is a single day and is not merged with
+        previous days, so it is the right input for a forecast-accuracy report.
+        """
+        data = self._read_day(day)
+        profile: list[SlotLoad] = []
+        for index in range(SLOTS_PER_DAY):
+            slot = data["slots"][index] if data is not None else {}
+            bins = (slot.get("bins_s") or {}).get(series) or {}
+            coverage = float(
+                (slot.get("coverage_s") or {}).get(series, 0.0)
+            )
+            if not bins:
+                profile.append(SlotLoad(None, None, 0, coverage))
+                continue
+            profile.append(
+                self._slot_load(bins, days=1, coverage_s=coverage)
+            )
+        return profile
+
+    def available_days(self) -> list[date]:
+        """Days with a profile file, newest first."""
+        days = []
+        try:
+            for path in self.directory.glob("*.json"):
+                try:
+                    days.append(date.fromisoformat(path.stem))
+                except ValueError:
+                    continue
+        except OSError:
+            return []
+        return sorted(set(days), reverse=True)
+
+    def _slot_load(
+        self,
+        bins: dict[int, float],
+        *,
+        days: int,
+        coverage_s: float,
+    ) -> SlotLoad:
+        return SlotLoad(
+            median_w=self._percentile(bins, 0.50),
+            p90_w=self._percentile(bins, 0.90),
+            days=days,
+            coverage_s=coverage_s,
+            p10_w=self._percentile(bins, 0.10),
+            mean_w=self._mean(bins),
+            samples=self._samples(bins),
+        )
+
+    def _samples(
+        self, bins: dict[int, float]
+    ) -> tuple[tuple[float, float], ...]:
+        """Time-weighted load samples for expected-cost planning.
+
+        The histograms are already a time distribution.  Keeping the bins as
+        samples preserves their relative weights exactly; a slot with more
+        than 24 bins is grouped into adjacent time-balanced buckets so the
+        history and the planner stay compact.
+        """
+        items = [
+            (index, seconds)
+            for index, seconds in sorted(bins.items())
+            if seconds > 0
+        ]
+        total = sum(seconds for _, seconds in items)
+        if total <= 0:
+            return ()
+
+        max_samples = 24
+        if len(items) <= max_samples:
+            return tuple(
+                ((index + 0.5) * self.bin_width_w, seconds / total)
+                for index, seconds in items
+            )
+
+        target = total / max_samples
+        samples: list[tuple[float, float]] = []
+        group_seconds = 0.0
+        group_weighted_w = 0.0
+        for index, seconds in items:
+            group_seconds += seconds
+            group_weighted_w += (index + 0.5) * self.bin_width_w * seconds
+            if (
+                group_seconds >= target
+                and len(samples) < max_samples - 1
+            ):
+                samples.append(
+                    (group_weighted_w / group_seconds, group_seconds / total)
+                )
+                group_seconds = 0.0
+                group_weighted_w = 0.0
+        if group_seconds > 0:
+            samples.append(
+                (group_weighted_w / group_seconds, group_seconds / total)
+            )
+        return tuple(samples)
+
+    def _mean(self, bins: dict[int, float]) -> float:
+        total = sum(value for value in bins.values() if value > 0)
+        if total <= 0:
+            return 0.0
+        return (
+            sum(
+                (bin_index + 0.5) * self.bin_width_w * seconds
+                for bin_index, seconds in bins.items()
+                if seconds > 0
+            )
+            / total
+        )
 
     def _read_day(self, day: date) -> Optional[dict]:
         path = self.directory / f"{day.isoformat()}.json"

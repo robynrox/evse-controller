@@ -8,6 +8,8 @@ from evse_controller.drivers.evse.async_interface import (
 )
 from evse_controller.utils.logging_config import debug, info, warning, error
 from evse_controller.event_bus import EventBus, EventType
+from evse_controller.poll_health import PollHealth
+from evse_controller.drivers.evse.hardware_limits import HardwareLimits
 
 class SimulatedWallboxThread(threading.Thread, EvseThreadInterface):
     """
@@ -91,12 +93,28 @@ class SimulatedWallboxThread(threading.Thread, EvseThreadInterface):
         self.ac_voltage = kwargs.get('ac_voltage', 240)  # 240V AC
         self.dc_voltage = kwargs.get('dc_voltage', 350)  # 350V DC (typical EV battery)
 
-        # Full/empty thresholds (similar to real Wallbox)
-        self.full_threshold = 97  # Consider battery full at 97%
-        self.empty_threshold = 5  # Consider battery empty at 5%
+        # Full/empty thresholds (similar to real Wallbox).  The empty value
+        # is the device discharge floor, not the invalid-SoC sensor floor.
+        self._hardware_limits = HardwareLimits(
+            min_discharge_soc_percent=25.0,
+            max_charge_soc_percent=97.0,
+            valid_soc_floor_percent=5.0,
+            max_charge_current_a=32.0,
+            max_discharge_current_a=32.0,
+            max_charge_power_w=7200.0,
+            max_discharge_power_w=7200.0,
+            source="simulator",
+        )
+        self.full_threshold = (
+            self._hardware_limits.max_charge_soc_percent
+        )
+        self.empty_threshold = (
+            self._hardware_limits.min_discharge_soc_percent
+        )
 
         # Command queue
         self.command_queue = queue.Queue()
+        self.poll_health = PollHealth()
 
         # Thread control
         self.running = False
@@ -133,6 +151,7 @@ class SimulatedWallboxThread(threading.Thread, EvseThreadInterface):
 
                 # Update state timestamp
                 self.state.last_update = now
+                self.poll_health.record(True)
 
                 # Log state periodically (every simulated minute)
                 if int(now) % 60 == 0:
@@ -147,6 +166,7 @@ class SimulatedWallboxThread(threading.Thread, EvseThreadInterface):
                     time.sleep(sleep_time)
 
             except Exception as e:
+                self.poll_health.record(False)
                 error(f"SIMULATOR: Error in simulation loop: {e}")
                 time.sleep(1)  # Sleep longer on error
 
@@ -345,6 +365,9 @@ class SimulatedWallboxThread(threading.Thread, EvseThreadInterface):
         elapsed = time.time() - self.last_current_change
         remaining = max(0, self.current_change_interval - elapsed)
         return remaining
+
+    def hardware_limits(self) -> HardwareLimits:
+        return self._hardware_limits
 
     def is_full(self) -> bool:
         """Check if the battery is effectively at maximum charge."""

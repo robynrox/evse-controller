@@ -16,6 +16,35 @@
         border-radius: 4px;
     }
 
+    .day-picker {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 10px;
+        margin-top: 18px;
+        font-weight: 600;
+    }
+
+    .day-picker a {
+        padding: 6px 12px;
+        border: 1px solid #b8c0c8;
+        border-radius: 4px;
+        background: #fff;
+        color: #0b5cad;
+        text-decoration: none;
+    }
+
+    .day-picker a.current {
+        background: #0b5cad;
+        border-color: #0b5cad;
+        color: #fff;
+    }
+
+    .day-picker .day-date {
+        color: #666;
+        font-weight: 400;
+    }
+
     .scheduled-events {
         margin-top: 20px;
         padding: 20px;
@@ -60,6 +89,59 @@
         font-size: 12px;
         color: #666;
         margin-top: 2px;
+    }
+
+    .away-energy {
+        margin: 0 0 16px;
+        padding: 14px;
+        background: #fff;
+        border: 1px solid #d8dde3;
+        border-radius: 4px;
+    }
+
+    .away-energy h3 {
+        margin: 0 0 6px;
+        font-size: 15px;
+    }
+
+    .away-energy p {
+        margin: 0 0 10px;
+        color: #555;
+        font-size: 13px;
+    }
+
+    .away-fields {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+        align-items: flex-end;
+    }
+
+    .away-fields > div {
+        flex: 1 1 180px;
+    }
+
+    .away-fields label {
+        display: block;
+        font-size: 13px;
+        font-weight: 600;
+        margin-bottom: 4px;
+    }
+
+    .away-fields input {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 7px 8px;
+        border: 1px solid #b8c0c8;
+        border-radius: 4px;
+    }
+
+    .away-estimate {
+        flex: 2 1 240px;
+        font-size: 13px;
+        color: #1f5b2a;
+        font-weight: 600;
+        padding-bottom: 8px;
     }
 
     /* Rate strip: all 48 half-hour cells, wrapped into rows that fit the
@@ -156,6 +238,10 @@
         background: #6b7280;
     }
 
+    .cell.session-control::before {
+        background: #7c3aed;
+    }
+
     .cell.selected {
         background: #28a745 !important;
     }
@@ -238,6 +324,10 @@
         background: #6b7280;
     }
 
+    .legend .swatch-control::before {
+        background: #7c3aed;
+    }
+
     .legend .swatch-selected::before {
         background: #28a745;
     }
@@ -302,6 +392,18 @@
         background: #6b7280;
     }
 
+    .badge-home_only,
+    .badge-bidirectional,
+    .badge-solar_only,
+    .badge-pause,
+    .badge-ocpp {
+        background: #7c3aed;
+    }
+
+    .badge-auto {
+        background: #0f766e;
+    }
+
     .muted {
         color: #666;
         font-size: 12px;
@@ -352,6 +454,15 @@
     tariff is active; a manual command still takes priority.
 </p>
 
+<div class="day-picker">
+    <span>Day:</span>
+    <a class="{% if selected_day == today %}current{% endif %}"
+       href="/sessions?day=today">Today</a>
+    <a class="{% if selected_day == tomorrow %}current{% endif %}"
+       href="/sessions?day=tomorrow">Tomorrow</a>
+    <span class="day-date">{{ selected_day.strftime('%A %d %b') }}</span>
+</div>
+
 <div class="session-form">
     <h2>Select a window</h2>
 
@@ -359,7 +470,7 @@
         <label class="kind-option checked">
             <input type="radio" name="kind" value="{{ free_kind }}" checked>
             <span>
-                <span class="kind-title">Free Energy Session</span>
+                <span class="kind-title">{{ labels[free_kind] }}</span>
                 <span class="kind-detail">
                     Import costs 0p for the window, so the pack is bulk charged
                     up to its charge cap. The energy is booked at 0p.
@@ -369,7 +480,7 @@
         <label class="kind-option">
             <input type="radio" name="kind" value="{{ grid_kind }}">
             <span>
-                <span class="kind-title">Save Energy Session</span>
+                <span class="kind-title">{{ labels[grid_kind] }}</span>
                 <span class="kind-detail">
                     Your supplier has asked for grid support, so the pack
                     exports at maximum for the window, above the battery
@@ -380,7 +491,7 @@
         <label class="kind-option">
             <input type="radio" name="kind" value="{{ away_kind }}">
             <span>
-                <span class="kind-title">EV Away</span>
+                <span class="kind-title">{{ labels[away_kind] }}</span>
                 <span class="kind-detail">
                     The EV is expected to be disconnected. These slots are left
                     out of the 23:30 SoC projection and export plan, but the
@@ -388,12 +499,57 @@
                 </span>
             </span>
         </label>
+        {% for entry in control_kinds %}
+        <label class="kind-option">
+            <input type="radio" name="kind" value="{{ entry.kind }}">
+            <span>
+                <span class="kind-title">{{ entry.title }}</span>
+                <span class="kind-detail">{{ entry.detail }}</span>
+            </span>
+        </label>
+        {% endfor %}
+    </div>
+
+    <div id="away-energy" class="away-energy" hidden
+         data-miles-per-kwh="{{ ev_miles_per_kwh }}"
+         data-margin-percent="{{ ev_away_margin_percent }}"
+         data-capacity-kwh="{{ soc_capacity_kwh }}">
+        <h3>EV Away energy estimate (optional)</h3>
+        <p>
+            Without a distance or energy figure the plan assumes the pack SoC
+            is unchanged while the EV is away. Add expected miles, or a direct
+            kWh figure if you know it better.
+        </p>
+        <div class="away-fields">
+            <div>
+                <label for="away_miles">Expected miles</label>
+                <input type="number" id="away_miles" min="0.1" step="0.1"
+                       placeholder="e.g. 120">
+            </div>
+            <div>
+                <label for="away_kwh">Or expected energy (kWh)</label>
+                <input type="number" id="away_kwh" min="0.1" step="0.1"
+                       placeholder="overrides miles">
+            </div>
+            <div id="away-estimate" class="away-estimate">
+                Enter a distance to see the estimated SoC loss.
+            </div>
+        </div>
+        <p>
+            <small>
+                Using {{ '%.1f'|format(ev_miles_per_kwh) }} miles/kWh and a
+                {{ '%.0f'|format(ev_away_margin_percent) }}% safety margin for
+                climate control and other unknowns. This is an estimate; the
+                measured SoC on reconnect is recorded for later learning.
+            </small>
+        </p>
     </div>
 
     <div class="strip-wrap">
-        <div id="strip" class="strip">
+        <div id="strip" class="strip"
+             data-day="{{ selected_day.isoformat() }}">
             {% for slot in slots %}
-            <div class="cell{% if slot.slot % 2 == 0 %} hour-start{% endif %}{% if slot.slot in free_slots %} session-free{% endif %}{% if slot.slot in grid_slots %} session-grid{% endif %}{% if slot.slot in away_slots %} session-away{% endif %}{% if slot.slot == now_slot %} now{% endif %}"
+            <div class="cell{% if slot.slot % 2 == 0 %} hour-start{% endif %}{% if slot.slot in free_slots %} session-free{% endif %}{% if slot.slot in grid_slots %} session-grid{% endif %}{% if slot.slot in away_slots %} session-away{% endif %}{% if slot.slot in control_slots %} session-control{% endif %}{% if slot.slot == now_slot %} now{% endif %}"
                  data-slot="{{ slot.slot }}"
                  style="background: {{ slot.colour }}"
                  title="{{ slot.time }}{% if slot.rate is not none %} · {{ '%.1f'|format(slot.rate) }}p export{% endif %}">
@@ -419,9 +575,10 @@
     <div id="error" class="error" hidden></div>
 
     <div class="legend">
-        <span class="swatch-free">Free Energy Session</span>
-        <span class="swatch-grid">Save Energy Session</span>
-        <span class="swatch-away">EV Away</span>
+        <span class="swatch-free">{{ labels[free_kind] }}</span>
+        <span class="swatch-grid">{{ labels[grid_kind] }}</span>
+        <span class="swatch-away">{{ labels[away_kind] }}</span>
+        <span class="swatch-control">Control session</span>
         <span class="swatch-selected">Selected</span>
         <span class="swatch-now">Now</span>
     </div>
@@ -437,11 +594,19 @@
             data-enabled="{{ 'true' if session.enabled else 'false' }}">
             <div class="session-main">
                 <span class="badge badge-{{ session.kind }}">{{ session.label }}</span>
+                {% if session.auto %}<span class="badge badge-auto">Auto</span>{% endif %}
                 <strong>{{ session.start.strftime('%a %d %b %H:%M') }}–{{ session.end.strftime('%H:%M') }}</strong>
                 <span class="muted">
                     {{ ((session.end - session.start).total_seconds() // 1800)|int }}
                     slot{{ '' if (session.end - session.start).total_seconds() == 1800 else 's' }}
                 </span>
+                {% if session.energy_kwh is not none %}
+                <span class="muted">
+                    ≈ {{ '%.1f'|format(session.planned_energy_kwh) }} kWh planned
+                    {%- if session.miles is not none %} · {{ '%.0f'|format(session.miles) }} mi{% endif %}
+                    · ≈ {{ '%.0f'|format(session.soc_loss_percent(soc_capacity_kwh)) }}% SoC
+                </span>
+                {% endif %}
                 {% if not session.enabled %}
                 <span class="muted">(disabled)</span>
                 {% endif %}
@@ -468,11 +633,82 @@
 <script>
 (function () {
     const strip = document.getElementById('strip');
+    const day = strip.dataset.day;
     const cells = Array.from(strip.querySelectorAll('.cell'));
     const readout = document.getElementById('selection');
     const errorBox = document.getElementById('error');
     const addButton = document.getElementById('add');
     const clearButton = document.getElementById('clear');
+    const awayPanel = document.getElementById('away-energy');
+    const awayMiles = document.getElementById('away_miles');
+    const awayKwh = document.getElementById('away_kwh');
+    const awayEstimate = document.getElementById('away-estimate');
+    const awayKind = {{ away_kind|tojson }};
+
+    function selectedKind() {
+        const checked = document.querySelector(
+            'input[name="kind"]:checked'
+        );
+        return checked ? checked.value : '';
+    }
+
+    function optionalPositive(input) {
+        const text = input.value.trim();
+        if (text === '') {
+            return null;
+        }
+        const value = Number(text);
+        return Number.isFinite(value) && value > 0 ? value : NaN;
+    }
+
+    function updateAwayEstimate() {
+        if (!awayEstimate) {
+            return;
+        }
+        const miles = optionalPositive(awayMiles);
+        const kwh = optionalPositive(awayKwh);
+        if (Number.isNaN(miles) || Number.isNaN(kwh)) {
+            awayEstimate.textContent =
+                'Enter a positive number, or leave the field blank.';
+            return;
+        }
+        const rate = Number(awayPanel.dataset.milesPerKwh);
+        const margin = Number(awayPanel.dataset.marginPercent);
+        const capacity = Number(awayPanel.dataset.capacityKwh);
+        let raw = kwh;
+        if (raw === null && miles !== null && rate > 0) {
+            raw = miles / rate;
+        }
+        if (raw === null) {
+            awayEstimate.textContent =
+                'Enter a distance to see the estimated SoC loss.';
+            return;
+        }
+        const planned = raw * (1 + margin / 100);
+        const soc = Math.min(100, planned / capacity * 100);
+        let text = '≈ ' + planned.toFixed(1) + ' kWh planned · ≈ ' +
+            soc.toFixed(0) + '% SoC';
+        if (kwh !== null && miles !== null) {
+            text += ' · direct kWh used';
+        }
+        awayEstimate.textContent = text;
+    }
+
+    function updateAwayPanel() {
+        if (!awayPanel) {
+            return;
+        }
+        awayPanel.hidden = selectedKind() !== awayKind;
+        if (!awayPanel.hidden) {
+            updateAwayEstimate();
+        }
+    }
+
+    [awayMiles, awayKwh].forEach(function (input) {
+        if (input) {
+            input.addEventListener('input', updateAwayEstimate);
+        }
+    });
 
     let anchor = null;
     let focus = null;
@@ -604,6 +840,7 @@
                 const choice = label.querySelector('input[name="kind"]');
                 label.classList.toggle('checked', choice && choice.checked);
             });
+            updateAwayPanel();
         });
     });
 
@@ -628,15 +865,35 @@
             showError('Select one or more half-hour slots first.');
             return;
         }
+        const kind = selectedKind();
+        const payload = {
+            kind: kind,
+            day: day,
+            start_slot: range[0],
+            end_slot: range[1] + 1
+        };
+        if (kind === awayKind) {
+            const miles = optionalPositive(awayMiles);
+            const kwh = optionalPositive(awayKwh);
+            if (Number.isNaN(miles) || Number.isNaN(kwh)) {
+                showError(
+                    'Enter a positive distance or energy, or leave both blank.'
+                );
+                return;
+            }
+            if (miles !== null) {
+                payload.miles = miles;
+            }
+            if (kwh !== null) {
+                payload.energy_kwh = kwh;
+            }
+        }
         clearError();
         addButton.disabled = true;
         try {
-            await post('/api/sessions', {
-                kind: document.querySelector('input[name="kind"]:checked').value,
-                start_slot: range[0],
-                end_slot: range[1] + 1
-            });
-            window.location.reload();
+            await post('/api/sessions', payload);
+            window.location.href = '/sessions?day=' +
+                encodeURIComponent(day);
         } catch (error) {
             showError(error.message);
             addButton.disabled = false;
@@ -690,6 +947,7 @@
     }
 
     paint();
+    updateAwayPanel();
 })();
 </script>
 {% endblock %}

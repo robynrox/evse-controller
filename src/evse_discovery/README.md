@@ -2,6 +2,10 @@
 
 A proof of concept tool for discovering Wallbox and Shelly devices on your local network.
 
+The running controller already has a **Find devices on your network** card on
+the config page, which is the easiest path. This standalone tool is for older
+setups or for scanning before the controller is installed.
+
 ## Features
 
 - Automatic discovery of Wallbox Quasar devices
@@ -12,10 +16,11 @@ A proof of concept tool for discovering Wallbox and Shelly devices on your local
 
 ## Installation
 
+This tool is included in the main repository under `src/evse_discovery`. From
+the repository root:
+
 ```bash
-# Clone the repository
-git clone https://github.com/robynrox/evse-discovery.git
-cd evse-discovery
+cd src/evse_discovery
 
 # Install dependencies using Poetry
 # (https://python-poetry.org/docs/#installation)
@@ -29,7 +34,7 @@ pointer to the install instructions if it is missing.
 
 ```bash
 # Start the discovery process
-python -m evse_discovery
+poetry run python -m evse_discovery
 ```
 
 The tool will scan your local network and provide a summary of discovered devices. Use the hostnames from the summary in your configuration files when possible, as they're more stable than IP addresses in DHCP environments.

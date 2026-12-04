@@ -2,14 +2,29 @@ from enum import Enum
 from datetime import datetime
 import math
 import time
-from evse_controller.drivers.evse.async_interface import EvseState, EvseThreadInterface, EvseCommand, EvseCommandData
+from evse_controller.drivers.evse.async_interface import (
+    DISCONNECTED_STATES,
+    EvseState,
+    EvseThreadInterface,
+    EvseCommand,
+    EvseCommandData,
+)
 from evse_controller.drivers.PowerMonitorInterface import PowerMonitorObserver, PowerMonitorPollingThread
 from evse_controller.drivers.Power import Power
 from evse_controller.drivers.evse.SimpleEvseModel import SimpleEvseModel
+from evse_controller.drivers.evse.hardware_limits import (
+    HardwareLimits,
+    get_hardware_limits,
+    set_hardware_limits,
+    subscribe_limits,
+)
 from evse_controller.utils.logging_config import debug, info, warning, error
 from evse_controller.utils.config import config
+from evse_controller.device_address import DeviceAddress, FallbackThrottle, verify_identity
 from evse_controller.drivers.Shelly import PowerMonitorShelly
 from evse_controller.utils.config import config
+from evse_controller.history_store import HistoryStore
+from evse_controller.battery_telemetry import BatteryTelemetryRecorder
 from evse_controller.drivers.evse.wallbox.wallbox_api_with_ocpp import WallboxAPIWithOCPP
 from evse_controller.event_bus import EventBus, EventType
             
@@ -20,6 +35,8 @@ except ImportError:
     pass
 
 from collections import deque
+from typing import Optional
+import gzip
 import json
 import threading
 
@@ -95,14 +112,26 @@ class EvseController(PowerMonitorObserver):
         """
         # Add MAX_HISTORY_POINTS constant
         self.MAX_HISTORY_POINTS = 300
+        self.history_store = HistoryStore()
+        self._address_save_lock = threading.Lock()
+        # Set before the power-monitor threads start: they call update() and
+        # calculateTargetCurrent() immediately, and an unset flag there raises
+        # an AttributeError that kills the first sample.
+        self._use_new_current_calculation = False
 
         # Initialize power monitors
         # Initialize primary Shelly
-        self.pmon = PowerMonitorShelly(lambda: config.SHELLY_PRIMARY_URL)
+        self.pmon = PowerMonitorShelly(
+            lambda: config.SHELLY_PRIMARY_URL,
+            fallback=self._make_shelly_fallback("primary"),
+        )
         debug(f"Initializing primary Shelly with URL: {config.SHELLY_PRIMARY_URL}")
 
         # Initialize secondary Shelly
-        self.pmon2 = PowerMonitorShelly(lambda: config.SHELLY_SECONDARY_URL)
+        self.pmon2 = PowerMonitorShelly(
+            lambda: config.SHELLY_SECONDARY_URL,
+            fallback=self._make_shelly_fallback("secondary"),
+        )
         debug(f"Initializing secondary Shelly with URL: {config.SHELLY_SECONDARY_URL}")
 
         # Initialize power tracking attributes
@@ -115,6 +144,38 @@ class EvseController(PowerMonitorObserver):
         except Exception as e:
             error(f"Failed to initialize Wallbox: {e}")
             raise
+
+        # Passive calibration data for the planner's battery model.  This
+        # never changes a control decision; failures are contained inside the
+        # recorder and leave the charger running normally.
+        self.battery_telemetry = BatteryTelemetryRecorder()
+
+        # Publish the device's capability envelope before the power-monitor
+        # threads (and therefore the control path) start using it.  The tariff
+        # is built before this controller, so refresh it with the real limits.
+        try:
+            set_hardware_limits(self.evse.hardware_limits())
+        except Exception as exc:
+            warning(f"Could not read hardware limits: {exc}")
+
+        def _apply_limits_to_tariff(_limits=None):
+            refresh_limits = getattr(
+                tariffManager, "refresh_hardware_limits", None
+            )
+            if callable(refresh_limits):
+                try:
+                    refresh_limits()
+                except Exception as exc:
+                    warning(
+                        "Could not apply hardware limits to the tariff: "
+                        f"{exc}"
+                    )
+
+        # The Wallbox reads its capability registers on the first successful
+        # poll, after this constructor.  Subscribe so the planner picks up the
+        # real current/power ceilings as soon as they are known.
+        subscribe_limits(_apply_limits_to_tariff)
+        _apply_limits_to_tariff()
 
         self.MIN_CURRENT = 3
         self.evseCurrent = 0
@@ -187,6 +248,10 @@ class EvseController(PowerMonitorObserver):
         self._update_channel_metadata()
         self.tariffManager = tariffManager
         self.history_file = config.HISTORY_FILE
+        self.history_graph_file = self.history_file.with_name(
+            "history_graph.json.gz"
+        )
+        self._load_graph_history()
         self._load_history()
         self.state_file = config.EVSE_STATE_FILE
         self._load_persistent_state()
@@ -236,7 +301,7 @@ class EvseController(PowerMonitorObserver):
             bool: True if using new method with configurable parameters, 
                   False if using traditional power range method
         """
-        return self._use_new_current_calculation
+        return getattr(self, "_use_new_current_calculation", False)
 
     @use_new_current_calculation.setter
     def use_new_current_calculation(self, value: bool) -> None:
@@ -411,6 +476,15 @@ class EvseController(PowerMonitorObserver):
                     "channel_metadata": {}
                 }
 
+                # Seed the multi-resolution store from the saved short history.
+                store = getattr(self, "history_store", None)
+                if store is not None:
+                    for entry in self.history["entries"]:
+                        timestamp = entry.get("timestamp")
+                        channels = entry.get("channels")
+                        if timestamp is not None and isinstance(channels, dict):
+                            store.record(timestamp, channels)
+
                 # Update the metadata (will be overwritten anyway)
                 self._update_channel_metadata()
 
@@ -423,6 +497,41 @@ class EvseController(PowerMonitorObserver):
                     "channel_metadata": {}
                 }
                 self._update_channel_metadata()
+
+    def _save_graph_history(self):
+        """Persist the multi-resolution graph history on shutdown."""
+        store = getattr(self, "history_store", None)
+        path = getattr(self, "history_graph_file", None)
+        if store is None or path is None:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_name(path.name + ".tmp")
+            with gzip.open(temporary, "wt", encoding="utf-8") as handle:
+                json.dump(
+                    store.snapshot(),
+                    handle,
+                    default=str,
+                    separators=(",", ":"),
+                )
+            temporary.replace(path)
+            debug("Graph history saved successfully")
+        except Exception as e:
+            error(f"Failed to save graph history: {e}")
+
+    def _load_graph_history(self):
+        """Restore the multi-resolution graph history after a restart."""
+        store = getattr(self, "history_store", None)
+        path = getattr(self, "history_graph_file", None)
+        if store is None or path is None or not path.exists():
+            return
+        try:
+            with gzip.open(path, "rt", encoding="utf-8") as handle:
+                snapshot = json.load(handle)
+            store.restore(snapshot)
+            info("Graph history loaded successfully")
+        except Exception as e:
+            warning(f"Failed to load graph history: {e}")
 
     def setHysteresisWindow(self, window):
         """
@@ -746,6 +855,81 @@ class EvseController(PowerMonitorObserver):
 
         return log_msg, log_state
 
+    def get_transition_status(self):
+        """The most recent OCPP/restart transition and its age.
+
+        This is separate from the Wallbox State label: the state row may have
+        returned to Disconnected or another valid state while the user still
+        wants to see how long the last transition has been running.
+        """
+        candidates = []
+
+        restart = getattr(self.evse, "last_transition_status", None)
+        if callable(restart):
+            try:
+                status = restart()
+            except Exception as exc:
+                debug(f"Could not read Wallbox transition history: {exc}")
+                status = None
+            if status:
+                candidates.append(status)
+
+        try:
+            from evse_controller.drivers.evse.ocpp_manager import ocpp_manager
+
+            status = ocpp_manager.last_transition_status()
+        except Exception as exc:
+            debug(f"Could not read OCPP transition history: {exc}")
+            status = None
+        if status:
+            candidates.append(status)
+
+        if not candidates:
+            return None
+        latest = max(
+            candidates, key=lambda item: item.get("started_at", 0.0)
+        )
+        return {
+            "label": latest.get("label") or "Transition",
+            "started_at": latest.get("started_at"),
+            "elapsed_seconds": round(
+                float(latest.get("elapsed_seconds", 0.0)), 1
+            ),
+            "active": bool(latest.get("active")),
+            "source": latest.get("source", ""),
+        }
+
+    def get_wallbox_state_label(self) -> str:
+        """The Wallbox State row, with timed switch/reboot labels.
+
+        A reset takes priority because it explains why the charger is
+        unreachable.  An OCPP switch otherwise masks DISCONNECTED/ERROR for
+        the minute or so the charger needs to apply it.
+        """
+        restart = getattr(self.evse, "restart_status", None)
+        if callable(restart):
+            try:
+                status = restart()
+            except Exception as exc:
+                debug(f"Could not read Wallbox restart status: {exc}")
+                status = None
+            if status is not None:
+                label, elapsed = status
+                return f"{label} ({max(0, int(elapsed))}s)"
+
+        try:
+            from evse_controller.drivers.evse.ocpp_manager import ocpp_manager
+
+            status = ocpp_manager.transition_status()
+        except Exception as exc:
+            debug(f"Could not read OCPP transition status: {exc}")
+            status = None
+        if status is not None:
+            label, elapsed = status
+            return f"{label} ({max(0, int(elapsed))}s)"
+
+        return self.chargerState.name if self.chargerState else "UNKNOWN"
+
     def _build_measurements_data(self, power, evse_power=0, desired_evse_current=0, primary_power=None, secondary_power=None):
         """
         Build a structured data object with power values from all channels.
@@ -765,9 +949,17 @@ class EvseController(PowerMonitorObserver):
         grid_channel = config.SHELLY_GRID_CHANNEL
 
         # Use instantaneous values if available
-        if grid_device == "primary" and primary_power is not None:
+        if (
+            grid_device == "primary"
+            and primary_power is not None
+            and self._device_configured("primary")
+        ):
             grid_power = round(primary_power.ch1Watts if grid_channel == 1 else primary_power.ch2Watts)
-        elif grid_device == "secondary" and secondary_power is not None:
+        elif (
+            grid_device == "secondary"
+            and secondary_power is not None
+            and self._device_configured("secondary")
+        ):
             grid_power = round(secondary_power.ch1Watts if grid_channel == 1 else secondary_power.ch2Watts)
         else:
             # Fallback
@@ -781,9 +973,17 @@ class EvseController(PowerMonitorObserver):
             evse_channel = config.SHELLY_EVSE_CHANNEL
 
             # Use instantaneous values if available
-            if evse_device == "primary" and primary_power is not None:
+            if (
+                evse_device == "primary"
+                and primary_power is not None
+                and self._device_configured("primary")
+            ):
                 evse_power_value = round(primary_power.ch1Watts if evse_channel == 1 else primary_power.ch2Watts)
-            elif evse_device == "secondary" and secondary_power is not None:
+            elif (
+                evse_device == "secondary"
+                and secondary_power is not None
+                and self._device_configured("secondary")
+            ):
                 evse_power_value = round(secondary_power.ch1Watts if evse_channel == 1 else secondary_power.ch2Watts)
             else:
                 # Fallback
@@ -798,6 +998,8 @@ class EvseController(PowerMonitorObserver):
 
         # Process all channels
         for device in ["primary", "secondary"]:
+            if not self._device_configured(device):
+                continue
             device_power = primary_power if device == "primary" else secondary_power
 
             for ch_num in [1, 2]:
@@ -845,7 +1047,7 @@ class EvseController(PowerMonitorObserver):
             "evse_current": self.evseCurrent,
             "target_current": desired_evse_current,
             "soc": round(power.soc) if power.soc is not None else -1,
-            "charger_state": self.chargerState.name if self.chargerState else "UNKNOWN"
+            "charger_state": self.get_wallbox_state_label()
         }
 
         # Add EVSE power separately if configured
@@ -883,9 +1085,99 @@ class EvseController(PowerMonitorObserver):
         return channel_name.lower().replace(' ', '_')
 
     @staticmethod
+    def _device_configured(device: str) -> bool:
+        """True when a Shelly device has a configured address."""
+        if device == "primary":
+            if not hasattr(config, "SHELLY_PRIMARY_URL"):
+                return True
+            url = config.SHELLY_PRIMARY_URL
+        elif device == "secondary":
+            if not hasattr(config, "SHELLY_SECONDARY_URL"):
+                return True
+            url = config.SHELLY_SECONDARY_URL
+        else:
+            return False
+        return bool(str(url or "").strip())
+
+    @staticmethod
     def _channel_watts(power: Power, channel) -> float:
         """Read the configured channel from a Shelly reading."""
         return power.ch1Watts if channel == 1 else power.ch2Watts
+
+    def _shelly_address(self, slot: str) -> DeviceAddress:
+        if slot == "primary":
+            return DeviceAddress(
+                "shelly",
+                ip=config.SHELLY_PRIMARY_IP,
+                hostname=config.SHELLY_PRIMARY_HOSTNAME,
+                identity=config.SHELLY_PRIMARY_IDENTITY,
+                prefer_ip=config.SHELLY_PRIMARY_PREFER_IP,
+            )
+        return DeviceAddress(
+            "shelly",
+            ip=config.SHELLY_SECONDARY_IP,
+            hostname=config.SHELLY_SECONDARY_HOSTNAME,
+            identity=config.SHELLY_SECONDARY_IDENTITY,
+            prefer_ip=config.SHELLY_SECONDARY_PREFER_IP,
+        )
+
+    def _make_shelly_fallback(self, slot: str):
+        """Build the verified hostname fallback used by a Shelly poller."""
+
+        def fallback():
+            import requests
+
+            address = self._shelly_address(slot)
+            if not address.hostname:
+                return None
+            for candidate in address.fallback_candidates():
+                if candidate == address.ip:
+                    continue
+                try:
+                    response = requests.get(
+                        f"http://{candidate}/status", timeout=2
+                    )
+                    response.raise_for_status()
+                    payload = response.json()
+                except Exception as exc:
+                    debug(
+                        f"SHELLY fallback {slot}: {candidate} did not respond: "
+                        f"{exc}"
+                    )
+                    continue
+                mac = payload.get("mac") if isinstance(payload, dict) else None
+                if not mac:
+                    warning(
+                        f"SHELLY fallback {slot}: {candidate} returned no MAC; "
+                        "refusing to adopt it"
+                    )
+                    continue
+                ok, identity = verify_identity("shelly", address, mac)
+                if not ok:
+                    warning(
+                        f"SHELLY fallback {slot}: rejected {candidate}: "
+                        f"{identity}"
+                    )
+                    continue
+                with self._address_save_lock:
+                    setattr(
+                        config, f"SHELLY_{slot.upper()}_IP", candidate
+                    )
+                    if identity:
+                        setattr(
+                            config,
+                            f"SHELLY_{slot.upper()}_IDENTITY",
+                            identity,
+                        )
+                    config.save()
+                info(
+                    f"SHELLY fallback {slot}: switched to {candidate} "
+                    f"after hostname resolution"
+                )
+                return candidate
+            return None
+
+        return fallback
 
     def _resolve_evse_watts(self, grid_power: Power) -> float:
         """EVSE AC power from the configured channel, or the power model.
@@ -1083,6 +1375,14 @@ class EvseController(PowerMonitorObserver):
             monitor: The Shelly power monitor that's reporting
             power: Power readings from the monitor
         """
+        # A Shelly with no configured URL still has a polling thread.  Ignore
+        # its empty readings so the grid path runs once per second and no
+        # phantom secondary fields reach InfluxDB or the daily report.
+        if monitor is self.pmon and not self._device_configured("primary"):
+            return
+        if monitor is self.pmon2 and not self._device_configured("secondary"):
+            return
+
         self._feed_daily_report(monitor, power)
 
         # Determine if this update is from the grid monitoring device
@@ -1126,6 +1426,11 @@ class EvseController(PowerMonitorObserver):
             while len(self.history["entries"]) > self.MAX_HISTORY_POINTS:
                 self.history["entries"].popleft()
 
+            store = getattr(self, "history_store", None)
+            if store is not None:
+                entry_timestamp = self.history["entries"][-1]["timestamp"]
+                store.record(entry_timestamp, channels_data)
+
         if not is_grid_monitor:
             # Update auxiliary power readings and return
             self.auxpower = power
@@ -1156,15 +1461,18 @@ class EvseController(PowerMonitorObserver):
         # Get the current power values from both monitors
         if monitor == self.pmon:  # Primary Shelly update
             primary_power = power
-            secondary_power = self.auxpower if hasattr(self, 'auxpower') else None
+            secondary_power = (
+                self.auxpower
+                if self._device_configured("secondary")
+                else None
+            )
         else:  # Secondary Shelly update
-            primary_power = None
             secondary_power = power
-            if hasattr(self, 'pmon') and self.pmon:
-                try:
-                    primary_power = self.pmon.getPowerLevels()
-                except Exception as e:
-                    debug(f"Failed to get instantaneous primary power values: {e}")
+            primary_power = (
+                self.pmon.last_power()
+                if self._device_configured("primary")
+                else None
+            )
 
         # Create a new history entry with all available data
         history_entry = {
@@ -1203,10 +1511,18 @@ class EvseController(PowerMonitorObserver):
         # We already have these from earlier in the method
         if monitor == self.pmon:  # Primary Shelly update
             primary_power = power
-            secondary_power = self.auxpower if hasattr(self, 'auxpower') else None
+            secondary_power = (
+                self.auxpower
+                if self._device_configured("secondary")
+                else None
+            )
         else:  # Secondary Shelly update
             secondary_power = power
-            primary_power = self.auxpower if hasattr(self, 'auxpower') else None
+            primary_power = (
+                self.pmon.last_power()
+                if self._device_configured("primary")
+                else None
+            )
 
         # Build the log message with power values
         log_msg, log_state = self._build_power_log_message(power, evse_power, desiredEvseCurrent, primary_power, secondary_power)
@@ -1230,7 +1546,37 @@ class EvseController(PowerMonitorObserver):
         dc_current = evse_state.dc_current
         dc_power = dc_voltage * dc_current
         efficiency = evse_state.efficiency
-        
+
+        # Passive battery telemetry: record the operating point and integrate
+        # DC energy between reported SoC changes.  This is deliberately
+        # separate from InfluxDB and must never affect control.
+        try:
+            telemetry_soc = (
+                evse_state.battery_level
+                if self._is_valid_soc(evse_state.battery_level)
+                else None
+            )
+            self.battery_telemetry.observe(
+                soc=telemetry_soc,
+                setpoint_a=self.evseCurrent,
+                desired_a=desiredEvseCurrent,
+                state_current_a=evse_state.current,
+                ac_current_a=ac_current,
+                ac_power_w=ac_power,
+                dc_power_w=dc_power,
+                ac_voltage_v=ac_voltage,
+                dc_voltage_v=dc_voltage,
+                dc_current_a=dc_current,
+                efficiency_pct=efficiency,
+                state=evse_state.evse_state.name,
+                connected=(
+                    self._evse_is_fresh(evse_state)
+                    and evse_state.evse_state not in DISCONNECTED_STATES
+                ),
+            )
+        except Exception as exc:
+            debug(f"Battery telemetry skipped this sample: {exc}")
+
         # Log efficiency data with raw register values
         if efficiency > 0:
             mode = "CHARGE" if ac_power > 0 else "DISCHARGE"
@@ -1243,8 +1589,17 @@ class EvseController(PowerMonitorObserver):
                 # Add common measurements
                 point = point.field("voltage", float(power.voltage))
                 point = point.field("evseTargetCurrent", self.evseCurrent)
-                point = point.field("evseDesiredCurrent", desiredEvseCurrent)
-                point = point.field("batteryChargeLevel", self.evse.get_state().battery_level)
+                # The existing InfluxDB schema stores this field as float.
+                # Commanded currents are integer-valued but must keep the
+                # established field type or InfluxDB rejects the whole point
+                # with a 422 field-type conflict.
+                point = point.field(
+                    "evseDesiredCurrent", float(desiredEvseCurrent)
+                )
+                point = point.field(
+                    "batteryChargeLevel",
+                    self.evse.get_state().battery_level,
+                )
 
                 # Add Wallbox efficiency monitoring data
                 point = point.field("ac_power", float(ac_power))
@@ -1256,7 +1611,7 @@ class EvseController(PowerMonitorObserver):
                 point = point.field("efficiency", float(efficiency))
 
                 # Add primary device channels if they exist and are enabled
-                if primary_power:
+                if primary_power and self._device_configured("primary"):
                     if config.is_channel_in_use("primary", 1):
                         name = self._format_influxdb_field_name(config.get_channel_name("primary", 1))
                         point = point.field(name, float(primary_power.ch1Watts))
@@ -1268,7 +1623,7 @@ class EvseController(PowerMonitorObserver):
                         point = point.field(f"{name}_pf", float(primary_power.ch2Pf))
 
                 # Add secondary device channels if they exist and are enabled
-                if secondary_power:
+                if secondary_power and self._device_configured("secondary"):
                     if config.is_channel_in_use("secondary", 1):
                         name = self._format_influxdb_field_name(config.get_channel_name("secondary", 1))
                         point = point.field(name, float(secondary_power.ch1Watts))
@@ -1323,6 +1678,30 @@ class EvseController(PowerMonitorObserver):
                     info(f"ADJUST Changing from {self.evseCurrent} A to {desiredEvseCurrent} A")
                 self._setCurrent(desiredEvseCurrent)
 
+    def hardware_limits(self) -> HardwareLimits:
+        """The active EVSE's capability limits."""
+        return get_hardware_limits()
+
+    def _effective_charge_current(self) -> float:
+        limits = get_hardware_limits()
+        value = limits.effective_charge_current(
+            config.WALLBOX_MAX_CHARGE_CURRENT,
+            allow_override=config.WALLBOX_LIMIT_OVERRIDE,
+        )
+        if value is None:
+            return float(config.WALLBOX_MAX_CHARGE_CURRENT)
+        return float(value)
+
+    def _effective_discharge_current(self) -> float:
+        limits = get_hardware_limits()
+        value = limits.effective_discharge_current(
+            config.WALLBOX_MAX_DISCHARGE_CURRENT,
+            allow_override=config.WALLBOX_LIMIT_OVERRIDE,
+        )
+        if value is None:
+            return float(config.WALLBOX_MAX_DISCHARGE_CURRENT)
+        return float(value)
+
     def setControlState(self, state: ControlState):
         """Set the control state and apply its canonical current ranges.
 
@@ -1363,22 +1742,24 @@ class EvseController(PowerMonitorObserver):
                     self.minChargeCurrent = 0
                     self.maxChargeCurrent = 0
                 case ControlState.CHARGE:
-                    self.minChargeCurrent = config.WALLBOX_MAX_CHARGE_CURRENT
-                    self.maxChargeCurrent = config.WALLBOX_MAX_CHARGE_CURRENT
+                    current = self._effective_charge_current()
+                    self.minChargeCurrent = current
+                    self.maxChargeCurrent = current
                 case ControlState.DISCHARGE:
-                    self.minDischargeCurrent = config.WALLBOX_MAX_DISCHARGE_CURRENT
-                    self.maxDischargeCurrent = config.WALLBOX_MAX_DISCHARGE_CURRENT
+                    current = self._effective_discharge_current()
+                    self.minDischargeCurrent = current
+                    self.maxDischargeCurrent = current
                 case ControlState.LOAD_FOLLOW_CHARGE:
                     self.minChargeCurrent = 0
-                    self.maxChargeCurrent = config.WALLBOX_MAX_CHARGE_CURRENT
+                    self.maxChargeCurrent = self._effective_charge_current()
                 case ControlState.LOAD_FOLLOW_DISCHARGE:
                     self.minDischargeCurrent = 0
-                    self.maxDischargeCurrent = config.WALLBOX_MAX_DISCHARGE_CURRENT
+                    self.maxDischargeCurrent = self._effective_discharge_current()
                 case ControlState.LOAD_FOLLOW_BIDIRECTIONAL:
                     self.minChargeCurrent = 0
-                    self.maxChargeCurrent = config.WALLBOX_MAX_CHARGE_CURRENT
+                    self.maxChargeCurrent = self._effective_charge_current()
                     self.minDischargeCurrent = 0
-                    self.maxDischargeCurrent = config.WALLBOX_MAX_DISCHARGE_CURRENT
+                    self.maxDischargeCurrent = self._effective_discharge_current()
                 case ControlState.FREERUN:
                     # In FREERUN state, we don't set any current ranges
                     # The EVSE operates independently
@@ -1402,12 +1783,22 @@ class EvseController(PowerMonitorObserver):
                 info("CONTROL Setting control state to FREERUN: EVSE operating independently")
 
     def setDischargeCurrentRange(self, minCurrent, maxCurrent):
+        limit = self._effective_discharge_current()
+        if maxCurrent is not None:
+            maxCurrent = min(maxCurrent, limit)
+        if minCurrent is not None:
+            minCurrent = min(minCurrent, maxCurrent)
         if self.minDischargeCurrent != minCurrent or self.maxDischargeCurrent != maxCurrent:
             self.minDischargeCurrent = minCurrent
             self.maxDischargeCurrent = maxCurrent
             info(f"CONTROL Setting discharge current range: minDischargeCurrent: {self.minDischargeCurrent}, maxDischargeCurrent: {self.maxDischargeCurrent}")
 
     def setChargeCurrentRange(self, minCurrent, maxCurrent):
+        limit = self._effective_charge_current()
+        if maxCurrent is not None:
+            maxCurrent = min(maxCurrent, limit)
+        if minCurrent is not None:
+            minCurrent = min(minCurrent, maxCurrent)
         if self.minChargeCurrent != minCurrent or self.maxChargeCurrent != maxCurrent:
             self.minChargeCurrent = minCurrent
             self.maxChargeCurrent = maxCurrent
@@ -1449,13 +1840,30 @@ class EvseController(PowerMonitorObserver):
         """
         self.dischargeCurrentBias = dischargeCurrentBias
 
-    def getHistory(self) -> dict:
+    def getHistory(
+        self,
+        window_s: Optional[int] = None,
+        since: Optional[float] = None,
+    ) -> dict:
         """
-        Returns the last 300 points (nominally 5 minutes) of historical data.
-        :return: A dictionary containing history entries and channel metadata.
+        Return dashboard power history.
+
+        With no arguments this preserves the original last-300-point response.
+        With ``window_s`` (and optionally ``since``) it returns a downsampled
+        time window from the multi-resolution store.  ``since`` includes the
+        current partial bucket so an incremental poll can replace it.
         """
         # Update metadata (in the future, this could be called only when config changes)
         self._update_channel_metadata()
+
+        store = getattr(self, "history_store", None)
+        if store is not None and (window_s is not None or since is not None):
+            result = store.query(
+                int(window_s or 300),
+                since=since,
+            )
+            result["channel_metadata"] = self.history["channel_metadata"]
+            return result
 
         # Create a new dictionary with the entries converted to a list for JSON serialization
         result = {
@@ -1479,6 +1887,17 @@ class EvseController(PowerMonitorObserver):
             return self.evse.get_state().battery_level
         except Exception as e:
             error(f"Failed to get battery charge level: {e}")
+            return -1
+
+    def getRawBatteryChargeLevel(self) -> int:
+        """Get the unfiltered reported SoC from the EVSE driver."""
+        try:
+            getter = getattr(self.evse, "get_raw_battery_level", None)
+            if callable(getter):
+                return int(getter())
+            return self.evse.get_state().battery_level
+        except Exception as e:
+            error(f"Failed to get raw battery charge level: {e}")
             return -1
 
     def _setCurrent(self, current: float):
@@ -1573,6 +1992,7 @@ class EvseController(PowerMonitorObserver):
         try:
             # Save both history and persistent state before stopping
             self._save_history()
+            self._save_graph_history()
             self._save_persistent_state()
             
             # Stop charging before cleanup, but only if not in FREERUN state or OCPP mode

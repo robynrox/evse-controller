@@ -20,6 +20,31 @@ There's also a complete project that uses those libraries to provide V2X
 functions along with logging, scheduled events, and web or console control
 and its installation and basic use are detailed below.
 
+> **Tester preview:** if you are trying the shared smart-tariff controller,
+> start with [TESTERS.md](TESTERS.md). It covers the supported presets,
+> outgoing tariffs, Agile import, EV Readiness and what to report.
+
+## Who this is for
+
+This is aimed at a technical homeowner or homelab user, or an installer working
+with one. You need a Wallbox Quasar, a Shelly EM with CT clamps, and a small
+always-on Linux host. The recommended path is the container install in
+[CONTAINER_GUIDE.md](CONTAINER_GUIDE.md); from a downloaded checkout:
+
+```bash
+./install.sh
+```
+
+That pulls a published multi-arch image (or builds locally if no image is
+available), starts the service with a restart policy and healthcheck, and keeps
+all data in a persistent volume or directory. A Raspberry Pi 5, Raspberry Pi 4
+with 4 GB+, or an old x86 laptop is suitable. Use a 64-bit OS and, on a Pi, a
+USB SSD rather than an SD card.
+
+This is not a plug-and-play consumer appliance: the hardware installation and
+tariff configuration still need care. The Poetry instructions later in this
+file are for development or for hosts where containers are not available.
+
 This code may look more Javaesque than Pythonesque - I have more expertise in Java but I've chosen Python so that I can
 learn a little bit more.
 
@@ -31,94 +56,128 @@ rarely happens as this system has been iterated upon. The library can be found h
 
 This has been tested and seems to work well.
 
-I have also added logging to InfluxDB OSS version 2. This is the open-source variant and is documented here:
+InfluxDB OSS v2 logging is **optional** and disabled by default. The dashboard,
+daily reports, planner history and learned state work from the local `data`
+directory without it. If you want long-term analytics, configure an existing
+InfluxDB v2 instance under `influxdb` in `config.yaml` or on the config page.
+This project uses the InfluxDB v2 client API, not v1. The official
+documentation is here:
 
 * https://docs.influxdata.com/influxdb/v2/
-* https://docs.influxdata.com/influxdb/v2/install/?t=Linux for installation instructions if using Linux (also go to
-  that page for other operating systems as the instructions are also there).
-
-I do not believe it will work with version 1. If you just try `apt install influxdb`, it is likely that you will get
-version 1, so I would suggest installing as per the official instructions on the page above.
+* https://docs.influxdata.com/influxdb/v2/install/?t=Linux
 
 ## Data Storage
 
 All variable data (configuration, logs, and state) is stored in a `data` directory. The default location is within the project root, including:
 - `data/config/` - Configuration files including `config.yaml`
 - `data/logs/` - Log files
-- `data/state/` - State files including schedule, supplier energy sessions and EV-availability windows, EVSE state and the Agile rate cache
+- `data/state/` - State files including schedule, supplier energy sessions and EV-availability windows, EVSE state, EV readiness targets and the recurring readiness schedule, and the Agile rate cache
+- `data/state/battery_telemetry/` - Append-only daily JSONL files for passive SoC-step and power/current telemetry
 - `data/reports/daily/` - One JSON half-hour energy report per day
 
 You can override the data directory location by setting the `EVSE_DATA_DIR` environment variable:
 
 ```bash
-# Linux/macOS
+# Linux/macOS (source checkout)
 export EVSE_DATA_DIR=/path/to/custom/data
-python -m evse_controller.app
+poetry run python -m evse_controller.app
 
 # Windows (PowerShell)
 $env:EVSE_DATA_DIR = "C:\path\to\custom\data"
-python -m evse_controller.app
+poetry run python -m evse_controller.app
 ```
 
-For container-based deployments, see [CONTAINER_GUIDE.md](CONTAINER_GUIDE.md).
+For a permanent installation, use the container path in
+[CONTAINER_GUIDE.md](CONTAINER_GUIDE.md). On a host with Docker or Podman
+Compose, `./install.sh` starts the prebuilt image (or builds locally if it is
+not available) with a persistent data volume and healthcheck. `EVSE_DATA_DIR`
+still applies when running directly from a checkout.
 
 ## Detailed Setup Instructions
 
 ### Prerequisites
-- A computer! Possibly a Raspberry Pi. An old laptop also works well.
-- Ideally Linux. If using macOS or Windows, I would recommend using a container, or WSL2 if using Windows. I assume the use of Linux in these instructions.
-- Python 3.12.3
-- An EVSE device (currently supports Wallbox Quasar)
-- A power monitor (currently supports Shelly EM)
-- Optional: InfluxDB OSS v2 for logging
+
+For the recommended container install:
+
+- a 64-bit Linux host: Raspberry Pi 5, Pi 4 with 4 GB+, or an old x86
+  laptop. An x86 NAS with Docker Compose is best-effort;
+- Docker Engine with Compose, or Podman with a Compose provider;
+- a Wallbox Quasar and a Shelly EM;
+- a static IP or DHCP reservation for the host and both devices.
+
+Python 3.12 and Poetry are only needed for the development/source path.
 
 ### Installation Steps
 
-1. **Clone the Repository (or download it)**
+1. **Get the project**
    ```bash
    git clone https://github.com/robynrox/evse-controller.git
    cd evse-controller
    ```
 
-   Alternatively download the ZIP file from GitHub by navigating to
-   https://github.com/robynrox/evse-controller, clicking the Code dropdown and selecting Download ZIP. Then unpack it.
+   You can also download and unpack the ZIP from GitHub. The container install
+   does not use the host's Python installation. If the executable bit was lost,
+   use `bash install.sh` instead of `./install.sh`.
 
-2. **Choose Setup Method**
+2. **Install (recommended: containers)**
+   ```bash
+   ./install.sh
+   ```
 
-   A. Using Dev Container (Experimental):
-   - Install Docker and VS Code with Dev Containers extension
-   - Open project in VS Code
-   - Click "Reopen in Container" when prompted
-   - Container will automatically install dependencies
-   
-   Note: Container support is currently experimental and hasn't been thoroughly tested. 
-   For production use, I recommend using the Poetry installation method.
+   This pulls the published multi-arch image, or builds locally if no image is
+   available, starts the service with a restart policy and healthcheck, and
+   keeps the data in a persistent volume. Useful options:
 
-   B. Using Poetry:
+   ```bash
+   # Dedicated Pi/laptop: host networking, data on an SSD
+   ./install.sh --host-network --data-dir /srv/evse-controller/data
+
+   # Shared NAS: avoid its web UI ports and keep data on a shared folder
+   ./install.sh --data-dir /volume1/docker/evse-controller/data \
+       --port 5055 --fallback-port 5056
+   ```
+
+   See [CONTAINER_GUIDE.md](CONTAINER_GUIDE.md) for backups, updates,
+   host networking, NAS caveats and the headless checklist.
+
+   **Alternative: development or no-container host**
+
    ```bash
    # Install Poetry if you haven't already
-   # On Linux/macOS/WSL:
    curl -sSL https://install.python-poetry.org | python3 -
 
-   # Navigate to project directory
-   cd path/to/evse-controller
-
-   # Install dependencies using Poetry
+   # From the project directory
    poetry install
    ```
 
-   Note: The virtual environment will be created in your project directory, regardless of which installation method you choose. You can clone or download this repository to any location on your system.
+   Use this for development or when containers are not available. It requires
+   Python 3.12 and leaves you responsible for service supervision.
+
+   **Alternative: VS Code Dev Container**
+
+   Install Docker and the VS Code Dev Containers extension, open the project,
+   and choose "Reopen in Container". This is a development environment, not the
+   recommended production deployment.
 
 3. **Configuration**
 
-  Before configuring, you may want to use the discovery tool to find your devices.
-  See `evse-discovery/README.md` for detailed information about the discovery process.
+  The config page includes a **Find devices on your network** card, which is
+  the easiest way to locate the Wallbox and Shelly devices. A standalone
+  scanner is also available for older setups; see
+  `src/evse_discovery/README.md` if you need it.
 
   If `data/config/config.yaml` does not exist, the controller creates one
   with safe defaults (simulator enabled) on first start. There are two ways
   to configure the application:
 
-  A. Manual Configuration (recommended):
+  A. Web Interface (recommended):
+  Start the controller, then open http://localhost:5000/config (or the port
+  chosen with `--port`). The setup wizard covers device discovery, tariff and
+  SoC floors, and the main control options. In a default container install the
+  config file lives in the named data volume; use the web interface, or install
+  with `--data-dir /path/to/data` if you want to edit it on the host.
+
+  B. Manual Configuration (advanced):
   - Edit or create `data/config/config.yaml` directly
   - Configuration structure:
     ```yaml
@@ -129,34 +188,47 @@ For container-based deployments, see [CONTAINER_GUIDE.md](CONTAINER_GUIDE.md).
       serial: 12345                    # Optional, for auto-restart
       max_charge_current: 32           # Maximum charging current, integer between 3-32 (amperes)
       max_discharge_current: 32        # Maximum discharging current, integer between 3-32 (amperes)
+      limit_override: false            # Allow configured currents to exceed the detected device limits
+      nominal_voltage: 240             # Nominal grid voltage for planning (200-260V)
+    ev:
+      miles_per_kwh: 3.5               # Used to estimate EV Away energy
+      away_margin_percent: 10          # Climate/unknown margin for EV Away
     shelly:
-      primary_url: "shellyem-123456ABCDEF.ultrahub"  # Hostname or IP address
-      secondary_url: null              # Optional second Shelly
+      primary_url: "shellyem-123456ABCDEF.ultrahub"  # Shelly 1 (internal key: primary)
+      secondary_url: null              # Shelly 2 (internal key: secondary)
       channels:
-        primary:
+        primary:                       # Shelly 1 channels
           channel1:
-            name: "Primary Channel 1"  # Custom name for the channel
-            abbreviation: "Pri1"       # Short name for display
+            name: "Shelly 1 Channel 1" # Custom name for the channel
+            abbreviation: "S1C1"       # Short name for display
             in_use: true               # Whether this channel is active
           channel2:
-            name: "Primary Channel 2"
-            abbreviation: "Pri2"
+            name: "Shelly 1 Channel 2"
+            abbreviation: "S1C2"
             in_use: true
-        secondary:                     # Only used if secondary_url is configured
+        secondary:                     # Shelly 2 channels, if configured
           channel1:
-            name: "Secondary Channel 1"
-            abbreviation: "Sec1"
+            name: "Shelly 2 Channel 1"
+            abbreviation: "S2C1"
             in_use: true
           channel2:
-            name: "Secondary Channel 2"
-            abbreviation: "Sec2"
+            name: "Shelly 2 Channel 2"
+            abbreviation: "S2C2"
             in_use: true
       grid:
-        device: "primary"              # primary or secondary
+        device: "primary"              # primary = Shelly 1, secondary = Shelly 2
         channel: 1                     # 1 or 2
       evse:
-        device: ""                     # primary or secondary, empty if not used
+        device: ""                     # primary/secondary, empty if not used
         channel: null                  # 1 or 2, null if not used
+      solar:
+        available: true                # Solar generation at this property
+        device: "secondary"            # Shelly monitoring it, or "" for none
+        channel: 2                     # 1 or 2
+      heatpump:
+        available: true                # Heat pump at this property
+        device: "secondary"            # Shelly monitoring it, or "" for none
+        channel: 1                     # 1 or 2
     influxdb:
       enabled: false                   # Whether to enable InfluxDB logging
       url: "http://localhost:8086"     # InfluxDB server URL
@@ -171,52 +243,169 @@ For container-based deployments, see [CONTAINER_GUIDE.md](CONTAINER_GUIDE.md).
       max_bytes: 10485760              # 10MB
       backup_count: 30
     charging:
-      max_charge_percent: 90           # Maximum battery charge percentage
-      solar_period_max_charge: 80      # Maximum charge during solar generation periods
-      startup_state: "FREERUN"         # FREERUN, COSY, OCTGO, IOCTGO or FLUX (previously the key had the name of default_tariff)
+      min_discharge_percent: 25        # Absolute discharge floor (all discharge/export)
+      max_charge_percent: 97           # Absolute charge cap (all charging)
+      solar_period_max_charge: 80      # Cosy only: afternoon solar charge cap
+      startup_mode: "SMART"            # SMART or FREERUN
     tariffs:
+      preset: "iog_agile"              # selects the tariff controller and prices
       ioctgo:
         battery_capacity_kwh: 59.0     # Vehicle battery capacity in kWh
-        aggressive_soc_lower_limit: 50    # Aggressive house discharge floor and 23:30 target
-        conservative_soc_lower_limit: 45  # Conservative house discharge floor
-        bulk_discharge_soc_lower_limit: 40 # High-value/priority export floor
-        absolute_min_soc_percent: 25      # Hard protection floor (cannot be below 25)
-        bulk_discharge_start_time: "16:00"  # Time to start bulk discharge
-        min_discharge_current: 3.0     # Minimum sustained discharge current in Amps
-        soc_threshold_for_strategy: 50 # SoC threshold for switching strategies
-        grid_import_threshold_high_soc: 0   # Grid import threshold when SoC is high (W)
-        grid_import_threshold_low_soc: 720  # Grid import threshold when SoC is low (W)
-        smart_ocpp_operation: true     # Enable intelligent OCPP management
-        ocpp_enable_soc_threshold: 30  # Enable OCPP when SoC drops below this level (%)
-        ocpp_disable_soc_threshold: 95 # Disable OCPP when SoC reaches this level (%)
-        ocpp_enable_time: "23:30"      # Time to enable OCPP if SoC threshold not reached
-        ocpp_disable_time: "11:00"     # Time to disable OCPP if SoC threshold not reached
+        buffer_floor_soc: 30           # Routine lower envelope
+        buffer_ceiling_soc: 92         # Routine upper envelope
+        bulk_floor_soc: 35             # Planned bulk/priority export lower envelope
+        bulk_ceiling_soc: 87           # Planned bulk/priority charge upper envelope
+    ocpp:
+      auto_enabled: false              # Periodic supplier handoff (IOG only)
+      frequency_days: 7                # 1 = daily; capped at 30
+      duration_slots: 2                # one hour
+      window_start: "23:30"
+      window_end: "05:30"
+      idle_enabled: false              # Hand over planned idle runs
+      auto_randomise: false            # Randomised automatic switch times
+    learning:
+      mode: "preview"                  # off | preview | control_hist | control_comp
+      hybrid_discharge: "off"          # off | aggressive
+    planner:
+      soft_soc:                        # DP-only soft comfort band
+        enabled: false
+        floor_percent: 50
+        ceiling_percent: 80
+        low_penalty_p_per_percent_per_slot: 0.1
+        high_penalty_p_per_percent_per_slot: 0.1
+        max_penalty_p_per_slot: 3.0
     mqtt:
       client_id: wbquasar
       url: ''
-      port: 1083
+      port: 1883
       tls_enabled: false
       username: ''
       password: ''
+    weather:                            # Optional; no defaults
+      latitude: 51.500000               # WGS84
+      longitude: -3.200000              # WGS84
+      panel_azimuth: 180                # compass bearing (0=N, 90=E, 180=S, 270=W)
+      panel_tilt: 35                    # degrees from horizontal
+      array_kwp: 4.7                    # DC array size for the component forecast
+      inverter_limit_kw: 3.6            # AC clipping cap; blank if not clipped
+    live_model:                         # Optional daily live-model fit
+      auto_enabled: true
+      fit_hour: 3                       # earliest local hour
+      min_days: 14                      # do not fit until this many measured days
+      history_days: 400                 # refresh/fit window
+    local_weather:                      # Optional on-site observations
+      enabled: false
+      ingest_token: ""                  # required for non-loopback HTTP ingest
+      timezone: "Europe/London"
     ```
-
-  B. Web Interface:
-  Once the controller is running, the common settings can be changed at
-  http://localhost:5000/config. Some settings are only available by editing
-  `config.yaml` directly.
 
   Note: The old `configuration.py`/`secret.py` method has been removed. You should remove any existing `configuration.py` and `secret.py` files.
 
 4. **Start the Application**
+
+   If you used the container install above, it is already running. Access the
+   web interface at http://localhost:5000 (or the port chosen with `--port`).
+
+   Otherwise use the source/Poetry path below.
+
+   Source/Poetry install:
    ```bash
    poetry run python -m evse_controller.app
    ```
-   Access the web interface at http://localhost:5000
+   Access the web interface at http://localhost:5000.
 
-   Alternatively, for a headless version without web interface or REST APIs:
+   For a headless source install without the web interface or REST APIs:
    ```bash
-   python -m evse_controller.smart_evse_controller
+   poetry run python -m evse_controller.smart_evse_controller
    ```
+
+### First-time setup: find and test your devices
+
+The configuration page starts with a **Find devices on your network** card.
+It scans the local network for a Wallbox Quasar (Modbus port 502) and Shelly EM
+devices (HTTP `/status`) and lists anything it finds. The scan runs in the
+background and can take up to a minute. Shelly results show each meter
+channel's power separately, rounded to the nearest watt, plus an integer
+total. Use the **Use as Wallbox / Shelly 1 / Shelly 2** buttons to fill the
+address fields.
+
+Every address field also has a **Test** button:
+
+- the Wallbox test opens a short Modbus connection and reads a status register;
+- the Shelly test fetches `/status` and reports the number of meters and the
+  total power if the device is a Shelly EM.
+
+The scan uses the local interfaces **plus the network of any Wallbox or Shelly
+address already in the config**. That auto-seed matters in a container, where
+the only visible interface is often the Docker bridge: the controller can
+still reach `192.168.1.x`, but it has no reason to scan that subnet unless the
+configured device addresses point there. If the config is empty, enter the LAN
+subnet (for example `192.168.1.0/24`) in the **Extra networks** field.
+
+Use the test before saving. A discovered address can still be the wrong device,
+and a valid Shelly that is not an EM will be reported as reachable but without
+the `emeters` this build expects. A busy Wallbox may need a second scan. The
+scan and tests are local-network tools; they are not exposed as a remote
+service.
+
+### DHCP resilience: IP plus hostname
+
+Each device address has an optional **fallback hostname** beside the IP. The
+controller prefers the last working IP and does not perform DNS lookups while
+it is healthy. After repeated failures it resolves the hostname, verifies that
+the candidate belongs to the expected device (Wallbox `WBxxxxxx` serial or
+Shelly MAC), then updates the stored IP. The configuration page shows the
+hostname, optional identity and a **Prefer the IP while healthy** control.
+Static-IP installs can leave the hostname blank and keep the original IP-only
+behaviour. Discovery fills the hostname and identity when reverse DNS provides
+a usable name.
+
+When the dashboard can see that a blocking hardware item is still missing, it
+shows a **Finish setting up your controller** checklist. It covers the Wallbox
+address, the Shelly address and the grid/EVSE monitor assignments, with links
+to the relevant configuration sections. It also offers review links for the
+tariff and prices, the SoC floors and the control mode. The card disappears
+once the blocking hardware items are ready and the review values are valid.
+
+The configuration page itself carries a live **Setup checklist** in a sticky
+right-hand column (above the form on narrow screens). Each item is red until
+the relevant fields are valid and turns green with new wording when they are.
+Connection-test success or failure is reflected in the Wallbox and monitor
+items, and the summary line reports how many items still need attention. This
+is the working checklist; the dashboard card is the reminder.
+
+### First-run setup wizard
+
+The dashboard links to **Setup Wizard** (`/setup`), a single guided form for a
+new installation. It has five steps:
+
+1. **Hardware** — scan the LAN, test each address, and assign the Wallbox,
+   Shelly 1/Shelly 2, grid monitor and EVSE monitor. Enter `simulator` instead
+   of a Wallbox address for a dry run; the wizard stores that as a simulator
+   flag rather than trying to open a connection to a host called "simulator".
+   The EVSE monitor is required because load-following and the DP need to know
+   the Wallbox AC power.
+2. **Tariff and prices** — choose the supplier preset, region and optional
+   Agile product, then review the six import/export starter prices.
+   **Use preset default prices** fills those fields; the preset still supplies
+   the time windows. Check the prices against your current statement.
+3. **Battery and SoC limits** — absolute floor and cap plus the buffer and
+   bulk bands, ordered `absolute floor ≤ buffer floor ≤ bulk floor <
+   bulk ceiling ≤ buffer ceiling ≤ absolute cap`. Reasonable defaults are
+   pre-filled and can be changed later.
+4. **Control** — Preview, `control_hist`, `control_comp` or Free run. Preview
+   is the safe default: the heuristic keeps control while the DP records its
+   plan for comparison.
+5. **Review** — a read-only summary before saving.
+
+Each step validates before **Next**, and the server repeats the validation on
+submit so a direct POST cannot bypass it. The wizard writes only the settings
+it presents; it leaves credentials, current limits, channel names and readiness
+schedules alone. Saving returns a completion page with links to the dashboard,
+the configuration page and EV Readiness. The optional EV readiness target is
+offered there but is not part of the wizard. A controller process that is
+already running may need a restart to pick up the new hardware addresses and
+learning mode.
 
 ### Configuration Options
 
@@ -227,12 +416,26 @@ Detailed explanation of each configuration option:
 - `username`: Your Wallbox account email (optional, for auto-restart feature)
 - `password`: Your Wallbox account password (optional, for auto-restart feature)
 - `serial`: Your Wallbox serial number (optional, for auto-restart feature)
-- `max_charge_current`: Maximum charging current, integer between 3-32 (amperes). Set this to the unit's real limit; if the Wallbox is derated, use the derated value
-- `max_discharge_current`: Maximum discharging current, integer between 3-32 (amperes). Set this to the unit's real limit; if the Wallbox is derated, use the derated value
+- `max_charge_current`: Maximum charging current, integer between 3-32 (amperes). Set this to the unit's real limit; if the Wallbox is derated, use the derated value. It can only make the detected hardware limit stricter
+- `max_discharge_current`: Maximum discharging current, integer between 3-32 (amperes). Set this to the unit's real limit; if the Wallbox is derated, use the derated value. It can only make the detected hardware limit stricter
+- `limit_override`: Allow the configured currents and export power to exceed the limits detected from the charger (default `false`). Leave this off unless the charger's capability register is known to be wrong. The Wallbox still applies its own physical protection, so the override cannot make the hardware exceed its rating
+- `nominal_voltage`: Nominal grid voltage used by the planner's load-to-current model and as the fallback when no live sample is available, 200-260V. Default 240V; set 220V or 230V where that is the served nominal. Live activation thresholds still use the measured voltage.
+
+At startup the Wallbox driver reads register `0x200` (maximum available current in amps) and `0x202` (maximum available power in watts) once, caches them and logs the result. An electrician changes these with the hardware switch; they are not live limits and the controller does not poll them again. The device envelope is a 25% discharge floor, a 97% charge ceiling and valid reported SoC at or above 5%; a lower raw SoC reading is treated as invalid sensor data, not as an empty battery. Configured SoC floors and charge caps can only make these stricter.
+
+#### EV Consumption Section
+- `miles_per_kwh`: typical EV consumption (default 3.5). Used only to turn an
+  EV Away distance into an energy estimate. If your car shows kWh/100 mi,
+  divide 100 by that figure (30 kWh/100 mi = 3.3 mi/kWh).
+- `away_margin_percent`: safety margin added to the EV Away estimate (default
+  10%). It covers climate control, heated seats, wind, terrain and other
+  effects that are not modelled separately. Raise it for winter trips.
 
 #### Shelly Section
-- `primary_url`: IP address or hostname of your primary Shelly EM
-- `secondary_url`: IP address or hostname of your second Shelly EM (optional)
+- `primary_url`: IP address or hostname of Shelly 1 (the internal key stays `primary` for history compatibility)
+- `secondary_url`: IP address or hostname of Shelly 2 (optional; internal key `secondary`)
+- `grid`, `evse`, `solar`, `heatpump`: each role has a `device` and `channel` assignment. The config page shows these as one dropdown: Shelly 1/2 · Channel 1/2.
+- `solar.available` / `heatpump.available`: whether the property has solar generation or a heat pump. If a component is present but no monitoring channel is assigned, the component forecast treats it as zero rather than failing.
 
 #### InfluxDB Section
 - `enabled`: Whether to enable InfluxDB logging (true/false)
@@ -241,35 +444,324 @@ Detailed explanation of each configuration option:
 - `org`: Organization name for InfluxDB
 
 #### Charging Section
-- `max_charge_percent`: Maximum battery charge percentage (0-100). The IOCTGO_AGILEOUT tariff hard-limits the effective ceiling to **97%** even if this is set higher, leaving headroom at the top of the pack; set a lower value to stop earlier. The ceiling applies to solar charging too, not just off-peak grid charging — at or above it the charge range is set to zero and the dashboard says `Do not charge — SoC at N% cap`
-- `solar_period_max_charge`: Maximum charge during solar generation periods (0-100)
-- `startup_state`: Default startup state (FREERUN, COSY, OCTGO, IOCTGO, or FLUX)
+- `min_discharge_percent`: Absolute discharge floor for all discharge and export (25 on the Wallbox). It can only raise the hardware floor. Migrates from the old `tariffs.ioctgo.hard_floor_soc`; the legacy key is dropped on the next config save
+- `max_charge_percent`: Absolute charge cap for all charging, including readiness targets and free-energy sessions (default 97 on the Wallbox). It can only lower the hardware ceiling. Routine charging normally stops earlier at the buffer or bulk ceiling
+- `solar_period_max_charge`: Cosy-only afternoon solar charge cap (default 80)
 
-#### Intelligent Octopus Go Tariff Section
-The `tariffs.ioctgo` section contains parameters for the Intelligent Octopus Go tariff. They can be edited directly in `config.yaml` or from the web interface.
+#### Planner Section
+- `soft_soc.enabled`: Use a soft goldilocks SoC band in DP control (default false)
+- `soft_soc.floor_percent` / `ceiling_percent`: The no-penalty band (defaults 50–80)
+- `soft_soc.low_penalty_p_per_percent_per_slot` / `high_penalty_p_per_percent_per_slot`: Linear cost for moving below/above the band per slot (default 0.1p)
+- `soft_soc.max_penalty_p_per_slot`: Cap on the per-slot comfort cost (default 3p)
+
+The band is a preference, not a constraint. Forced supplier sessions are exempt, and the high-side penalty is zero while an EV readiness target is active until it is completed or released. There is no configurable exponent and no stateful urgency.
+- `startup_mode`: Whether to start in `SMART` or `FREERUN`. The smart tariff itself is selected by `tariffs.preset`.
+
+#### Weather Section
+The optional `weather` section is used for reports, the live component forecast and forecast research. It has no defaults: the four location and panel values must be supplied before the controller will fetch weather, and leaving the section out disables it entirely.
+- `latitude`: Location latitude in decimal degrees (WGS84)
+- `longitude`: Location longitude in decimal degrees (WGS84)
+- `panel_azimuth`: Panel azimuth as a compass bearing: 0° north, 90° east, 180° south, 270° west
+- `panel_tilt`: Panel tilt in degrees from horizontal (0° horizontal, 90° vertical)
+- `array_kwp`: DC array size in kWp, used by the component solar forecast
+- `inverter_limit_kw`: Optional AC clipping cap in kW; leave blank if the array is never clipped
+
+#### Live model section
+The optional `live_model` section controls the daily automatic fit:
+- `auto_enabled`: Start one fit per day after the configured hour (default `true`)
+- `fit_hour`: Earliest local hour, 0–23 (default `3`)
+- `min_days`: Minimum distinct measured days before fitting (default `14`)
+- `history_days`: How much measured history to refresh and fit on (default `400`)
+
+The fit needs `array_kwp` and the weather location/panel values. If there are
+not enough measured days, or the fit fails, the previous live model is kept
+and the job retries the next day.
+
+When configured, the controller fetches and caches the Open-Meteo series
+automatically in the background. It checks about every ten minutes, refreshes
+a snapshot older than three hours, and retries a failed fetch after fifteen
+minutes. Opening the load-profile report triggers the first fetch if the cache
+is still empty. Weather is never a control dependency.
+
+To check the configured geometry against the live API manually, run:
+
+```bash
+poetry run python -m evse_controller.weather
+poetry run python -m evse_controller.weather --cached
+poetry run python -m evse_controller.weather --day 2026-11-07
+```
+
+The command falls back to the cached snapshot when the fetch fails.
+
+For retrospective solar and heat-pump work, use the archive fetcher instead of
+repeatedly querying Open-Meteo:
+
+```bash
+# Fetch a year ending yesterday and write a tidy CSV
+python -m evse_controller.tools.fetch_weather_history \
+    --days 365 --output data/analysis/weather_history.csv.gz
+
+# Fetch or extend a specific range; cached days are skipped
+python -m evse_controller.tools.fetch_weather_history \
+    --start 2025-11-13 --end 2026-11-12
+
+# Force a refresh of the range
+python -m evse_controller.tools.fetch_weather_history \
+    --start 2026-01-01 --end 2026-11-12 --force
+```
+
+Each day is cached as `data/state/weather_history/YYYY-MM-DD.json`, so
+rerunning a range only fetches the missing days. The output is tidy
+`timestamp,series,value` CSV with `temperature_c`, `ghi_wm2`, `dni_wm2`,
+`dhi_wm2`, `tilted_irradiance_wm2` and `cloud_cover_pct`, matching the shape
+of the InfluxDB range exporter. The archive fetch uses the same configured
+latitude, longitude, panel azimuth and tilt as the live weather client.
+
+For a realistic forecast-skill test, fetch the archived forecast runs instead:
+
+```bash
+python -m evse_controller.tools.fetch_weather_history \
+    --source historical-forecast \
+    --start 2025-11-13 --end 2026-11-12 \
+    --output data/analysis/weather_forecast_history.csv.gz
+```
+
+This uses Open-Meteo's Historical Forecast API, which stitches the first hours
+of successive forecast runs into a continuous series. It is the right archive
+for testing forecast-driven models, but it is not a fixed lead-time forecast;
+use the Previous Runs API later if we need to measure skill at 1–7 days ahead.
+Its per-day cache lives under `data/state/weather_forecast_history/`.
+
+The fetch tool also accepts `--latitude`, `--longitude`, `--panel-azimuth`
+and `--panel-tilt` when running against a copied dataset without the
+production weather configuration.
+
+#### Local weather observations
+Local sensors are optional and are used only for forecast evaluation and model
+fitting, never as a control input. Enable ingest in the config page, then POST
+one observation or a list:
+
+```bash
+curl -X POST http://localhost:8080/api/local-weather \
+  -H 'Content-Type: application/json' \
+  -H 'X-Ingest-Token: secret' \
+  -d '{"timestamp":"2026-11-15T08:00:00Z","temperature_c":9.2,"gti_wm2":120,"source":"home-assistant"}'
+```
+
+Or publish the same JSON to the MQTT topic:
+
+```text
+<MQTT_CLIENT_ID>/local_weather
+```
+
+Fields are `timestamp` (required), `temperature_c`, `gti_wm2`,
+`cloud_cover_pct` and `source`; at least one measurement is required. Naive
+timestamps use the configured observation timezone. Observations are stored
+append-only as `data/state/local_weather/YYYY-MM-DD.jsonl`, deduplicated by
+timestamp and source.
+
+If an ingest token is configured, send `X-Ingest-Token` or
+`Authorization: Bearer`. With no token, only loopback requests are accepted;
+a reverse proxy should set a token rather than exposing the write route.
+
+#### Forecast skill report (`/reports/forecast-skill`)
+Shows one selected day with a shared time axis:
+
+- weather forecast vs actual/local observations;
+- the historic per-slot solar and heat-pump power distribution as a
+  background heatmap;
+- the weather-driven forecast (P50, plus P90 for the heat pump), the historic
+  P50 and the actual power;
+- an error decomposition that reruns the same model with observed weather:
+  forecast vs actual is the total, forecast vs actual-weather model is the
+  weather-input error, and actual-weather model vs actual is the model error.
+
+The historic distribution uses the daily energy reports over a 60-day
+lookback. The model is the holdout `model.json`; a day at or before its
+`training_end` is flagged as in-sample. Actual weather uses local observations
+where available, otherwise archive/reanalysis. The historical forecast
+archive is not a fixed lead time; use the Previous Runs API for a strict
+day-ahead comparison.
+
+#### Smart Octopus Go Tariff Section
+The `tariffs.ioctgo` section contains parameters shared by the Intelligent and standard Octopus Go controllers. They can be edited directly in `config.yaml` or from the web interface.
 
 - `battery_capacity_kwh`: Vehicle battery capacity in kWh (typically 30, 40 or 59 for Nissan's Leaf and e-NV200 vehicles)
-- `target_soc_at_cheap_start`: Target state of charge at start of cheap rate period (23:30) (whole percent, 0-100)
-- `aggressive_soc_lower_limit`: Aggressive house-discharge floor and the 23:30 target (whole percent, default 50, 0-100). Aggressive discharge stops here. It must be at or above the conservative lower limit
-- `conservative_soc_lower_limit`: Conservative house-discharge floor (whole percent, default 45). Between this and the aggressive lower limit the controller covers most of the house load; below this the house imports. It must be at or above the bulk discharge lower limit
-- `bulk_discharge_soc_lower_limit`: SoC floor for high-value/priority exports (whole percent, defaults to the hard protection floor). These slots may spend the reserve down to this figure, but not below the hard protection floor
-- `absolute_min_soc_percent`: Hard protection floor for discharge and export (whole percent, default 25). It cannot be set below the 25% physical protection reserve. Scheduled events may override the three economic limits above, but never this one. Surplus solar may still charge the pack below this level
-- `house_load_margin_percent`: Deprecated migration setting. If `conservative_soc_lower_limit` is absent, it is used to derive the conservative floor from the old `min_agile_discharge_soc` value
-- `bulk_discharge_start_time`: Time to start bulk discharge in "HH:MM" format (default "16:00"). Adjust to start earlier or later
-- `min_discharge_current`: Minimum sustained discharge current threshold during bulk discharge period in Amps (minimum 3A). Wallbox efficiency reduces at lower currents
-- `soc_threshold_for_strategy`: Battery state of charge threshold for switching between discharge strategies (0-100). Used by OCTGO and IOCTGO; IOCTGO_AGILEOUT replaces it with a dynamic projection of whether the target SoC will be reached by 23:30
-- `grid_import_threshold_high_soc`: When SoC >= threshold, grid import level greater than this amount starts load following in Watts (0-5000). The system aims to cover the house load completely
-- `grid_import_threshold_low_soc`: When SoC < threshold, grid import level greater than this amount starts load following in Watts (0-5000). The system aims to cover most of the house load with a small amount coming from the grid
-- `smart_ocpp_operation`: Flag to enable intelligent OCPP management based on SoC and time (true/false)
-- `ocpp_enable_soc_threshold`: Enable OCPP when SoC drops below this level (0-100)
-- `ocpp_disable_soc_threshold`: Disable OCPP in the next half hour slot when SoC rises to this level (0-100)
-- `ocpp_enable_time`: Time to enable OCPP if SoC does not fall to the lower limit in "HH:MM" format (default "23:30")
-- `ocpp_disable_time`: Time to disable OCPP even if the SoC does not rise to the desired level in "HH:MM" format (default "11:00")
+- `buffer_floor_soc` / `buffer_ceiling_soc`: routine operational envelope (defaults 30–92). Ordinary house coverage, solar and off-peak charging stay inside it
+- `bulk_floor_soc` / `bulk_ceiling_soc`: narrower envelope for planned bulk/priority operations (defaults 35–87)
+- The effective order is `min_discharge_percent <= buffer_floor <= bulk_floor < bulk_ceiling <= buffer_ceiling <= max_charge_percent`. Old `hard_floor_soc`, `absolute_min_soc_percent`, `conservative_soc_lower_limit`, `aggressive_soc_lower_limit`, `min_agile_discharge_soc` and `house_load_margin_percent` values are read as migration fallbacks; `hard_floor_soc` is dropped on the next save
+
+The web config groups the three SoC floors under **Battery and SoC floors** and hides sections that do not apply to the selected tariff: OCPP is shown only for Intelligent Octopus Go, the Cosy afternoon cap only for Cosy, Agile region/product settings only for Agile import/export, and fixed price/window fields only when the selected outgoing tariff uses them.
+
+Legacy controller settings (`enable_bulk_discharge`, `bulk_discharge_start_time`, `bulk_discharge_end_time`, `target_soc_at_bulk_discharge_end`, `soc_threshold_for_strategy`, `grid_import_threshold_high_soc`, `grid_import_threshold_low_soc`) are retained for old configs but are not shown in the web config and are not used by the shared smart controller.
+
+Legacy Smart OCPP keys (`smart_ocpp_operation`, `ocpp_enable_soc_threshold`, `ocpp_disable_soc_threshold`, `ocpp_enable_time`, `ocpp_disable_time`) are also retained for old configs and the legacy `IOCTGO` controller, but they are not shown in the web config or used by the IOG/Agile controller. Current OCPP behaviour is configured under the top-level `ocpp` section; see [Idle OCPP handoff](#idle-ocpp-handoff) and [Automatic OCPP handoff](#automatic-ocpp-handoff).
 - `export_slot_soc_loss_percent`: State of charge loss percentage per 30-minute slot during bulk export (0 = use calculated value based on export power). Set this to your measured value for more accurate export planning
 - `max_export_power_kw`: Upper bound on export power in kW (default 7.2, the non-derated Wallbox limit). The planner also caps this at the measured AC power for the configured discharge current (~3.53 kW at 16 A, ~7.07 kW at 32 A)
 - `non_export_slot_soc_loss_percent`: State of charge loss percentage per 30-minute slot during load-following (non-export) periods. Used to project available SoC for export planning
 - `full_charge_slot_soc_gain_percent`: State of charge gain percentage per 30-minute slot while a free-import session is charging at full rate (0 = calculate it from charge power, charge efficiency and battery capacity). Free-import and grid-support session slots are both included in the 23:30 SoC projection; grid-support slots use `export_slot_soc_loss_percent`
-- `min_profit_margin_p_per_kwh`: Minimum profit margin in p/kWh delivered before the controller will cycle the battery or export (default 0.3; set 0 to optimise purely on the measured efficiency model). This is a policy hurdle covering marginal wear and unmodelled actuation/forecast overheads, not a measured degradation figure
+- `min_profit_margin_p_per_kwh`: Minimum profit margin in p/kWh delivered before the controller will cycle the battery or export (default 0.3; set 0 to optimise purely on the measured efficiency model). This is a policy hurdle covering marginal wear and unmodelled actuation/forecast overheads, not a measured degradation figure. It is also the start threshold for load-following discharge: once discharging, the controller holds until the trade falls to zero margin, giving start/stop hysteresis without changing current levels
+
+##### Prices, windows and presets
+
+The smart tariffs share one small price model: a **standard** fallback price,
+plus **cheap** and **peak** prices. Cheap and peak may each have any number of
+half-hour windows; windows may cross midnight, and the end is exclusive.
+Standard has no windows. Cheap and peak windows may not overlap.
+
+A preset selects the tariff controller and supplies its window structure;
+normally you edit only the six prices under `prices` in `config.yaml` or on
+the config page. The advanced window fields are hidden behind a disclosure and
+accept comma-separated `HH:MM-HH:MM` values. Startup mode under `charging`
+only chooses whether to begin in `SMART` or `FREERUN`.
+
+```yaml
+tariffs:
+  preset: iog_prime          # import/control preset: iog_* | octopus_go | cosy | flux | agile_import
+  export_source: tiers       # optional: agile | tiers | zero | none
+prices:
+  import:
+    standard: 30.0
+    cheap: 10.0
+    peak: 30.0
+    # cheap_windows: ["23:30-05:30"]   # optional override
+    # peak_windows: []
+  export:
+    standard: 9.0
+    cheap: 9.0
+    peak: 16.0
+    # peak_windows: ["16:00-19:00"]
+```
+
+The preset selects the import tariff and controller. For convenience it also
+supplies a default export choice, but `export_source` overrides that choice for
+every import tariff except Flux:
+
+- `iog_agile`: Intelligent Octopus Go import, default Agile Outgoing export.
+- `iog_outgoing`: Intelligent Octopus Go import, default flat export.
+- `iog_prime`: Intelligent Octopus Go import, default fixed export with a
+  peak window (16:00–19:00 by default).
+- `iog_no_export`: Intelligent Octopus Go import, default no export tariff
+  (price unknown rather than 0p).
+- `agile_import`: Octopus Agile import. Import prices are fetched per
+  half-hour; there are no fixed cheap windows. It is DP-first: set an EV
+  Readiness target for planned charging, and run a control mode so the DP can
+  choose the cheapest slots (including negative-price slots). A minimal
+  fallback charges from solar, covers the house on price, and charges at
+  maximum only for negative import prices. It can pair with any export
+  source. It does not auto-trigger OCPP.
+- `octopus_go`: standard Octopus Go import. It uses the same heuristic and DP,
+  with the 00:30–05:30 cheap import window instead of 23:30–05:30, and it does
+  not automatically trigger OCPP.
+- `cosy`: Cosy Octopus import. It uses the same heuristic and DP with cheap
+  windows 04:00–07:00, 13:00–16:00 and 22:00–24:00, a peak window
+  16:00–19:00, and standard at other times. The `solar_period_max_charge`
+  setting caps the 13:00–16:00 charge so the afternoon grid charge leaves room
+  for solar. It does not auto-trigger OCPP. Starter prices are
+  14.10/28.75/43.13p for cheap/standard/peak; edit them under `prices` for
+  your area and season.
+- `flux`: Octopus Flux. It uses the same heuristic and DP, but import and
+  export are coupled: cheap 02:00–05:00, peak 16:00–19:00, standard otherwise.
+  It always uses its own export prices and windows and ignores
+  `export_source`. It does not auto-trigger OCPP. Starter prices are
+  16.14/26.73/37.33p import and 4.71/11.10/30.26p export for
+  cheap/standard/peak.
+
+`export_source` is independent of the import preset for every tariff except
+Flux:
+
+- `agile`: fetched Agile Outgoing half-hour prices.
+- `tiers`: fixed export prices from the `prices.export` block. This covers
+  Outgoing Octopus, Prime Outgoing (when an export peak window is set) and
+  Flat Rate (the same fixed mechanism with a lower standard price).
+- `zero`: a real 0p export price, for installations that are not paid for
+  export.
+- `none`: no export tariff; the price is unknown rather than 0p.
+
+Each import preset supplies its own cheap window: Intelligent Octopus Go uses
+23:30–05:30, standard Octopus Go uses 00:30–05:30, and Cosy uses its three
+cheap windows. Flux is coupled: it always uses its own import and export
+windows and prices, and ignores `export_source`. Agile import has no fixed
+cheap window: its fetched half-hour import series drives the DP and the
+price-based heuristic, and it can pair with any export source. The preset is
+the single tariff selector; there is no separate import-tariff dropdown under
+Charging.
+
+For a readiness target that falls beyond the known price horizon, the planner
+extends to the target deadline when prices are available. If tomorrow’s Agile
+import prices are not published yet, it uses a **checkpoint target**: the SoC
+needed at the end of the known horizon so that charging at maximum in every
+remaining slot could still reach the target. This keeps a morning readiness
+target reachable without guessing tomorrow’s prices; after 16:00 the next plan
+can use the published series.
+
+
+##### Power history graph
+
+The dashboard graph has a **Graph period** selector: 5, 15 or 30 minutes; 1,
+2, 3, 4, 6, 8, 10, 12, 15, 18 or 24 hours. The selected period is a real
+wall-clock window, so a communications gap appears as a gap on the time axis
+rather than being compressed into the line.
+
+The server keeps a one-hour raw buffer and a 24-hour 10-second bucket buffer.
+Each request is downsampled to roughly 240–360 points; the API also returns
+per-channel minimum and maximum for each bucket so spikes can be shown later.
+The first request for a period returns the whole window. Subsequent polls send
+only the buckets since the last one received, and the browser merges them into
+the existing trace. `/api/status/history` keeps its original last-300-point
+response when called without parameters; `window` is seconds and `since` is the
+last bucket timestamp for incremental polling.
+
+The 24-hour buffer is in memory and starts filling when the controller starts.
+On a Ctrl-C or SIGTERM shutdown it is written to
+`data/state/history_graph.json.gz`; on restart, samples outside the one-hour
+raw and 24-hour retention windows are ignored. The short buffer is also
+persisted with the existing history file.
+
+##### Link health
+
+The dashboard status panel carries a compact **Link health** row, fed by the
+existing one-second `/api/ext_status` poll. For each configured device it shows
+the percentage of successful polls over the last 1, 5 and 60 minutes and how
+long ago the last success was. Shelly 2 is hidden when no URL is
+configured; the Wallbox is shown as `Wallbox` or `Wallbox (sim)`.
+
+A poll is one complete device read. Internal TCP retries are not counted as
+separate polls. Green is at least 98%, amber at least 90%, and red below that.
+A device with no attempts yet shows `—`, not 0%, so a first start is not
+mistaken for a dead link. The tracker keeps a bounded rolling history in
+memory and does not add any extra network polling.
+
+##### Wallbox transition states
+
+While an OCPP switch is settling, the **Wallbox State** row shows
+`To OCPP (30s)` or `From OCPP (30s)` instead of the underlying
+DISCONNECTED/ERROR reading. The label lasts at least a minute, or until the
+API confirms and the minimum has elapsed, with a three-minute timeout so a
+failed switch eventually reveals the real state.
+
+A charger reboot shows `Restarting (30s)` from the successful reset request
+until the first Modbus read after a 90-second minimum, or for ten minutes if
+the charger does not come back. The minimum stops an early pre-reboot poll
+from clearing the label. A reset label takes priority over an OCPP switch
+label. The elapsed seconds are recomputed on every status poll, so they keep
+advancing even if the last Shelly sample is stale.
+
+A separate line to the right of **Help** keeps the latest transition and its
+age: `OCPP On 30s ago`, `OCPP Off 40s ago` or `Restart 326s ago`. It is amber
+while the transition is active, grey once it has settled, and remains visible
+for ten minutes after it finishes. This keeps the timer available even after
+the Wallbox State row has returned to a valid state such as Disconnected.
+
+The command row has a red **RESET** button, immediately left of **Help**,
+when the Wallbox username, password and serial are configured. It asks
+“Proceed to manually reset the Wallbox?” and then uses the same API reset
+path. A manual reset starts the label immediately, and an automatic reset is
+suppressed while any reboot is in progress. The illustrated command icons are
+the default; choose **Dashboard → Command button style → Text abbreviations**
+in the configuration page to replace them with the text abbreviations. On
+desktop the real-time measurements panel sizes to its content and grows
+leftwards from its right-hand anchor rather than clipping long values.
 
 ##### IOCTGO_AGILEOUT dashboard
 
@@ -288,10 +780,39 @@ first control cycle in that minute, with `|` separators.
 The strip below the line is 48 half-hour cells, coloured red→green by rate.
 A slot the planner will bulk-export in carries an orange border and an `EX`
 badge (lowercase `e` for the slot likely to be only partly filled, a green
-border and `✓` for one already exported). The plan is also listed in words
-under the strip — `Export plan: 16:00–16:30 @ 30.5p · …`, or
-`Export plan: none planned` — because a 48-cell strip is only a few pixels per
-cell on a phone, where the badge alone is too small to rely on.
+border and `✓` for one already exported). A planned import/charge slot
+carries a blue border and an `IM` badge. Off-peak slots (23:30–24:00 and
+00:00–05:30) are normally marked `IM`; peak-rate slots are marked `IM` only
+when the planner has added them to meet a later high-value export. The plan is
+also listed in words under the strip — `Export plan: 16:00–16:30 @ 30.5p · …`
+and `Import plan: 23:30–00:00 @ …` — because a 48-cell strip is only a few
+pixels per cell on a phone, where the badges alone are too small to rely on.
+
+High-value export recharge is a live heuristic feature, guarded by
+`ENABLE_EXPORT_RECHARGE`. When a priority export would otherwise take the
+running minimum below the bulk floor, the planner looks for pre-export slots
+where:
+
+```text
+export price × measured charge/discharge round trip
+    > import price + profit margin
+```
+
+It now works backwards from the export deadline: the latest eligible slots are
+used first, so the afternoon stays free to harvest solar and a later supplier
+session can still displace a charge slot. Earlier slots are added only when one
+slot cannot carry enough energy. The top-up leaves a 1% SoC buffer above the
+bulk floor (`EXPORT_RECHARGE_BUFFER_SOC`) because that floor is a hard limit.
+It never charges inside an export slot or a supplier session, and leaves the
+export unserved if no economic charge slot fits before the deadline.
+Off-peak/session charging is already planned as the first source; peak top-up
+is only the remainder.
+
+The bus has no separate solar accounting: solar offsets import automatically.
+Where solar surplus is available it makes the marginal charging cost the lost
+export revenue on that surplus, so it is naturally preferred. If solar exceeds
+the house plus maximum Wallbox charge, the remainder exports; the controller
+does not grid-charge while that surplus is being exported.
 
 - **Mode** uses the actual Wallbox ranges after load-follow configuration, not
   the min/max returned by `get_control_state()` (which load-follow states
@@ -336,16 +857,16 @@ cell on a phone, where the badge alone is too small to rely on.
   energy costs more than the import it avoids`. Detailed SoC projections and
   slot analysis remain in the text log; hover the line for a fuller
   explanation.
-- **Aggressive vs conservative** follows the projected 23:30 SoC. Aggressive
-  house discharge runs while the projection is at or above
-  `aggressive_soc_lower_limit`. Between that and
-  `conservative_soc_lower_limit` it discharges conservatively. Below the
-  conservative floor it stops and the house imports; below
-  `absolute_min_soc_percent` even committed exports are inhibited. Priority
-  exports get first claim and may spend down to
-  `bulk_discharge_soc_lower_limit`. Conservative coverage comes next; surplus
-  exports and aggressive discharge only use headroom above the aggressive
-  floor that conservative does not need.
+- **Aggressive vs conservative** follows the projected 23:30 SoC and the
+  three explicit floors. Aggressive house discharge runs at or above
+  `bulk_floor_soc`. Between `buffer_floor_soc` and `bulk_floor_soc` the pack
+  is in the buffer zone: house and grid-load coverage are allowed with either
+  conservative or aggressive bias, and the per-slot price gate chooses. Below
+  `buffer_floor_soc` discretionary house discharge stops and the house
+  imports; below `min_discharge_percent` even committed exports are inhibited.
+  Planned bulk and priority exports get first claim and stop at
+  `bulk_floor_soc`. Conservative coverage comes next; surplus exports and
+  aggressive discharge may use the buffer, but not spend below it.
 - **Export priority** applies when the quoted export price clears the
   house-offset break-even:
   `η_house ÷ η_export × import price`, using the measured discharge
@@ -353,8 +874,8 @@ cell on a phone, where the badge alone is too small to rely on.
   (about 77.8% of the import price at the default table). Both options consume
   the same stored energy, so the ratio is a pure efficiency comparison and no
   profit margin is added. Such a slot is exported at maximum rate and is
-  selected before surplus export slots when energy is limited; it may spend
-  the reserve down to `bulk_discharge_soc_lower_limit`.
+  selected before surplus export slots when energy is limited; it stops at
+  `bulk_floor_soc`.
 - **Efficiency** is the measured value actually used for this decision
   (`charge`, `discharge`, `round trip`, or `solar → house`). The model is
   current-dependent, so there is no single global minimum figure. The solar
@@ -373,14 +894,16 @@ cell on a phone, where the badge alone is too small to rely on.
 - **Aggressive slots are conditional, not guaranteed.** Remaining high-value
   slots can be planned for aggressive load-following only when the rolling
   house-load forecast says conservative coverage would not activate there and
-  the running minimum stays above `aggressive_soc_lower_limit`. The house is
+  the running minimum stays above `buffer_floor_soc`. The house is
   covered and the small surplus is exported. The SoC cost is estimated from
   the forecasted load and the integer current the Wallbox would choose, not a
   flat constant, so it fits when a full export no longer does. These slots
   are ranked by export price and labelled `AGGRESSIVE` in the plan table. The
-  planner uses a rolling persistence forecast from the last 28 days (minimum
-  14); each row still carries its live break-even gate: the slot only starts
-  once the live house import reaches that load. Below it, the forced output would export more than it
+  planner uses a rolling persistence forecast from the last 28 measured days.
+  Slots with fewer than 14 usable days use the measured days directly; the
+  measured-day count is the confidence signal, not a synthetic prior. Each
+  row still carries its live break-even gate: the slot only starts once the
+  live grid import reaches that load. Below it, the forced output would export more than it
   saves. The scan evaluates the integer current the Wallbox would actually
   choose, so a load that only pays at 4 A or 5 A is found even when 3 A is
   uneconomic. The reason names the gate and the stored-energy hurdle: the
@@ -390,23 +913,28 @@ cell on a phone, where the badge alone is too small to rely on.
   gate; an unplanned higher-priced slot does, because spending the energy now
   could put it out of reach. If even the full output cannot repay the pack,
   the slot is not planned as aggressive at all; it falls through to
-  conservative coverage or idle. A planned aggressive slot only forces the
-  aggressive mode while the policy is still in the aggressive band; if the
-  projection has fallen below the aggressive floor, the current policy wins
-  and the pack is conserved. See `evse.log`'s
+  conservative coverage or idle. A planned aggressive slot forces the
+  aggressive mode in the buffer zone and above `bulk_floor_soc`; below the
+  buffer the current policy wins and the pack is conserved. See `evse.log`'s
   `CONTROL Setting discharge activation power to N W` line for the live
   value.
-- **House-load forecast.** The controller keeps sparse 25 W time-weighted
+- **Grid-load forecast.** The controller keeps sparse 25 W time-weighted
   power histograms per half-hour slot and CT clamp under
   `data/state/load_profile/`. The forecast target is the net grid load before
   the Wallbox (`grid − Wallbox AC`), so EV and battery activity are removed.
-  The planner merges the last 28 days where available (minimum 14) and uses
-  the 90th percentile for conservative coverage and the median for aggressive
-  discharge. With too little history it falls back to the flat configured
-  losses. The same histograms are the raw material for future house-load
-  reports. A graceful SIGINT/SIGTERM flushes the open slot as well as the
-  completed ones, so a restart continues the same half-hour rather than
-  losing it; the downtime itself is not bridged.
+  The stored profile key is still `house` for continuity with existing files;
+  the user-facing label is **Grid load (excl. Wallbox)**. The planner merges
+  the most recent 28 days and uses the 90th percentile for conservative
+  coverage and the median for aggressive discharge. Forecasts use measured
+  days only: missing days are not synthesised as zero or as a base-load prior.
+  One measured day is used directly, and the number of measured days is the
+  confidence signal. Fourteen or more measured days are the confident window;
+  fewer days are shown as low confidence, and DP control will not be enabled
+  without at least one measured day. The same histograms are the raw material
+  for future grid-load reports. A graceful SIGINT/SIGTERM flushes the open
+  slot as well as the completed ones,
+  so a restart continues the same half-hour rather than losing it; the
+  downtime itself is not bridged.
 - **The charge floor and its activation are calculated, not fixed.** When the
   decision is not to store for a later sale, the controller stays in
   `LOAD_FOLLOW_BIDIRECTIONAL`: the pack keeps covering the house while the car
@@ -424,7 +952,8 @@ cell on a phone, where the badge alone is too small to rely on.
   18p and 12 A at 19p; at 19.8p now and 30.4p later the self-use floor is 9 A
   but the store break-even is 5 A, so charging starts at 5 A. If neither floor
   exists, the charge range is explicitly set to 0 A and the mode reads
-  `Do not charge — surplus worth more exported · aggressive discharge ≥3 A`.
+  `Do not charge — no solar current beats the export price · aggressive
+  discharge ≥3 A`.
   When a floor is armed but the live surplus is below it, the mode reads
   `Do not charge yet — will charge from ≥N A surplus · aggressive discharge
   ≥3 A`: below the floor exporting pays more, and charging begins only when
@@ -494,8 +1023,7 @@ numbers the control loop used:
 - It declares the state at the moment of the decision: time and half-hour
   slot, SoC, charge cap, import and export prices, the best later export slot,
   harvest estimate, live grid balance, stored-energy cost, the 3 A minimum
-  output, the projected 23:30 SoC, and the aggressive, conservative, bulk
-  discharge and hard protection floors.
+  output, the projected 23:30 SoC, and the hard, buffer and bulk floors.
 - It walks through the checks in order: whether the pack will last to 23:30,
   what the surplus is worth exported now, what it is worth kept for the house,
   what it is worth stored for a later sale, where each break-even lies, whether
@@ -539,38 +1067,204 @@ terms. The same page can also record when the EV is expected to be away. Three
 kinds are supported, named for what they do rather than for one supplier's
 marketing:
 
-- **Free Energy Session** (`free_import`): import costs 0p for the window. The
-  controller charges at maximum up to the 97% charge cap, the import price used
-  by both the decision logic and the savings ledger becomes 0p, and the energy
-  is therefore booked at what it actually cost. Free slots are excluded from
+- **Free Energy Session (Max Charge)** (`free_import`): import costs 0p for
+  the window. The controller charges at maximum up to the 97% charge cap, the
+  import price used by both the decision logic and the savings ledger becomes
+  0p, and the energy is therefore booked at what it actually cost. Free slots are excluded from
   the export plan, because charging at 0p is worth more than selling stored
   energy and the Wallbox cannot do both.
-- **Save Energy Session** (`grid_support`): the supplier has asked for less
-  grid demand. For a battery-backed installation the useful response is maximum
-  export for the window, regardless of the quoted export price, down to
-  `absolute_min_soc_percent` (25% by default). The supplier's reward is not a
+- **Save Energy Session (Max Discharge)** (`grid_support`): the supplier has
+  asked for less grid demand. For a battery-backed installation the useful
+  response is maximum export for the window, regardless of the quoted export
+  price, down to
+  `min_discharge_percent` (25% by default). The supplier's reward is not a
   price the tariff can see, so it is deliberately not modelled or booked; the
   dashboard says the request is the reason for exporting.
 - **EV Away** (`ev_away`): the EV is expected to be disconnected. These slots
-  are left out of the 23:30 SoC projection and the export plan, because the
-  pack cannot supply the house or charge. This is a planning assumption only:
-  if the EV is still connected, the normal heuristic keeps running and may
-  charge or discharge it until the plug is removed or the slot ends.
+  are forced idle, and an optional expected distance or direct kWh figure is
+  subtracted from the pack as an exogenous SoC loss. The DP must leave enough
+  energy before the run to return at or above the configured discharge/export
+  floor, and a readiness target after the return and the 23:30 projection see
+  the lower return SoC. This is a planning assumption only: if the EV is still
+  connected, the normal heuristic keeps running and may charge or discharge it
+  until the plug is removed or the slot ends. The estimate uses
+  `ev.miles_per_kwh` (default 3.5) plus `ev.away_margin_percent` (default 10%)
+  for climate control and other unknowns. Leaving the fields blank keeps the
+  old zero-loss behaviour. The measured reconnect SoC is recorded with the
+  session's estimate so effective consumption can be learned later; there is
+  no temperature input. A confirmed return inside the window - whether early
+  or in the expected last slot - ends the away window at the start of the
+  current slot, so the remaining plan treats the car as connected and is
+  rebuilt from the measured SoC.
 
-All three kinds are selected on the **Energy Sessions & EV Availability** page
-(`/sessions`, linked from the dashboard and the schedule page). Click a
-half-hour cell, or drag across several, choose the kind, and add the window. On
-a touch screen, tap one end and then the other. Selections are quantised to
+Five further kinds are temporary control sessions rather than price overlays:
+
+- **Home only** (`home_only`): cover the house load conservatively, with no
+  planned export.
+- **Bidirectional** (`bidirectional`): allow load-following charge and
+  discharge.
+- **Solar only** (`solar_only`): charge from solar surplus only.
+- **Pause** (`pause`): hold the Wallbox dormant.
+- **OCPP handoff** (`ocpp`): give the supplier's OCPP schedule the Wallbox.
+  The report books the resulting import at the tariff's off-peak rate only
+  when OCPP is on **and** the Wallbox actually charged for at least a minute
+  in that slot. A handoff on its own is not enough, because Octopus may enable
+  OCPP without the vehicle taking any power. An OCPP override or session is
+  authoritative even if the Wallbox API has not confirmed the manager state.
+  If the live flag is missing, an OCPP session with measured EVSE/DC charging
+  or a rising SoC still qualifies. When an older day is loaded with a tariff
+  source active, slots like that are re-priced and the missing `ocpp` flag is
+  written into the report.
+
+While a control session owns the Wallbox, the configured tariff keeps running
+as an observer: SoC estimates, planner history and decisions continue. A
+manual dashboard command outranks a session and lasts until **smart** or a
+tariff switch. The pause-for-unplug command (`unplug`) is deliberately a
+button rather than a session; it also keeps the tariff observing.
+
+The unplug transition is watched once a second, not only on the 20-second
+control tick, so a short unplug cannot be missed. The dashboard says
+`Remove plug — waiting for car to disconnect` while waiting, then
+`SMART (...) — car disconnected` once it sees the car leave. If OCPP was
+active when the unplug button was pressed, the controller first waits one
+minute for the Wallbox to finish its OCPP transition before trusting a
+`DISCONNECTED` reading; if the car is still absent after that minute it
+returns to SMART, otherwise it keeps waiting for the unplug. When the car is
+plugged back in, the controller waits for the connected state to remain
+stable for 30 seconds before treating it as a real reconnect; a flaky
+Wallbox state register can otherwise alternate between connected and
+disconnected every few polls and start a SoC probe each time. Once the
+reconnect is confirmed, control returns straight to SMART if the reported SoC
+is already valid. If it is still below the 5% valid floor or unknown, a
+maximum-charge SoC probe runs until a valid reading appears, with a 30-minute
+safety cap. The same probe is armed once after a process restart if the first
+connected poll reports an invalid or unknown SoC. The probe ends on the next one-second watcher tick once the SoC is
+valid; it does not wait for the value to change or for a normal timeout. While
+the reconnect is still settling and the SoC is unknown, the controller holds
+the charger rather than letting the tariff start its 3 A unknown-SoC fallback.
+If the raw invalid SoC rises to a new high below 5%, the probe cap restarts, so
+a genuinely charging pack is not cut off. Every other override also names
+itself in the dashboard state line.
+
+##### Idle OCPP handoff
+
+An Intelligent Octopus Go installation can hand the Wallbox to OCPP during a
+planned run of idle slots. The switch happens at a random point 0–120 seconds
+after the run starts and 60–180 seconds before it ends; contiguous idle slots
+stay in OCPP through the middle, so a multi-slot run is one handoff rather than
+one per slot. The randomness avoids a fleet of controllers switching in
+lockstep.
+
+```yaml
+ocpp:
+  idle_enabled: true
+```
+
+A slot counts as idle only when the current plan has no charge, export,
+free-import, grid-support or EV-away action for it and it is not off-peak.
+The plan it reads follows the **Control** selection: under **Heuristic** the
+export planner's actions are used, and under **Learn history** or **Learn
+forecast** the selected DP run is used. In DP mode, if there is no valid
+current-slot plan - because it is being recalculated, failed, or the
+controller has fallen back to the heuristic - no handoff arms. A change of
+control or hybrid mode suppresses the handoff for five minutes so the new
+plan can settle. While an active idle handoff owns the Wallbox, a
+control-mode or hybrid-discharge change is refused with a message asking the
+user to cancel the handoff first; a planned-but-not-yet-active switch is
+simply cancelled by the mode change. A dashboard command also dismisses the
+current idle run, so a temporary manual override is not followed by the same
+handoff re-arming when it ends.
+
+A manual command or a scheduled control session outranks the idle handoff.
+The setting replaces the old SoC/time Smart OCPP trigger. When an idle
+handoff is planned or active, the dashboard shows the planned switch-in and
+switch-out times and their source, with a button that cancels a planned
+switch or leaves an active one early and returns to smart control.
+
+##### Automatic OCPP handoff
+
+The `ocpp` section can schedule supplier handoffs without manual session
+creation. Only Intelligent Octopus Go supports this; standard Go, Cosy and
+Flux skip the automatic handoff even when `auto_enabled` is true.
+
+```yaml
+ocpp:
+  auto_enabled: true
+  frequency_days: 7      # 1 = daily, 7 = weekly; capped at 30
+  duration_slots: 2      # one hour
+  window_start: "23:30"
+  window_end: "05:30"
+  auto_randomise: false  # optional 0-120 s / 60-180 s switch window
+```
+
+When a handoff is due, the scheduler picks the cheapest contiguous block of
+the requested length inside the window, skips blocks that overlap any existing
+session, and adds a normal OCPP session marked **Auto** on the sessions page.
+`auto_randomise` is independent of `idle_enabled`: when enabled, an automatic
+session also uses the randomised switch-in and switch-out times. If an idle
+handoff already owns OCPP when a session starts, the session adopts it rather
+than switching OCPP off and on again.
+The interval is measured from the last handoff's start date and is clamped to
+30 days, so a handoff happens at least monthly even if a longer interval is
+entered. Manual OCPP sessions count towards the interval. Deleting or disabling
+the automatic session is still possible; disabling a single window does not
+stop the scheduler from choosing another when the next interval is due.
+
+All kinds are selected on the **Energy Sessions & EV Availability** page
+(`/sessions`, linked from the dashboard and the schedule page). The page has
+**Today** and **Tomorrow** selectors, so the same strip can create sessions for
+either day. Click a half-hour cell, or drag across several, choose the kind,
+and add the window. On a touch screen, tap one end and then the other. Selections are quantised to
 half-hour slots — `start` is floored and the exclusive `end` is ceiled —
 because utilities settle on half-hour periods. Overlapping windows are rejected
-rather than resolved. Windows persist in `data/state/sessions.json`. Supplier
-sessions only apply while the controller is in smart mode, and a manual command
-still takes priority. Sessions may be conceptually related (for example, two
-saving sessions earning a free hour), but nothing links them automatically.
+rather than resolved. Windows persist in `data/state/sessions.json`. Price and
+availability sessions only apply while the controller is in smart mode, and a
+manual command still takes priority. Sessions may be conceptually related (for
+example, two saving sessions earning a free hour), but nothing links them
+automatically. Choosing **EV Away** reveals optional **Expected miles** and
+**Expected energy** fields and a live planned-kWh/SoC estimate; the upcoming
+session list shows the same figures.
 
-On the tariff strip, session slots carry a blue bar (free import), an amber bar
-(grid support) or a grey bar (EV away) and appear in a legend below it, in
-addition to the mode and reason in the decision line.
+On the tariff strip, supplier session slots carry a blue bar (free import), an
+amber bar (grid support) or a grey bar (EV away); control sessions carry a
+purple bar. All appear in a legend below the strip, in addition to the mode and
+reason in the decision line.
+
+##### EV readiness targets (`/ev-readiness`)
+
+A one-off readiness target requests a state of charge by a ready-by date and
+time. The page is linked from the dashboard; the dashboard reports the active
+target but does not set it. Before the ready-by time the planner works towards
+the target. After that time the target becomes a discharge floor until the trip
+is marked complete or the car is unplugged, so the car may keep charging or
+discharge but not below the target. **Trip complete / UNPLUG** removes the
+target and pauses the Wallbox until the plug is removed; a physical unplug
+after the ready-by time also completes it. A target above the configured charge
+cap is clamped and a warning is shown. If the target is unreachable, the
+controller charges at maximum in every feasible slot before the deadline,
+prioritising surety over cost, and reports the shortfall. After the ready-by
+time the target becomes a floor: below it the controller charges at maximum
+until the target is reached, at the target it may idle or charge but never
+discharge, and above the target normal optimisation resumes with discharge
+stopping at the target. A full-power slot that would overshoot the charge cap
+is modelled as ending at the cap, because the pack stops there; the plan does
+not pick a weaker current just to land underneath it. Targets persist
+in `data/state/ev_readiness.json`.
+
+The same page also has a **weekly schedule** for a regular departure. Each
+event selects weekdays, a target time on the hour or half hour, a target SoC
+and a hold period in 30-minute steps. The target time is when the car should
+be ready; the hold starts at that time, not when the SoC is reached. For
+example, `60% by 07:00 Mon–Thu and 08:00 Fri, held for two hours` releases the
+floor at 09:00 and 10:00 respectively. A hold that crosses midnight shows the
+next-day marker. Events can be enabled, edited or deleted individually, and
+the whole schedule can be paused through a date. A scheduled target is
+completed automatically at the end of its hold even if the SoC was not
+reached, so a forgotten target cannot hold the car indefinitely. A manual
+one-off target takes precedence over the schedule, and cancelling a scheduled
+occurrence suppresses just that occurrence. The schedule persists in
+`data/state/ev_readiness_schedule.json`. The design decisions and edge cases
+are recorded in [`reports/readiness/SCHEDULE.md`](reports/readiness/SCHEDULE.md).
 
 ##### Daily energy report (`/reports/daily`)
 
@@ -622,6 +1316,649 @@ tariff and the report share one fetch/parse implementation, so the report can
 still price a slot while the tariff is stopped. If the cache is absent, the
 report fetches the day once and writes it.
 
+##### Load-profile and forecast-accuracy report (`/reports/load-profile`)
+
+The **Load profile** link in the energy-report navigation opens the rolling
+grid-load report. It compares the persistence forecast that would have been
+available on the previous day with the actual distribution recorded on the
+selected day:
+
+- a p10/p50/p90 fan chart for the selected series, with the actual band and
+  median overlaid and an axis spanning the rounded minimum-to-maximum range,
+  including negative solar/export values;
+- a 48-slot × 14-day heatmap of median load, blue for positive and green for
+  negative values;
+- forecast MAE, bias and p90 coverage;
+- the forecast history depth and the number of matched slots;
+- a per-slot table and CSV download;
+- cached Open-Meteo temperature and irradiance, fetched automatically when
+  weather is configured.
+
+The series selector includes the derived `house` series (grid minus Wallbox
+AC), the grid and EVSE channels, the battery DC channel, and every named
+in-use CT clamp. The report reads the sparse histograms under
+`data/state/load_profile/`; it does not interpolate missing data or treat a
+blank slot as zero.
+
+##### Shadow DP and SoC estimation
+
+While the heuristic still executes every command, the tariff also runs the
+dynamic-programming planner as an observer. It runs at most once per half-hour
+slot, and again within a slot only if the reported SoC moves by more than 3%.
+It never actuates the Wallbox, so a bug in the planner cannot affect the car
+or the house. Each run records the horizon it saw, its chosen actions, the
+estimated and reported SoC, the cost and whether the target was reachable.
+
+The plan credits energy left in the pack at the end of the horizon at the
+cheap replacement cost per DC kWh plus the policy margin. Without that
+continuation value the planner has no reason to fill the last cheap slots,
+because energy still in the pack after the final slot looks free. The credit
+only chooses the terminal state; the reported `total_cost_p` remains the real
+grid cost. The value is recorded as
+`terminal_energy_value_p_per_kwh` in each run's planner parameters.
+
+The SoC estimate is continuous: the estimator integrates measured Wallbox AC
+power through the current-dependent efficiency model, then applies a capped
+Kalman correction when the Wallbox reports a new integer percentage. The
+2–3% steps in those reports therefore do not cause the estimate to jump. The
+estimate is saved in the tariff state and restored after a restart.
+
+##### Learning mode
+
+**Learning mode** is the user-facing name for the dynamic-programming
+planner. The DP policy and DP backtest reports are its technical views.
+
+`learning.mode` has four values:
+
+```yaml
+learning:
+  mode: preview
+  hybrid_discharge: off
+```
+
+- `preview` (default) — **Heuristic**: the heuristic stays in control while
+  Learning mode records plans, SoC estimates and decisions;
+- `control_hist` — **Learn history**: DP control using the recorded grid-load
+  profile;
+- `control_comp` — **Learn forecast**: DP control using the weather-driven
+  component forecast;
+- `off` — heuristic-only use: stop the planner and its observer history.
+
+The dashboard has a three-button selector — **HEURISTIC**, **LEARN HISTORY**
+and **LEARN FORECAST** — and persists the choice in `learning.mode`.
+`control` is accepted as an alias for `control_hist`. While a new DP plan is
+being computed, the previous plan is retained for the current slot, so the
+controller does not briefly drop to the heuristic or release and re-arm OCPP
+at a slot boundary. If there is no action for the current slot, or the
+retained plan is more than two hours old, that slot falls back to the
+heuristic and the dashboard says `heuristic fallback`.
+
+A control plan is based on the load distribution it was given, so a one-off
+shower or solar burst can be missing from it. When the plan says `idle` but the
+live measurement shows a spike, a temporary override can cover it:
+
+- a house-load spike above the Wallbox minimum is discharged when the import
+  avoided now is worth more than the **worst remaining planned export** value.
+  A load spike spends the marginal stored energy, which comes first from the
+  worst-priced planned export slot, not the best one;
+- a solar surplus above the solar charge floor is charged.
+
+The override is recomputed every control cycle, so the controller returns to
+the DP plan as soon as the spike ends. It is shown in the dashboard preview as
+`Live: …` rather than being silently folded into the plan.
+
+The load-spike half of the override can be switched off with the dashboard's
+**Idle load override** toggle, persisted as
+`control.live_load_spike_override`. The solar-spike override is independent,
+so turning the load override off still allows a live solar surplus to be
+absorbed.
+
+`learning.hybrid_discharge` is an opt-in feature, default `off`.
+`aggressive` adds unconditional floor-plus-follow discharge arcs for the fixed
+currents selected by the baseline plan, plus neighbours and a small fallback
+set. The planner first plans normally, then re-plans with those floors. The
+floor always discharges and the current follows the house load above it with
+the +0.5A aggressive bias; there is no activation gate. The actuator uses a
+fixed discharge at the floor when the live house load is below the floor
+output, and load-follows above it. A floor at the discharge limit is pruned
+because it has no follow headroom.
+
+A paired 732-case SoC-aware replay on production history found the
+unconditional variant clearly better than the old conditional gate: 283.5p net
+saving versus 157.5p, 43 losing cases versus 78, and a worst case of −4.3p
+versus −10.8p. An all-floors experiment, which added a follow arc at every
+integer current below the maximum, was worse (175.4p net, 73 losing cases), so
+the baseline-selected floor set is retained.
+
+Follow actions use the DP's modelled minimum current as the floor but the
+Wallbox maximum as the ceiling. The modelled maximum is not an actuator cap,
+so a higher actual house load or solar surplus is still followed. Bidirectional
+actions use the Wallbox minimum in both directions and the DP's gate; the
+dashboard label reads `solar from +3A house cons from YW (~ZA)`. The charge
+range starts at the Wallbox minimum and follows the surplus up to the Wallbox
+maximum; the discharge side starts at the gate. When the gate is at or below
+the minimum output, the label shows the discharge floor instead — `house cons
+≥3A` — rather than a misleading `0W (~0A)`.
+The conservative gate is the minimum discharge current (3A) converted at the
+measured grid voltage: about 720W at 240V and 690W at 230V. Aggressive
+load-following is an economic power break-even, also evaluated at the measured
+voltage. Solar charge activation follows the same rule: the charge-floor
+current times the measured voltage, so a 3A floor starts at about 690W at
+230V rather than a fixed 720W. The planner's internal load-to-current model
+uses `wallbox.nominal_voltage` (default 240V; set 220V or 230V where that is
+the served nominal), while live activation always uses the measured voltage.
+A DP action that would discharge past the absolute floor or charge past the
+cap falls back to the heuristic for that slot.
+
+While the Heuristic mode is active, the dashboard also shows the action the
+current plan would take, such as `Would: Charge 11A`,
+`Would: Harvest solar >=4A` or `Would: Cover house aggr >=4A from 830W
+(~3.5A)`. In a control mode the same line starts with `DP:` instead.
+The heuristic's own dashboard line shows the **armed policy** — the solar
+charge floor and the house gate — rather than the live “waiting for surplus”
+state. That keeps it stable within a half-hour slot; the detailed answer still
+says whether the live surplus has reached the floor. The line changes when the
+plan is recomputed: a new slot, a significant SoC change, an unplug/replug, or
+a new price/plan result. Heuristic is safe to leave on, but it does not
+actuate. In a control mode the heuristic still runs as the observer, so the
+Explanation page describes its decision; the dashboard line and the actuator
+follow the DP action.
+
+When the component model and a recent live weather snapshot are available,
+the dashboard also shows a second preview action, for example:
+
+```text
+Would: Charge 11A · Component: Charge 12A
+```
+
+The first action uses the recorded load profile. The second uses the
+weather-driven component forecast:
+
+```text
+baseload(slot) + heat_pump(temperature) − solar(irradiance)
+```
+
+The component preview is computed in memory only and is not written to the
+planner history, so it does not replace the recorded-load baseline used by
+the backtest. If the model or weather snapshot is missing or stale, the
+component label is omitted and the recorded-load preview continues. Weather
+is optional and never a control dependency.
+
+The live preview prefers a model fitted on all recent data and falls back to
+the backtest model. Write the live model separately:
+
+```bash
+python -m evse_controller.tools.evaluate_net_grid_forecast \
+    --fit-all --model-name live_model.json \
+    --weather data/analysis/weather_forecast_history.csv.gz \
+    --kwp 4.7 --inverter-limit-kw 3.6 \
+    --latitude 51.5 --longitude -3.2
+```
+
+The backtest keeps using `model.json`, whose holdout cutoff protects the
+comparison from training leakage. `live_model.json` is fitted on every
+available record and is the better input for the live preview. Re-run the
+fit-all command as new measured days arrive; the preview reloads the file
+when its modification time changes.
+
+##### Automatic live model fit
+
+The live model can be refitted once a day. In the config page, under
+**Automatic live model fit**, enable it and set the earliest local hour,
+minimum measured days and history window. It needs the array size and weather
+geometry above.
+
+The controller starts one low-priority worker per day after the configured
+hour. The worker refreshes the Influx analysis export when InfluxDB is
+enabled, or reads the daily report files when it is not, and refreshes the
+historical forecast weather. It fits on complete historic days only and
+atomically replaces `live_model.json`. If there are fewer than the minimum
+measured days, or the fit fails, the old model is kept and the job retries the
+next day. The last job status and data source are shown on the config page,
+and the job files are under `data/state/live_model_fit/`.
+
+The no-InfluxDB path uses `data/reports/daily/YYYY-MM-DD.json`. It needs the
+daily reports to include a solar series and a heat-pump series; the fit
+matches their labels case-insensitively (`solar`, `heat`). The normal Shelly
+channel labels already do this if the solar and heat-pump meters are
+configured.
+
+Every run records `solver_version` and `solver_mode`. Bump
+`evse_controller.planner.version.SOLVER_VERSION` whenever a planner change can
+alter the chosen action or its cost, even if the configuration is unchanged.
+The policy and backtest pages show the version so a later regression can be
+tied to the generation that produced it.
+
+History is append-only JSONL, one file per local day, under
+`data/state/planner_history/`:
+
+- `YYYY-MM-DD.runs.jsonl` — one line per shadow plan;
+- `YYYY-MM-DD.soc.jsonl` — one line per slot with the estimate, variance,
+  reported value and innovation;
+- `YYYY-MM-DD.decisions.jsonl` — the heuristic mode and the actual returned
+  `ControlState`, written whenever either changes. The plan report shows the
+  last decision in each slot and does not carry it into slots the controller
+  has not reached yet.
+- `YYYY-MM-DD.vehicle.jsonl` — disconnect and reconnect events. Each reconnect
+  carries the reported or probed SoC, the SoC before the disconnect, the
+  measured delta, the duration and whether the value was measured or timed
+  out.
+
+Set `learning.mode` to `off` to stop both the preview plan and the estimator.
+The class-level `ENABLE_SHADOW_PLANNER` remains as a test/instance override,
+and tests disable it by default so a control test does not pay for a plan. The
+plan-versus-actual report reads this history before the live control is
+switched over.
+
+The first plan of each day can also be replayed against the measured grid
+load and frozen prices. This first-plan replay is a historical sanity check,
+not a rolling simulation: it freezes the plan made at the start of the day,
+so it does not capture later replans as the horizon and prices change. A
+rolling re-solver is the next confidence step:
+
+```bash
+poetry run python -m evse_controller.tools.dp_backtest --days 30
+poetry run python -m evse_controller.tools.dp_backtest \
+    --start 2026-10-01 --end 2026-10-31 --json
+```
+
+The replay replaces the EVSE term with the plan's AC power, prices the
+resulting grid flow at the recorded slot prices, and compares it with the
+heuristic's actual net cost over the same slots. It also reports SoC MAE and
+bias against the estimator and the match rate between planned and actual
+charge/discharge/idle action. A positive delta means the DP plan would have
+been cheaper on grid cost than what happened. The replay is first-order: it
+does not re-solve battery constraints or model supplier rewards, and it is a
+sanity check rather than a promise that the plan could have been executed
+exactly.
+
+The same result is on the **DP Backtest** page (`/reports/backtest`, with 7,
+30 or 90-day windows, CSV and JSON). It appears only after Learning mode
+preview has recorded at least one run.
+
+##### Re-running the solver
+
+The backtest page also has **Re-run solver** with two scopes:
+
+- **First plan (fast)** — take the first recorded plan of each day, re-solve
+  it with the current planner parameters, and price it against the same
+  measured day.
+- **Rolling, every slot (slower)** — re-solve at each slot, using the latest
+  recorded plan available at that time and carrying the SoC forward.
+
+The baseline can be the **first plan** or the **plan in force** at each slot.
+Rolling can use either a **simulated closed-loop SoC** or the **recorded SoC
+estimate** at each slot. The latter isolates policy decisions from simulated
+SoC drift.
+
+The **Load input** selector keeps the recorded load profile by default. Choosing
+**Component forecast** replaces the re-solved run's load inputs with:
+
+```text
+net_grid = baseload(slot) + heat_pump(T) − solar(GTI)
+```
+
+using the fitted component model and the historical forecast weather. The
+baseline always keeps the recorded load, so the A/B comparison shows whether
+the better forecast changes decisions. Generate the model and weather files
+with:
+
+```bash
+python -m evse_controller.tools.fetch_weather_history \
+    --source historical-forecast --days 365 \
+    --output data/analysis/weather_forecast_history.csv.gz
+python -m evse_controller.tools.evaluate_net_grid_forecast \
+    --weather data/analysis/weather_forecast_history.csv.gz \
+    --kwp 4.7 --inverter-limit-kw 3.6 \
+    --latitude 51.5 --longitude -3.2 --test-days 60
+```
+
+The default paths are `data/analysis/net_grid_model/model.json` and
+`data/analysis/weather_forecast_history.csv.gz`. Use a model whose training
+cutoff is before the backtest window; the default 60-day holdout leaves the
+most recent 30-day backtest out of training. The job refuses a window whose
+first day with recorded runs is on or before the model's recorded
+`training_end`, so a component comparison cannot silently score days the
+model was fitted on. Empty leading days in the requested window are skipped
+and do not trigger that check. A day with missing forecast weather is skipped
+and listed on the A/B page; it is never filled with a synthetic zero. Refresh
+the weather file through the current day before running (without `--end`,
+`--days` stops at yesterday):
+
+```bash
+python -m evse_controller.tools.fetch_weather_history \
+    --source historical-forecast --days 365 --end "$(date +%F)" \
+    --output data/analysis/weather_forecast_history.csv.gz
+```
+
+Both are A/B tests of the solver generation, not replacements for the recorded
+history. Vehicle disconnect and reconnect events are recorded with the
+reported SoC; a rolling re-solve leaves fully disconnected slots idle and
+applies the measured reconnect SoC change, clamped to the 10–97% vehicle
+range. The A/B summary separates **baseline versus heuristic**, **re-solved
+versus heuristic** and **solver improvement**, so the two kinds of saving are
+not accidentally added together. The lower historical table remains the
+recorded first-plan reference.
+
+The A/B page also shows the **planned end-of-day SoC** for the baseline and
+re-solved plans, plus a **terminal-value adjustment**. The raw improvement is
+grid cost only; the SoC-adjusted improvement adds the value of the difference
+in stored energy at the end of the day, using the planner's configured
+capacity and terminal energy value. This matters when one plan ends the day
+with more energy than the other: the plan that bought that energy can look
+more expensive on grid cost alone.
+
+The job runs in a separate low-priority worker process, so a long re-solve
+cannot delay the control loop. One job runs at a time. Progress and results
+are written under:
+
+```text
+data/state/backtest_jobs/<job_id>/
+    job.json       # status, progress, solver version and parameters
+    days.jsonl     # baseline and re-solved result for each day
+    summary.json   # aggregate comparison
+```
+
+The page polls the job status and reloads with an A/B table when it completes.
+Recorded planner history is never overwritten. The job id includes the solver
+version, so future solver generations can be compared directly. The jobs
+table shows the scope, baseline, rolling SoC source and load input for every
+run, and the panel has a collapsible explanation of what each setting means.
+
+For timing: one full 48-slot plan is roughly 0.6 s on the development machine,
+and production is currently around 1 s per day for a first-plan re-solve.
+First-plan is therefore tens of seconds for 30 days and a minute or two for
+90 days. Rolling re-plans every slot: roughly 15–30 s per day on the
+development machine, or about 10–20 minutes for 30 days and 30–60 minutes for
+90 days, with slower production hardware taking longer. Both scopes use the
+same background job framework.
+
+##### DP policy map (`/reports/policy`)
+
+The **DP Policy** link replays a recorded Learning mode preview run and shows
+the optimal action for every half-hour slot and every SoC state:
+
+- **X axis:** slot time; **Y axis:** SoC from the protection floor to the
+  charge cap.
+- **Colour:** charge, idle, discharge, free-import charge, grid-support
+  discharge or EV-away idle. Shade shows the commanded current.
+- **Overlays:** import/export price strip, session strip, faint horizontal
+  guides at every labelled SoC (also labelled on the right edge, so they stay
+  readable when scrolled), target/floor/cap lines, the run's planned SoC path
+  and the estimated SoC that actually happened.
+- **Readiness targets:** when the run contains a readiness target, the map is
+  rebuilt in two phases at the ready-by slot. Before it the target is a
+  terminal target; after it the target is a one-way surety threshold and
+  discharge floor. This keeps the heatmap consistent with the recorded plan
+  instead of treating the readiness deadline as the end of the whole horizon.
+- **Views:** Mode, Decision margin (how much better the chosen mode is than
+  the next-best mode), and Current.
+- **Resolution:** 1% by default, 0.5% for boundary inspection, with the same
+  zoom control as the other charts. SoC labels are every 10% at 1% and every
+  5% at 0.5%.
+- **Currents:** only commandable integer amps are evaluated: idle at 0 A,
+  charge at the configured minimum up to the charge limit, and discharge at
+  the configured minimum up to the discharge limit. A non-derated Wallbox
+  therefore uses 3–32 A and −3 to −32 A; a derated one uses its own limits.
+- **Near ties:** cells within 1p of the next-best mode are hatched. Their exact
+  current is not economically meaningful; a small forecast change can flip it.
+- **Load forecast:** if the run had no grid-load profile, the page says so
+  prominently. Forecasts use measured days only, up to 28 days; missing days
+  are not filled with zero or a base-load prior. A short window is shown as
+  low confidence through its measured-day count, not as a lower or higher
+  load. The DP plans from the net grid-load series (`grid − Wallbox`), whose
+  stored key remains `house` for compatibility. Negative values are kept as
+  export rather than clipped, so observed solar surplus is visible to the
+  follow arcs. The policy page still labels historical runs that used the old
+  blended or prior input.
+- **Direction uncertainty:** a slot that has never seen surplus (or never seen
+  house import above the follow gate) still gets a small synthetic hedge
+  sample, weighted as half a pseudo-day (`0.5 / (measured_days + 1)`) and
+  split between the missing directions. The hedge keeps a bidirectional arc
+  available without assuming the event is certain; the policy page shows the
+  assumed weight. It is only added in daylight when solar is configured, and
+  never in forced or supplier-session slots.
+- **Follow modes:** where the heuristic's economic gate is available, the map
+  can choose *follow house conservative*, *follow house aggressive*, *follow
+  bidirectional conservative/aggressive* or *follow solar*. Fixed
+  charge/discharge arcs remain available, so the planner can still prefer an
+  exact current. A feasible bidirectional arc replaces the corresponding
+  one-direction follows; the one-direction arcs return only when the
+  bidirectional arc cannot reach that SoC's floor or cap. The selected slot
+  shows the conservative and aggressive house-import gates and floors.
+  Follow-house and follow-solar options show the current at which support
+  starts (for example `≥3 A`), because the live loop varies with the measured
+  load up to the Wallbox limit. Bidirectional follows still show their signed
+  charge/discharge range.
+
+Below the map, the selected slot is collapsed into contiguous SoC bands, and
+a selected cell lists every feasible action with its immediate cost, future
+cost, total energy cost, ranking score and margin over the best action. The
+"Why this action?" box explains the chosen mode from the slot price, load,
+session and target.
+
+The policy is computed from the run's recorded inputs, not today's forecast,
+and from the planner parameters stored with the run. Runs recorded before
+parameter capture show a banner: they are replayed with the current efficiency
+model and limits, so they can differ from the stored plan. New runs store the
+model table, capacity, step, current limits, floors and target.
+
+For today the page defaults to the latest run; for a past day it defaults to
+the first run of that day. The run selector allows any recorded run to be
+inspected.
+
+The shadow planner currently uses a 0.1% SoC grid. A 0.5% grid combined with
+integer currents made several currents round to the same SoC step, producing
+sawtooth current choices where the alternatives were economically almost
+identical. The finer grid removes most of that artefact; near-ties are still
+marked.
+
+The policy action space now includes fixed half-hour currents plus follow
+modes. Each fixed arc is scored using the **expected grid cost over the slot's
+grid-load histogram**, not just the median. The follow arcs apply a per-sample
+rule: follow-house discharges to cover positive grid load above the
+heuristic's conservative/aggressive activation gate; follow-solar charges from
+negative net load (surplus). A bidirectional follow arc applies both rules to
+the same samples: charge when a sample has surplus, discharge when it reaches
+the gate, otherwise idle. It is one expected transition, not a charge×discharge
+current-pair search, so the algorithm stays linear in the number of arcs and
+samples. The DP still keeps only the SoC state; load is exogenous, so these are
+additional arcs, not additional dimensions.
+
+A bidirectional arc is offered when the slot has both a usable surplus and at
+least one sample that reaches the relevant house-follow gate. When one
+direction has never been observed, a small hedge sample supplies it (see
+**Direction uncertainty** above), so the arc can still be chosen as a priced
+hedge. The conservative and aggressive variants use their own gate and floor.
+When a bidirectional arc is feasible from a given SoC it suppresses the
+matching one-direction arc (solar, conservative house or aggressive house);
+that one-direction arc remains available at SoCs where its bidirectional
+counterpart cannot be applied.
+
+A **discharge follow** (hybrid) arc is an unconditional floor plus follow: the
+floor always discharges, and the current follows the house load above it. It
+has no activation gate. Follow arcs are generated for the fixed discharge
+currents selected by the baseline plan, plus neighbours and the fallback set;
+that candidate set is shared across the horizon. It is not generated for every
+integer current — the all-floors experiment was worse because the extra arcs
+added poor options, and a per-slot candidate set was much cheaper but gave up
+most of the saving. A floor at the slot's discharge limit has no follow
+headroom, so it is pruned: the fixed discharge arc already represents exactly
+the same action.
+
+The **live heuristic gate** uses the worst remaining planned export. The
+heuristic re-plans every 20 seconds, so the current action consumes far less
+than one export slot and only needs to beat that worst slot.
+
+The **DP follow gates** use the energy-weighted marginal planned export,
+because their actions are half-hour slots: a larger action can consume more
+than the worst slot, so the gate reaches the next one. The current action's
+energy demand consumes the planned export slots from worst price upward; the
+gate is the first integer current whose net gain beats that marginal slot, and
+its power equivalent is the house load at which the Wallbox would choose that
+current. The conservative mode uses the same marginal for its floor output;
+the aggressive mode scans integer currents and their measured efficiency. If
+no current clears it, that follow arc is omitted for the slot.
+
+For a dynamic-export tariff, the moving horizon runs to the last **contiguous
+slot with a published export price**. When today's series reaches midnight and
+tomorrow's prices have been published, the horizon continues across midnight
+to the end of tomorrow's published series. Unknown future export prices are
+never treated as 0p. Fixed-export tariffs still plan to the end of the local
+day. The policy page shows the horizon end, marks the day boundary, and says
+whether the horizon was limited by export prices.
+
+Agile Outgoing now fetches and stores both today's and tomorrow's series.
+Agile publishes 46 or 48 slots per day: a 46-slot day ends at 23:00 and a
+48-slot day ends at 23:30. The planner uses the last contiguous published
+slot, so tomorrow's surface normally ends at 22:30–23:00 on a 46-slot day.
+
+The shadow DP has **no fixed end-of-day SoC target**. It optimises the priced
+horizon within the configured limits:
+
+- protection floor (hard),
+- discretionary discharge floor (buffer) for ordinary fixed discharge and
+  the follow modes,
+- the hard protection floor for supplier grid-support sessions,
+- charge cap and current limits.
+
+The old 50% target is gone from the shadow planner; the live heuristic still
+uses its own target until the DP takes over. Because the horizon extends into
+tomorrow once prices arrive, later value is considered without inventing a
+fixed SoC target. A carry-over value beyond the last published price remains a
+separate decision.
+
+##### Plan-versus-actual report (`/reports/plan`)
+
+The **Plan vs Actual** link opens the report that joins the three histories
+for a day:
+
+- the shadow plan in force for each half-hour slot, and its planned SoC;
+- the continuous SoC estimate and the Wallbox's reported SoC;
+- the heuristic mode that was actually running;
+- actual EVSE charged and discharged energy, prices and session;
+- the planner's slot cost beside the measured net cost.
+
+It shows SoC MAE, bias and worst error over the slots where a plan and an
+estimate both exist, how many plan runs there were, the forecast depth, and
+planned versus actual energy. The SoC chart draws the planned trajectory in
+blue, the estimate in green and the coarse Wallbox reports as an orange dashed
+line. A later plan run supersedes an earlier one for the slots it covers, so
+the page reflects what was believed at the time rather than a hindsight fit.
+CSV is available at `/reports/plan/YYYY-MM-DD.csv`.
+
+The DP and actual net costs both include the house load and are from different
+sources (forecast versus measured), so treat the cost cards as a sanity check,
+not as an exact saving.
+
+##### Value and battery-health report (`/reports/value`)
+
+The **Battery Value** link aggregates the daily energy reports over 7, 30 or 90
+days. It shows measured battery throughput and health rather than a second
+ledger:
+
+- equivalent full cycles, defined as
+  `(DC in + DC out) / (2 × configured battery capacity)`;
+- measured charge efficiency (`DC in ÷ AC charged`), discharge efficiency
+  (`AC discharged ÷ DC out`) and their round trip;
+- daily SoC range and end-of-day SoC;
+- EVSE AC and battery DC energy, grid import/export and average daily SoC span;
+- import cost, export revenue, net grid cost and the controller's own saving;
+- saving per equivalent full cycle.
+
+The charts show the daily SoC band, equivalent cycles and daily money. The
+table links each day back to its energy report. CSV is at
+`/reports/value.csv?days=30` and JSON at `/api/reports/value?days=30`. Missing
+measurements stay blank: efficiency is not inferred from a missing counter,
+and a day with no throughput contributes no cycles.
+
+##### Component energy and weather (`/reports/component`)
+
+The **Components** link opens a per-series view for any configured energy
+channel: a solar CT clamp, a heat-pump meter, the grid, the Wallbox or the
+battery DC channel. It shows:
+
+- half-hour energy in and out for the selected series, as bars around zero;
+- the day's totals, net flow and measurement coverage;
+- a 14-day history of the same series;
+- all 48 slots with prices, session, temperature and irradiance;
+- the cached Open-Meteo temperature line and tilted-irradiance bars when
+  weather is configured and a cached snapshot covers the day.
+
+The series picker uses the labels and direction words stored with the day, so
+a solar meter can read “Generated” rather than “Out”. Weather is never fetched
+on page load: the report shows the cache and leaves the panel blank when it
+does not cover the day. CSV is at
+`/reports/component/YYYY-MM-DD.csv?series=...` and JSON at
+`/api/reports/component/YYYY-MM-DD?series=...`.
+
+##### Export performance (`/reports/export`)
+
+The **Export** link asks not just how much was exported, but whether it was
+sold well. Over 7, 30 or 90 days it compares measured export revenue with:
+
+- the achieved energy-weighted price;
+- each day's simple average export price;
+- each day's best price and the best slot in the window;
+- the share of export energy that landed in the day's top price quartile;
+- export at zero or negative prices;
+- a capacity-limited perfect-foresight ceiling: the same exported energy moved
+  into the highest-priced slots, capped at the day's largest half-hour export.
+
+The ceiling is hindsight, not a plan. The difference between it and actual
+revenue is useful for finding days when the controller exported into a weak
+part of the curve, but it is not achievable in advance. CSV is at
+`/reports/export.csv?days=30` and JSON at `/api/reports/export?days=30`.
+
+##### Data-quality report (`/reports/data-quality`)
+
+The **Data Quality** link checks the inputs behind the other reports and the
+shadow planner over 7, 30 or 90 days:
+
+- daily report presence and measured, grid, priced and SoC slot coverage;
+- whether a load-profile file exists for the day;
+- whether a shadow plan, SoC samples and heuristic decisions were recorded;
+- clock-change days;
+- weather-cache presence, age and cached hours.
+
+A completed day is **good** only when all 48 slots have measured data, a grid
+reading and a frozen price; otherwise it is **partial** or **missing**. Today
+is displayed but not scored. Missing measurements are never counted as zero,
+so a broken day cannot look like a cheap day. CSV is at
+`/reports/data-quality.csv?days=30` and JSON at
+`/api/reports/data-quality?days=30`.
+
+##### Battery telemetry (`/reports/battery-telemetry`)
+
+The **Battery telemetry** page is a passive calibration view. It records the
+reported SoC, the DC energy flowing into or out of the pack, the commanded
+current setpoint and the measured AC/DC power. Nothing on this page changes a
+control decision.
+
+Two tables are built from the local daily JSONL files:
+
+- **Energy per one-point SoC step** — the mean measured DC energy for a 1%
+  charge or discharge step, with sample count and standard deviation. This is
+  intended to replace the planner's linear fraction of pack capacity once
+  enough data has accumulated. When the reported SoC jumps by 2–5 points, the
+  measured energy is split evenly across the missing one-point steps; jumps
+  larger than 5 points are ignored because they are more likely to be a
+  recalibration or a missed reading. The raw transition is still stored.
+- **Power by SoC and current setpoint** — a time-weighted mean AC power in
+  each SoC/current cell, plus DC power and efficiency in the hover text. The
+  first 30 seconds of each charge or discharge run are ignored so the Wallbox
+  startup knee and state transitions do not contaminate the average. A change
+  of current setpoint or direction starts a new run; a SoC change starts a new
+  segment without restarting the settling delay. A separate summary by current
+  setpoint makes it easier to spot a sustained fall in power at a familiar
+  current, which is the pattern expected from thermal throttling.
+
+Data lives under `data/state/battery_telemetry/` as one
+`.power_segments.jsonl` and one `.soc_steps.jsonl` file per local day. InfluxDB
+is not required. There is no temperature sensor in the controller, so
+throttling must currently be inferred from power loss rather than measured
+directly.
+
 #### Logging Section
 - `file_level`: Logging level for file output (DEBUG, INFO, WARNING, ERROR, CRITICAL)
 - `console_level`: Logging level for console output (DEBUG, INFO, WARNING, ERROR, CRITICAL)
@@ -666,12 +2003,161 @@ crontab -e
 
 The script is idempotent - it only exports dates that haven't been backed up yet, making it safe to run multiple times.
 
+### Analysis Export
+
+For research rather than backup, `export_influxdb_range.py` extracts a
+selected date range and field set as one tidy long CSV:
+
+```bash
+# Discover the field names in the configured bucket
+python -m evse_controller.tools.export_influxdb_range --list-fields
+
+# Five-minute means for a year
+python -m evse_controller.tools.export_influxdb_range \
+    --start 2026-01-01 --end 2027-01-01 \
+    --resolution 5m --output data/analysis/influx_2026.csv.gz
+
+# Raw samples for a short investigation
+python -m evse_controller.tools.export_influxdb_range \
+    --start 2026-11-01 --end 2026-11-08 \
+    --fields solar,heat_pump,grid,evse \
+    --resolution raw --batch-days 1
+```
+
+The output columns are `timestamp,series,value`, so the file can be joined
+directly with weather, daily-report or load-profile data. Timestamps are
+written in local time with an explicit offset; use `--timezone Europe/London`
+for a reproducible zone. Configuration follows the same precedence as
+`analyse_efficiency.py`: CLI flags, then `INFLUXDB_*` environment variables,
+then the `influxdb` section of `data/config/config.yaml`. The tool uses the
+configured bucket and measurement, supports `--resolution raw` or an
+`aggregateWindow` duration such as `5m`, `30m` or `1h`, and pages long ranges
+with `--batch-days`. It does not require pandas.
+
+This tool is optional and only useful when InfluxDB logging is enabled. The
+daily backup script above remains the right choice for long-term backups; the
+range exporter is for analysis and weather-correlation work.
+
+### Weather-component audit
+
+Once the InfluxDB and historical-weather CSVs are in `data/analysis`, run:
+
+```bash
+python -m evse_controller.tools.analyse_weather_components \
+    --latitude 51.5 --longitude -3.2 \
+    --output-dir data/analysis/weather_component_audit
+```
+
+It aligns both exports in UTC, aggregates the five-minute energy data to
+hourly means, and writes:
+
+- `summary.json` — coverage, correlations and counts;
+- `solar_by_month_hour.csv` — solar ratio by month and local clock hour;
+- `solar_by_sun_position.csv` — solar ratio by actual sun elevation/azimuth;
+- `solar_by_gti.csv` — solar output by tilted-irradiance bin, exposing inverter
+  clipping;
+- `heatpump_by_temperature.csv` — heat-pump power by outdoor-temperature bin;
+- `heatpump_daily.csv` — daily heat-pump kWh versus daily mean temperature.
+
+Pass `--inverter-limit-kw` to record the AC limit in the summary and count
+hours at or above it. The GTI table shows the plateau directly even when the
+measured maximum is slightly below the nominal limit.
+
+The sun-position table uses the NOAA solar equations, including the equation
+of time, so the shading analysis follows the sun rather than the clock. The
+tool uses the configured weather geometry by default; pass `--latitude` and
+`--longitude` when running against a copied dataset without that config.
+
+To fit and evaluate the capped solar model:
+
+```bash
+python -m evse_controller.tools.fit_solar_forecast \
+    --kwp 4.7 --inverter-limit-kw 3.6 \
+    --latitude 51.5 --longitude -3.2 \
+    --test-days 60
+```
+
+The model is:
+
+```text
+P_dc = kWp × GTI/1000 × performance_ratio × shade(elevation, azimuth)
+P_ac = min(P_dc, inverter_limit)
+```
+
+The performance ratio is fitted from high-irradiance, unclipped samples, and
+the shading mask is learned from the installation's own measurements by sun
+position. The last `--test-days` are held out for evaluation. Outputs are
+written under `data/analysis/solar_model/`: `model.json`, `evaluation.csv` and
+`summary.json`. The standalone model is the forecast-quality stage; its solar
+component is embedded in the combined net-grid model below, which Learn
+forecast uses for DP control.
+
+To fit and evaluate the heat-pump model:
+
+```bash
+python -m evse_controller.tools.fit_heatpump_forecast \
+    --test-days 60 --output-dir data/analysis/heatpump_model
+```
+
+It learns a per-slot daily profile plus a temperature response within each
+slot. The slot profile captures regular hot-water cycles and thermostat
+behaviour; temperature bins capture weather compensation and cold-day
+running. Sparse temperature bins fall back to the slot profile, and P50/P90
+are both stored. Outputs are `model.json`, `evaluation.csv` and `summary.json`
+under `data/analysis/heatpump_model/`.
+
+To compare the combined component forecast with net-grid persistence:
+
+```bash
+python -m evse_controller.tools.evaluate_net_grid_forecast \
+    --kwp 4.7 --inverter-limit-kw 3.6 \
+    --latitude 51.5 --longitude -3.2 \
+    --test-days 60
+```
+
+It fits the baseload profile, solar model and heat-pump model on the training
+period, then forecasts:
+
+```text
+net_grid = baseload(slot) + heat_pump(T) − solar(GTI)
+```
+
+and compares it with the per-slot median net grid. Outputs are
+`model.json`, `evaluation.csv` and `summary.json` under
+`data/analysis/net_grid_model/`.
+
+The comparison should use `data/analysis/weather_forecast_history.csv.gz`,
+not the reanalysis archive, for a realistic forecast-skill test. Against the
+historical forecast weather, the component forecast beat slot persistence in
+all four seasonal holdouts (last 60 days each):
+
+| Test window ends | Component MAE | Persistence MAE |
+|---|---:|---:|
+| 2026-02-15 | 0.339 kW | 0.369 kW |
+| 2026-05-15 | 0.432 kW | 0.939 kW |
+| 2026-08-15 | 0.351 kW | 1.110 kW |
+| 2026-11-12 | 0.313 kW | 0.462 kW |
+
+The winter improvement is modest; spring and summer improve substantially
+because the persistence profile cannot anticipate the solar and heat-pump
+seasonal shift. Weather forecast errors were small enough not to erase the
+gain: temperature MAE about 0.98°C, tilted-irradiance MAE about 45 W/m².
+
+These are still holdout backtests with a stitched historical forecast series,
+not a live control result. The combined component forecast is now available to
+the shadow DP as **Learn forecast**, where it controls using the component
+load instead of the recorded profile. The backtest pages still score the
+recorded baseline; the A/B component comparison and the forecast-skill report
+remain the evidence to check before trusting it in control.
+
 ## API Documentation
 
 The system provides a REST API that can be explored and tested using the built-in Swagger UI:
 
-1. Start the application using `python -m evse_controller.app`
-2. Open a web browser and navigate to `http://localhost:5000/api/docs`
+1. Start the application with `./install.sh` or
+   `poetry run python -m evse_controller.app`
+2. Open a web browser and navigate to `http://localhost:5000/api/docs` (or the
+   port chosen with `--port`)
 3. The Swagger UI provides:
    - Interactive documentation for all API endpoints
    - The ability to test API calls directly from your browser
@@ -693,6 +2179,25 @@ If using VS Code (recommended):
    - Type "Python: Select Interpreter"
    - Choose the interpreter from your virtual environment (in the project's `.venv` directory)
 
+## Capturing a control-loop stall
+
+If the controller stops updating or the dashboard overrides appear to be
+ignored, capture the live state before restarting it:
+
+```bash
+./deploy/capture-stall.sh
+```
+
+Run it with `sudo` if you also want the kernel stack and `dmesg`; otherwise it
+still collects the watchdog output (`stall-markers.txt`), the complete
+`evse.log*` set, process/CPU state, memory and disk pressure, and network
+sockets. It writes a timestamped `stall-capture-*.tar.gz` in the project root;
+copy that to the development machine for analysis.
+
+For a container install, run the same script inside the controller container
+with the data directory mounted, or copy the log volume and run the script on
+the host against that copy.
+
 ## Limitations
 
 - Currently only supports Wallbox Quasar for EVSE and Shelly EM for power monitoring. Other devices would require new interface implementations.
@@ -700,10 +2205,11 @@ If using VS Code (recommended):
 - The Wallbox occasionally requires automatic restarts due to Modbus communication issues, causing approximately 6 minutes of downtime when this occurs. Manual power cycling might be needed 3-4 times per year. The reset log names the last Modbus error, all documented Wallbox status codes are mapped, and a single raw state-0 read is treated as transient until the next poll confirms it.
 - The web interface is designed for local network use and doesn't include authentication or security features for remote access.
 - The web interface currently has limited accessibility features. Users requiring screen readers or keyboard-only navigation may experience difficulties. If you need accessibility features, please open an issue on GitHub to discuss your requirements.
+- The control loop is a single thread. If it ever stops making progress, `ControlLoopWatchdog` logs `CONTROL LOOP STALLED` with every live thread's stack after 120 seconds. That dump is the first thing to check in `evse.log` if the plan stops updating or dashboard overrides appear to be ignored.
 
 ## Roadmap
 
-* Work on a general smart tariff driver that would minimise costs for any tariff.
+* Work on a general **smart tariff** driver that would minimise costs for any tariff. The price/session contract and migration plan are in [`reports/smart-tariff/SPEC.md`](reports/smart-tariff/SPEC.md); the daily report now prices through that contract.
 * A forecast layer and dynamic-programming planner are designed in [`reports/dp/ROADMAP.md`](reports/dp/ROADMAP.md).
 
 ## Explanatory video
@@ -746,7 +2252,7 @@ Always follow local electrical codes and safety regulations when installing powe
 
 This project includes several documentation files:
 
-- [CONTAINER_GUIDE.md](CONTAINER_GUIDE.md) - Instructions for running as a persistent service with container-based deployment
+- [CONTAINER_GUIDE.md](CONTAINER_GUIDE.md) - Recommended permanent installation: container setup, supported hosts, updates, backups and standby notes
 - [CONTRIBUTING.md](CONTRIBUTING.md) - Guidelines for contributing to the project
 - [TESTING_CHECKLIST.md](TESTING_CHECKLIST.md) - Checklist for testing features and functionality
 - [TODO.md](TODO.md) - Current development tasks and roadmap items

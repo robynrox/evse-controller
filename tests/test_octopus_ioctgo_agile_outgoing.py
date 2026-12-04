@@ -2,9 +2,12 @@
 
 import pytest
 from unittest.mock import Mock, patch, MagicMock
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone, time
 import json
-from evse_controller.tariffs.octopus.ioctgo_with_agile_outgoing import IOctGoWithAgileOutgoingTariff
+from evse_controller.tariffs.octopus.ioctgo_with_agile_outgoing import (
+    DecisionSnapshot,
+    IOctGoWithAgileOutgoingTariff,
+)
 from evse_controller.load_profile import SlotLoad
 from evse_controller.energy_sessions import (
     EV_AWAY,
@@ -15,7 +18,16 @@ from evse_controller.energy_sessions import (
 )
 from evse_controller.drivers.EvseController import ControlState, EvseController
 from evse_controller.drivers.Power import Power
-from evse_controller.drivers.evse.async_interface import EvseAsyncState
+from evse_controller.drivers.evse.async_interface import (
+    EvseAsyncState,
+    EvseState,
+)
+from evse_controller.ev_readiness import (
+    EvReadinessTarget,
+    ev_readiness_store,
+)
+from evse_controller.planner.version import SOLVER_VERSION
+from evse_controller.control_overrides import LiveOverride
 from evse_controller.utils.config import config, Config
 
 
@@ -27,9 +39,13 @@ def create_test_state(battery_level: int, current: float = 0.0) -> EvseAsyncStat
     return state
 
 
-def create_mock_agile_rates():
+def create_mock_agile_rates(base_date=None):
     """Create mock Agile Outgoing rates for testing.
-    
+
+    ``base_date`` keeps the generated series on the same local day as the
+    tariff's mocked clock.  It defaults to today so existing direct callers
+    keep working.
+
     Creates a realistic rate profile with:
     - Low rates overnight (00:00-05:30): 3-5p
     - Medium rates morning (05:30-16:00): 8-12p
@@ -37,7 +53,9 @@ def create_mock_agile_rates():
     - Medium rates night (19:00-23:30): 10-15p
     """
     rates = []
-    base_date = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    base_date = (base_date or _fixed_test_now()).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
     
     # Define rate profile (hour, minute, rate_p)
     rate_profile = [
@@ -71,16 +89,47 @@ def create_mock_agile_rates():
     return rates
 
 
-def _build_tariff(state_path=None) -> IOctGoWithAgileOutgoingTariff:
-    """Create a tariff instance with the Wallbox thread mocked out."""
+def _fixed_test_now(hour: int = 12, minute: int = 0) -> datetime:
+    """A deterministic local clock for tariff tests.
+
+    Tests must not depend on the wall-clock hour.  Values such as the
+    self-use threshold and export plans are based on the prices still ahead
+    today, so a late-evening test run would otherwise see the cheap window
+    already open and assert against different numbers.  Keeping today's date
+    preserves the tests that compare with ``datetime.now().date()``.
+    """
+    return datetime.now().replace(
+        hour=hour, minute=minute, second=0, microsecond=0
+    )
+
+
+def _build_tariff(state_path=None, now=None) -> IOctGoWithAgileOutgoingTariff:
+    """Create a tariff instance with the Wallbox thread and clock mocked out."""
+    fixed_now = now or _fixed_test_now()
     mock_thread = Mock()
     mock_thread.getBatteryChargeLevel = Mock(return_value=75)
     mock_thread.get_state = Mock(return_value={})
 
-    with patch('evse_controller.drivers.evse.wallbox.wallbox_thread.WallboxThread.get_instance',
-               return_value=mock_thread):
+    with patch(
+        'evse_controller.drivers.evse.wallbox.wallbox_thread.WallboxThread.get_instance',
+        return_value=mock_thread,
+    ), patch.object(
+        IOctGoWithAgileOutgoingTariff,
+        "get_current_datetime",
+        return_value=fixed_now,
+    ), patch.object(
+        IOctGoWithAgileOutgoingTariff,
+        "_fetch_rates_async",
+    ), patch.object(
+        IOctGoWithAgileOutgoingTariff,
+        "_fetch_import_rates_async",
+    ):
         tariff = IOctGoWithAgileOutgoingTariff(state_path=state_path)
-    tariff.agile_rates = create_mock_agile_rates()
+    # Tests that need another hour call set_time_functions afterwards.  This
+    # default keeps every other test on the same deterministic clock,
+    # including the values cached during construction.
+    tariff.set_time_functions(datetime_func=lambda: fixed_now)
+    tariff.agile_rates = create_mock_agile_rates(base_date=fixed_now)
     tariff._planned_export_slots = []  # No planned exports for these tests
     return tariff
 
@@ -201,16 +250,16 @@ class TestSelfUseValueThreshold:
 
     def test_dynamic_threshold_late_day(self, agile_tariff):
         """Test dynamic threshold approaches minimum late in the day."""
-        # At slot 43 (21:30), remaining slots = 47 - 43 = 4
-        # Dynamic threshold = 60% + (4 × 1.0%) = 64%
-        # SoC 50% < 64%, should store via Tier 2
+        # At slot 43 (21:30), remaining slots = 47 - 43 = 4.
+        # With the wider default bulk floor (35%), the dynamic threshold is
+        # 35% + (4 × 1.0%) = 39%.
         result = agile_tariff._should_use_bidirectional_mode(
             current_slot=43,
             current_export_rate_p=10.0,  # Below self-use threshold
-            soc_percent=50
+            soc_percent=30
         )
-        # SoC 50% < 64% dynamic threshold, so Tier 2 applies
-        assert result is True, "Late day: SoC below dynamic threshold (50% < 64%), Tier 2 applies"
+        # SoC 30% < 39% dynamic threshold, so Tier 2 applies
+        assert result is True, "Late day: SoC below dynamic threshold (30% < 39%), Tier 2 applies"
 
 
 class TestFutureExportOptimization:
@@ -307,7 +356,7 @@ class TestPlannedExportSlotExplanation:
     @staticmethod
     def _set_two_peak_rates(tariff, now_slot=24, now_rate=21.4, later_slot=32,
                             later_rate=30.5, default=5.0):
-        base = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        base = _fixed_test_now().replace(hour=0, minute=0, second=0, microsecond=0)
         rates = []
         for slot in range(48):
             start = base + timedelta(minutes=30 * slot)
@@ -716,11 +765,12 @@ class TestEnergyShortfall:
         The shipped default is covered in test_config_class; keeping it out of
         these examples preserves their 55% house-floor arithmetic.
         """
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 60)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 55)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 60)
 
     @staticmethod
     def _set_time(tariff, hour, minute=0):
-        fixed = datetime.now().replace(
+        fixed = _fixed_test_now().replace(
             hour=hour, minute=minute, second=0, microsecond=0
         )
         tariff.set_time_functions(datetime_func=lambda: fixed)
@@ -742,49 +792,47 @@ class TestEnergyShortfall:
         assert agile_tariff._energy_shortfall is False
         assert agile_tariff._discharge_policy == "aggressive"
 
-    def test_projection_at_house_floor_is_conservative(self, agile_tariff):
-        """Exactly on the house floor still allows conservative coverage."""
+    def test_projection_at_buffer_floor_is_buffer_zone(self, agile_tariff):
+        """Exactly on the buffer floor still allows house coverage."""
         self._set_time(agile_tariff, 12, 0)
-        # 78% - 23% = 55%, exactly the floor.
+        # 78% - 23% = 55%, exactly the buffer floor.
         assert agile_tariff._update_energy_shortfall(78) is True
         assert agile_tariff._energy_shortfall is True
-        assert agile_tariff._discharge_policy == "conservative"
+        assert agile_tariff._discharge_policy == "buffer"
         assert agile_tariff._house_discharge_inhibited is False
 
-    def test_target_headroom_is_conservative(self, agile_tariff):
-        """A projection between the floor and the target is conservative."""
+    def test_between_buffer_and_bulk_is_buffer_zone(self, agile_tariff):
+        """A projection between the floors allows either discharge bias."""
         self._set_time(agile_tariff, 12, 0)
-        # 80% - 23% = 57%: below the 60% bulk target but above the 55% floor.
+        # 80% - 23% = 57%: below the 60% bulk floor but above the 55% buffer.
         assert agile_tariff._update_energy_shortfall(80) is True
         assert agile_tariff._energy_shortfall is True
-        assert agile_tariff._discharge_policy == "conservative"
+        assert agile_tariff._discharge_policy == "buffer"
 
-    def test_house_floor_can_be_configured(self, agile_tariff, monkeypatch):
-        """The margin is configuration, not a hidden constant."""
-        monkeypatch.setattr(config, "HOUSE_LOAD_MARGIN_PERCENT", 10)
-        # 59% - 3% = 56%, below the 60% target but above the 50% floor.
+    def test_buffer_floor_can_be_configured(self, agile_tariff, monkeypatch):
+        """The buffer is an explicit percentage, not a margin."""
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 50)
+        # 59% - 3% = 56%, below the 60% bulk floor but above the 50% buffer.
         self._set_time(agile_tariff, 22, 0)
-        assert agile_tariff._house_load_floor_soc() == 50
+        assert agile_tariff._buffer_floor_soc() == 50
         assert agile_tariff._update_energy_shortfall(59) is True
-        assert agile_tariff._discharge_policy == "conservative"
+        assert agile_tariff._discharge_policy == "buffer"
 
-        monkeypatch.setattr(config, "HOUSE_LOAD_MARGIN_PERCENT", 0)
-        assert agile_tariff._house_load_floor_soc() == 60
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 60)
+        assert agile_tariff._buffer_floor_soc() == 60
         assert agile_tariff._update_energy_shortfall(59) is True
         assert agile_tariff._discharge_policy == "idle"
 
-    def test_house_floor_is_clamped_to_the_absolute_minimum(
-        self, agile_tariff, monkeypatch
-    ):
-        """A low target plus a large margin must not floor below the reserve."""
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 25)
-        monkeypatch.setattr(config, "HOUSE_LOAD_MARGIN_PERCENT", 10)
-        assert agile_tariff._house_load_floor_soc() == 25
+    def test_buffer_floor_is_explicit(self, agile_tariff, monkeypatch):
+        """A low buffer is honoured as configured."""
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 25)
+        assert agile_tariff._buffer_floor_soc() == 25
 
-    def test_negative_margin_is_treated_as_zero(self, agile_tariff, monkeypatch):
-        """Bad configuration must not raise the floor above the target."""
-        monkeypatch.setattr(config, "HOUSE_LOAD_MARGIN_PERCENT", -5)
-        assert agile_tariff._house_load_floor_soc() == 60
+    def test_buffer_can_sit_below_bulk(self, agile_tariff, monkeypatch):
+        """The buffer is the lower discretionary floor."""
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 50)
+        assert agile_tariff._buffer_floor_soc() == 50
+        assert agile_tariff._bulk_floor_soc() == 60
 
     def test_unknown_soc_clears_shortfall(self, agile_tariff):
         """An unknown SoC should not leave a stale shortfall flag."""
@@ -798,14 +846,14 @@ class TestEnergyShortfall:
         agile_tariff.calculate_export_plan(77)
         assert agile_tariff._energy_shortfall is True
 
-    def test_export_planning_still_uses_the_bulk_target(
+    def test_export_planning_still_uses_the_bulk_floor(
         self, agile_tariff, monkeypatch
     ):
-        """The flexibility margin must not add export slots."""
+        """Changing the buffer must not add or remove export slots."""
         self._set_time(agile_tariff, 12, 0)
-        monkeypatch.setattr(config, "HOUSE_LOAD_MARGIN_PERCENT", 0)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 55)
         target_plan = agile_tariff.calculate_export_plan(100)
-        monkeypatch.setattr(config, "HOUSE_LOAD_MARGIN_PERCENT", 50)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 25)
         flexible_plan = agile_tariff.calculate_export_plan(100)
 
         assert target_plan
@@ -814,9 +862,9 @@ class TestEnergyShortfall:
     def test_get_control_state_bidirectional_in_shortfall(self, agile_tariff):
         """Shortfall should force bidirectional mode, even if export is otherwise better."""
         self._set_time(agile_tariff, 12, 0)
-        # 50% against a 40% stage-1 floor leaves little headroom, so the pack
-        # is still in conservative mode rather than inhibited.
-        state = create_test_state(50)
+        # 80% - 23% = 57%, inside the 55-60% buffer zone, so the pack is in
+        # conservative coverage rather than inhibited.
+        state = create_test_state(80)
 
         control_state, _, _, reason = agile_tariff.get_control_state(state, 12 * 60)
 
@@ -826,18 +874,18 @@ class TestEnergyShortfall:
     def test_get_control_state_inhibits_discharge_below_absolute_floor(
         self, agile_tariff, monkeypatch
     ):
-        """A projection below the absolute minimum stops discharge entirely."""
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 40)
+        """A projection below the hard floor stops discharge entirely."""
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 40)
         self._set_time(agile_tariff, 12, 0)
         # The stage-1 planner treats ordinary slots as idle, so the running
         # minimum is the current SoC.  At 30% the pack is above the 25%
-        # physical reserve but below the configured 40% absolute floor.
+        # physical reserve but below the configured 40% hard floor.
         state = create_test_state(30)
 
         control_state, _, _, reason = agile_tariff.get_control_state(state, 12 * 60)
 
         assert control_state == ControlState.LOAD_FOLLOW_BIDIRECTIONAL
-        assert "absolute minimum" in reason.lower()
+        assert "hard floor" in reason.lower()
         snapshot = agile_tariff._decision_snapshot
         assert snapshot.decision_tier == "absolute_floor"
         assert snapshot.discharge_min_a == 0
@@ -892,7 +940,7 @@ class TestEnergyShortfall:
         snapshot = agile_tariff._decision_snapshot
 
         assert snapshot.mode.startswith(
-            "Do not charge — surplus worth more exported"
+            "Do not charge — no solar current beats the export price"
         )
         assert snapshot.charge_min_a == pytest.approx(0.0)
         agile_tariff.set_home_demand_levels(controller, state, 12 * 60)
@@ -927,11 +975,12 @@ class TestSessionAwareSocProjection:
     @pytest.fixture(autouse=True)
     def _sixty_percent_target(self, monkeypatch):
         """Pin the 60% target used by these projection examples."""
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 60)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 55)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 60)
 
     @staticmethod
     def _set_time(tariff, hour, minute=0):
-        fixed = datetime.now().replace(
+        fixed = _fixed_test_now().replace(
             hour=hour, minute=minute, second=0, microsecond=0
         )
         tariff.set_time_functions(datetime_func=lambda: fixed)
@@ -1056,9 +1105,13 @@ class TestSessionAwareSocProjection:
         )
 
     def test_export_plan_uses_the_session_aware_projection(
-        self, agile_tariff, tmp_path
+        self, agile_tariff, tmp_path, monkeypatch
     ):
         """A free session creates headroom that the planner can spend."""
+        # This case needs the bulk floor at the old priority-export level so
+        # the free session can create real headroom from a 25% start.
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 25)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 25)
         store = self._store(agile_tariff, tmp_path)
         start = self._set_time(agile_tariff, 12, 0)
         agile_tariff.FULL_CHARGE_SLOT_SOC_GAIN_PERCENT = 5.0
@@ -1124,11 +1177,42 @@ class TestSessionAwareSocProjection:
             expected
         )
         # Without the away window the projection is 54%, below the 55% floor.
-        # With the away window it is 56%: above the house floor but below the
-        # 60% bulk target, so it is conservative rather than short.
+        # With the away window it is 56%: above the buffer floor but below
+        # the 60% bulk floor, so it is in the buffer zone rather than short.
         assert agile_tariff._update_energy_shortfall(77) is True
-        assert agile_tariff._discharge_policy == "conservative"
+        assert agile_tariff._discharge_policy == "buffer"
         assert agile_tariff._projected_soc_at_2330 == pytest.approx(expected)
+
+    def test_away_estimate_reduces_the_projection(
+        self, agile_tariff, tmp_path
+    ):
+        store = self._store(agile_tariff, tmp_path)
+        start = self._set_time(agile_tariff, 12, 0)
+        session = EnergySession(
+            EV_AWAY,
+            start.replace(hour=18, minute=0),
+            start.replace(hour=19, minute=0),
+            energy_kwh=24.0,
+            margin_percent=0.0,
+        )
+        store.add(session)
+
+        loss = session.soc_loss_percent(agile_tariff.SOC_CAPACITY_KWH)
+        expected = (
+            77
+            - 21 * agile_tariff.NON_EXPORT_SLOT_SOC_LOSS_PERCENT
+            - loss
+        )
+
+        path = agile_tariff._soc_projection_path(77, 24)
+        away = [entry for entry in path if entry[2] == "away"]
+        assert len(away) == 2
+        first_away = 77 - 12 * agile_tariff.NON_EXPORT_SLOT_SOC_LOSS_PERCENT
+        assert away[0][1] == pytest.approx(first_away - loss / 2)
+        assert away[1][1] == pytest.approx(first_away - loss)
+        assert agile_tariff._project_soc_at_2330(77, 24) == pytest.approx(
+            expected
+        )
 
     def test_away_slots_are_not_export_targets(self, agile_tariff, tmp_path):
         store = self._store(agile_tariff, tmp_path)
@@ -1247,6 +1331,46 @@ class TestDischargeActivation:
 
         assert 0 < at_eight < at_zero < 720
 
+    def test_zero_margin_gives_a_lower_shutdown_threshold(self, agile_tariff):
+        self._ledger(agile_tariff, dc_kwh=1.0, cost_gbp=0.08)
+
+        on = agile_tariff.discharge_activation_threshold_w(
+            0.0, import_rate_p=30.0
+        )
+        off = agile_tariff.discharge_activation_threshold_w(
+            0.0, import_rate_p=30.0, margin_p=0.0
+        )
+
+        assert 0 < off < on < 720
+
+    def test_running_discharge_recomputes_without_the_margin(
+        self, agile_tariff
+    ):
+        self._ledger(agile_tariff, dc_kwh=1.0, cost_gbp=0.0)
+        slot = 24
+        agile_tariff._aggressive_slot_gates = {
+            slot: {"activation_w": 500.0}
+        }
+
+        assert agile_tariff._current_discharge_activation_w(
+            slot, 12 * 60, aggressive=True, discharge_on=False
+        ) == pytest.approx(500.0)
+        assert agile_tariff._current_discharge_activation_w(
+            slot, 12 * 60, aggressive=True, discharge_on=True
+        ) == pytest.approx(0.0)
+
+    def test_discharge_is_active_uses_current_or_power(self):
+        state = create_test_state(50)
+        state.current = -3
+        assert IOctGoWithAgileOutgoingTariff._discharge_is_active(state)
+
+        state.current = 0
+        state.power_watts = -800.0
+        assert IOctGoWithAgileOutgoingTariff._discharge_is_active(state)
+
+        state.power_watts = 0.0
+        assert not IOctGoWithAgileOutgoingTariff._discharge_is_active(state)
+
     def test_negative_export_price_raises_the_threshold(self, agile_tariff):
         """Paying to export means the forced excess hurts more, not less."""
         self._ledger(agile_tariff, dc_kwh=1.0, cost_gbp=0.08)
@@ -1286,14 +1410,14 @@ class TestDischargeActivation:
         assert current_235 >= 5
         assert at_235 > at_22
 
-    def test_uncommitted_export_alternative_raises_the_gate(
+    def test_planned_export_alternative_raises_the_gate(
         self, agile_tariff, monkeypatch
     ):
-        """A better unplanned slot is a real alternative for the energy."""
+        """A worse planned slot is the marginal alternative for the energy."""
         monkeypatch.setattr(config, "IMPORT_HIGH", 30.0)
         self._ledger(agile_tariff, dc_kwh=10.0, cost_gbp=1.0)  # 10p DC
 
-        # No better slot ahead: the cheap ledger cost sets a modest gate.
+        # No planned export ahead: the cheap ledger cost sets a modest gate.
         TestStageOneExportBudget._set_rates(
             agile_tariff, {24: 5.0}, default=0.0
         )
@@ -1302,13 +1426,13 @@ class TestDischargeActivation:
         )
         assert 0 < without_better["activation_w"] < 720
 
-        # The same slot with a 26p uncommitted export ahead: spending the
-        # energy now forgoes that sale, so the gate rises above 720 W.
+        # A planned 26p export ahead: spending the energy now forgoes that
+        # sale, so the gate rises above 720 W.
         TestStageOneExportBudget._set_rates(
             agile_tariff, {24: 5.0, 36: 26.0}, default=0.0
         )
         with_better = agile_tariff._aggressive_slot_gate(
-            24, planned_slots=set()
+            24, planned_slots={36}
         )
         assert with_better["alternative_rate_p"] == pytest.approx(26.0)
         assert with_better["activation_w"] > without_better["activation_w"]
@@ -1324,6 +1448,41 @@ class TestDischargeActivation:
         assert agile_tariff.discharge_activation_threshold_w(
             45.0, import_rate_p=30.0
         ) == agile_tariff.NEVER_DISCHARGE_ACTIVATION_W
+
+    def test_hybrid_floor_gate_uses_the_floor_output_without_a_power_floor(
+        self, agile_tariff
+    ):
+        self._ledger(agile_tariff, dc_kwh=10.0, cost_gbp=1.0)
+        hurdle_p = (
+            agile_tariff._delivered_cost_per_kwh_p(11.0)
+            + agile_tariff.MIN_PROFIT_MARGIN_P_PER_KWH
+        )
+        expected = round(11.0 * 240.0 * (hurdle_p - 5.0) / (30.0 - 5.0))
+
+        gate = agile_tariff.discharge_activation_threshold_w(
+            5.0,
+            import_rate_p=30.0,
+            aggressive=False,
+            floor_current_a=11.0,
+        )
+
+        assert gate == pytest.approx(expected, abs=1)
+        assert gate < 11.0 * 240.0
+
+    def test_aggressive_hybrid_scan_starts_at_the_floor_current(
+        self, agile_tariff
+    ):
+        self._ledger(agile_tariff, dc_kwh=1.0, cost_gbp=0.0)
+        threshold, _, current = agile_tariff._aggressive_activation_scan(
+            5.0,
+            import_rate_p=30.0,
+            alternative_rate_p=0.0,
+            voltage=240.0,
+            floor_current_a=11.0,
+        )
+
+        assert threshold < agile_tariff.NEVER_DISCHARGE_ACTIVATION_W
+        assert current >= 11.0
 
     def test_conservative_mode_never_starts_below_the_minimum(
         self, agile_tariff
@@ -1404,7 +1563,7 @@ class TestEdgeCases:
 
     def test_stale_rates_are_treated_as_zero_price(self, agile_tariff):
         """Yesterday's prices must not be used after a failed fetch."""
-        yesterday = datetime.now() - timedelta(days=1)
+        yesterday = _fixed_test_now() - timedelta(days=1)
         for rate_data in agile_tariff.agile_rates:
             rate_data['start'] = rate_data['start'].replace(
                 year=yesterday.year, month=yesterday.month, day=yesterday.day
@@ -1428,7 +1587,7 @@ class TestEdgeCases:
 
     def test_no_rates_stores_instead_of_exporting(self, agile_tariff):
         """An API outage must not silently put the controller into export."""
-        fixed = datetime.now().replace(hour=22, minute=0, second=0, microsecond=0)
+        fixed = _fixed_test_now().replace(hour=22, minute=0, second=0, microsecond=0)
         agile_tariff.set_time_functions(datetime_func=lambda: fixed)
         agile_tariff.agile_rates = []
         state = create_test_state(80)
@@ -1493,7 +1652,7 @@ class TestDecisionSnapshot:
 
     @staticmethod
     def _set_time(tariff, hour, minute=0):
-        fixed = datetime.now().replace(
+        fixed = _fixed_test_now().replace(
             hour=hour, minute=minute, second=0, microsecond=0
         )
         tariff.set_time_functions(datetime_func=lambda: fixed)
@@ -1511,7 +1670,7 @@ class TestDecisionSnapshot:
         tariff._discharge_policy = (
             "idle"
             if house_floor
-            else ("conservative" if shortfall else "aggressive")
+            else ("buffer" if shortfall else "aggressive")
         )
         tariff._house_discharge_inhibited = house_floor
         tariff._discharge_inhibited = False
@@ -1627,10 +1786,11 @@ class TestDecisionSnapshot:
 
         assert "discharge ≥720 W" in html
 
-    def test_house_floor_reason_names_the_floor(
+    def test_buffer_floor_reason_names_the_floor(
         self, agile_tariff, monkeypatch
     ):
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 60)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 55)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 60)
         self._set_time(agile_tariff, 12, 0)
         self._pin_plan(
             agile_tariff, 24, 30, shortfall=True, house_floor=True
@@ -1641,17 +1801,18 @@ class TestDecisionSnapshot:
         agile_tariff.get_control_state(state, 12 * 60)
 
         snapshot = agile_tariff._decision_snapshot
-        assert "55% house floor" in snapshot.reason
+        assert "55% buffer floor" in snapshot.reason
         assert "no house discharge" in snapshot.reason
-        assert "House floor 55%" in snapshot.detail
-        assert "aggressive floor 60%" in snapshot.detail
+        assert "Buffer floor 55%" in snapshot.detail
+        assert "bulk floor 60%" in snapshot.detail
         assert snapshot.decision_tier == "house_floor"
 
-    def test_house_floor_reason_floors_the_projection(
+    def test_buffer_floor_reason_floors_the_projection(
         self, agile_tariff, monkeypatch
     ):
         """54.6% must read as 54% against a 55% floor, not 55% vs 55%."""
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 60)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 55)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 60)
         self._set_time(agile_tariff, 12, 0)
         self._pin_plan(
             agile_tariff, 24, 30, shortfall=True, house_floor=True
@@ -1662,7 +1823,7 @@ class TestDecisionSnapshot:
         agile_tariff.get_control_state(state, 12 * 60)
 
         snapshot = agile_tariff._decision_snapshot
-        assert "54% < 55% house floor" in snapshot.reason
+        assert "54% < 55% buffer floor" in snapshot.reason
         assert "no house discharge" in snapshot.reason
         assert "55% < 55%" not in snapshot.reason
         assert "projected 23:30 SoC 54%" in snapshot.detail
@@ -1767,7 +1928,7 @@ class TestDecisionSnapshot:
 
         snapshot = agile_tariff._decision_snapshot
         assert control_state == ControlState.LOAD_FOLLOW_BIDIRECTIONAL
-        assert snapshot.mode.startswith("Do not charge — surplus worth more exported")
+        assert snapshot.mode.startswith("Do not charge — no solar current beats the export price")
         assert snapshot.charge_min_a == pytest.approx(0.0)
         assert snapshot.charge_max_a == pytest.approx(0.0)
         assert "30.5p" in snapshot.reason
@@ -1811,7 +1972,7 @@ class TestDecisionSnapshot:
             "Do not charge yet — will charge from ≥5 A surplus"
         )
         assert snapshot.charge_min_a == pytest.approx(5.0)
-        assert snapshot.charge_activation_w == pytest.approx(5 * 240)
+        assert snapshot.charge_activation_w == pytest.approx(5 * 243)
         assert "Below 5 A the surplus is worth more exported" in snapshot.detail
         # The components are still reported/derivable independently.
         assert agile_tariff._minimum_harvest_charge_current_a(19.8) == pytest.approx(9.0)
@@ -1828,13 +1989,13 @@ class TestDecisionSnapshot:
                 charge_current_max=16,
                 minimum_charge_activation_power=snapshot.charge_activation_w,
                 charge_current_bias=-0.5,
-                grid_voltage=240,
+                grid_voltage=243,
             )
 
         # A 3 A surplus is below the floor, so charging stays off.
         assert charge_at(-750) == 0
         # A surplus at the floor charges at it without importing.
-        assert charge_at(-1200) == pytest.approx(5.0)
+        assert charge_at(-1250) == pytest.approx(5.0)
 
     def test_armed_floor_says_not_yet_when_the_surplus_is_below_it(
         self, agile_tariff, monkeypatch
@@ -1847,8 +2008,8 @@ class TestDecisionSnapshot:
         rather than implying the car is charging now.
         """
         monkeypatch.setattr(config, "IMPORT_HIGH", 32.26)
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 50)
-        monkeypatch.setattr(config, "HOUSE_LOAD_MARGIN_PERCENT", 5)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 45)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 50)
         TestPlannedExportSlotExplanation._set_two_peak_rates(
             agile_tariff, now_slot=44, now_rate=19.2,
             later_slot=45, later_rate=19.8, default=5.0,
@@ -1870,7 +2031,7 @@ class TestDecisionSnapshot:
             "Do not charge yet — will charge from ≥8 A surplus"
         )
         assert snapshot.charge_min_a == pytest.approx(8.0)
-        assert snapshot.charge_activation_w == pytest.approx(8 * 240)
+        assert snapshot.charge_activation_w == pytest.approx(8 * 243)
         # The tooltip explains both sides of the 8 A threshold in plain words.
         assert "Below 8 A the surplus is worth more exported" in snapshot.detail
         assert "19.5p" in snapshot.detail
@@ -1934,6 +2095,67 @@ class TestDecisionSnapshot:
         assert snapshot.charge_max_a == 0
 
 
+class TestStableDashboardMode:
+    """The dashboard line shows the armed policy, not the live crossing."""
+
+    @staticmethod
+    def _snapshot(**overrides):
+        values = dict(
+            updated_at=_fixed_test_now(),
+            mode="Do not charge yet — will charge from ≥3 A surplus",
+            reason="holding for export",
+            soc_percent=60,
+            charge_min_a=3.0,
+            charge_activation_w=720.0,
+            discharge_activation_w=1076.0,
+            discharge_aggressive=True,
+            voltage_v=240.0,
+            charge_cap_percent=97.0,
+        )
+        values.update(overrides)
+        return DecisionSnapshot(**values)
+
+    def test_stable_mode_does_not_show_the_live_waiting_state(self):
+        tariff = _build_tariff()
+
+        assert tariff._stable_mode(self._snapshot()) == (
+            "Bidir solar from +3A · house aggr from 1076W (~4.5A)"
+        )
+
+    def test_stable_mode_reserve_for_export(self):
+        tariff = _build_tariff()
+        snapshot = self._snapshot(
+            mode="Do not charge — no solar current beats the export price",
+            shortfall=True,
+            charge_min_a=0.0,
+            discharge_activation_w=tariff.NEVER_DISCHARGE_ACTIVATION_W,
+        )
+
+        assert tariff._stable_mode(snapshot) == (
+            "Reserve for export · no solar charge"
+        )
+
+    def test_stable_mode_store_solar(self):
+        tariff = _build_tariff()
+        snapshot = self._snapshot(
+            mode="Store the solar for later",
+            store_decision=True,
+            charge_min_a=5.0,
+            discharge_activation_w=None,
+        )
+
+        assert tariff._stable_mode(snapshot) == "Store solar from +5A"
+
+    def test_dashboard_mode_line_uses_the_stable_mode(self):
+        tariff = _build_tariff()
+        tariff._decision_snapshot = self._snapshot()
+
+        html = tariff.get_dashboard_html()
+
+        assert "Bidir solar from +3A" in html
+        assert "Do not charge yet" not in html
+
+
 class TestDecisionExplanation:
     """The /decision data must teach the calculation, not ask for trust."""
 
@@ -1982,8 +2204,8 @@ class TestDecisionExplanation:
 
     def _run_2229(self, agile_tariff, monkeypatch):
         monkeypatch.setattr(config, "IMPORT_HIGH", 32.26)
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 50)
-        monkeypatch.setattr(config, "HOUSE_LOAD_MARGIN_PERCENT", 5)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 45)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 50)
         TestPlannedExportSlotExplanation._set_two_peak_rates(
             agile_tariff, now_slot=44, now_rate=19.2,
             later_slot=45, later_rate=19.8, default=5.0,
@@ -2053,16 +2275,17 @@ class TestDecisionExplanation:
             "What is the surplus worth if the house uses it later?"
             in text
         )
-        assert "Charge from surplus at ≥3 A" in (
+        assert "Charge from surplus ≥3 A" in (
             explanation["answer"]["charge"]["headline"]
         )
         assert "Tier" not in text
         assert "tier" not in text
 
-    def test_shortfall_explanation_names_the_house_floor(
+    def test_shortfall_explanation_names_the_buffer_floor(
         self, agile_tariff, monkeypatch
     ):
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 60)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 55)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 60)
         TestDecisionSnapshot._set_time(agile_tariff, 12, 0)
         TestDecisionSnapshot._pin_plan(
             agile_tariff, 24, 30, shortfall=True
@@ -2078,8 +2301,8 @@ class TestDecisionExplanation:
             "Conserve energy for the house"
         )
         assert "Will the battery last until 23:30?" in text
-        assert "55% house floor" in text
-        assert "Charge from surplus at ≥3 A" in (
+        assert "55% buffer floor" in text
+        assert "Charge from surplus ≥3 A" in (
             explanation["answer"]["charge"]["headline"]
         )
 
@@ -2087,9 +2310,9 @@ class TestDecisionExplanation:
         self, agile_tariff, monkeypatch
     ):
         monkeypatch.setattr(config, "IMPORT_HIGH", 30.0)
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 60)
-        monkeypatch.setattr(config, "HOUSE_LOAD_MARGIN_PERCENT", 5)
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 25)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 55)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 60)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 25)
         TestDecisionSnapshot._set_time(agile_tariff, 12, 0)
         agile_tariff.EXPORT_SLOT_SOC_LOSS_PERCENT = 8.0
         agile_tariff.NON_EXPORT_SLOT_SOC_LOSS_PERCENT = 1.0
@@ -2101,7 +2324,7 @@ class TestDecisionExplanation:
         assert explanation["answer"]["heading"] == (
             "Reserve the pack for high-value export"
         )
-        assert "house floor" in text
+        assert "buffer floor" in text
         assert "house-offset break-even" in text
         assert "Do not discharge — holding for export" in (
             explanation["answer"]["discharge"]["headline"]
@@ -2317,7 +2540,7 @@ class TestDailySavings:
 
     @staticmethod
     def _start(tariff, hour, minute=0):
-        clock = [datetime.now().replace(
+        clock = [_fixed_test_now().replace(
             hour=hour, minute=minute, second=0, microsecond=0
         )]
         tariff.set_time_functions(datetime_func=lambda: clock[0])
@@ -2736,7 +2959,7 @@ class TestDailySavings:
         )
 
     def test_slot_savings_reset_at_midnight(self, agile_tariff):
-        old_day = datetime.now().replace(
+        old_day = _fixed_test_now().replace(
             hour=23, minute=30, second=0, microsecond=0
         ) - timedelta(days=1)
         clock = [old_day]
@@ -2766,7 +2989,7 @@ class TestDailySavings:
         self, agile_tariff
     ):
         """The report closes the previous slot before the tariff resets."""
-        old_day = datetime.now().replace(
+        old_day = _fixed_test_now().replace(
             hour=23, minute=30, second=0, microsecond=0
         ) - timedelta(days=1)
         # The clock has just passed midnight, but the tariff has not run its
@@ -2785,7 +3008,7 @@ class TestDailySavings:
 
     def test_no_accumulation_yet_is_a_zero_for_today(self, agile_tariff):
         """An active tariff with no samples yet has saved nothing today."""
-        now = datetime.now()
+        now = _fixed_test_now()
         agile_tariff.set_time_functions(datetime_func=lambda: now)
         agile_tariff._savings_day = None
         agile_tariff._saved_by_slot_gbp = [0.0] * 48
@@ -2970,7 +3193,7 @@ class TestDecisionLog:
 
     @staticmethod
     def _set_time(tariff, hour, minute, second=0):
-        fixed = datetime.now().replace(
+        fixed = _fixed_test_now().replace(
             hour=hour, minute=minute, second=second, microsecond=0
         )
         tariff.set_time_functions(datetime_func=lambda: fixed)
@@ -3049,7 +3272,7 @@ class TestStatePersistence:
 
     def test_save_then_load_restores_ledger_and_saving(self, tmp_path):
         state_path = tmp_path / "tariff-state.json"
-        now = datetime.now().replace(microsecond=0)
+        now = _fixed_test_now().replace(microsecond=0)
         first = _build_tariff(state_path=state_path)
         self._populate(first, now)
 
@@ -3077,7 +3300,7 @@ class TestStatePersistence:
 
     def test_cleanup_saves_state(self, tmp_path):
         state_path = tmp_path / "tariff-state.json"
-        now = datetime.now().replace(microsecond=0)
+        now = _fixed_test_now().replace(microsecond=0)
         tariff = _build_tariff(state_path=state_path)
         self._populate(tariff, now)
 
@@ -3096,7 +3319,7 @@ class TestStatePersistence:
 
     def test_stale_saving_resets_but_the_ledger_survives(self, tmp_path):
         state_path = tmp_path / "tariff-state.json"
-        yesterday = datetime.now().date() - timedelta(days=1)
+        yesterday = _fixed_test_now().date() - timedelta(days=1)
         state_path.write_text(
             json.dumps(
                 {
@@ -3123,13 +3346,13 @@ class TestStatePersistence:
         assert tariff._bank_cost_gbp == pytest.approx(0.58)
         assert tariff._bank_seeded is True
         # Today's total and today's export markers start clean.
-        assert tariff._savings_day == datetime.now().date()
+        assert tariff._savings_day == _fixed_test_now().date()
         assert tariff._saved_today_gbp == 0.0
         assert tariff._exported_slots == []
 
     def test_restored_ledger_is_not_seeded_again(self, tmp_path):
         state_path = tmp_path / "tariff-state.json"
-        now = datetime.now().replace(microsecond=0)
+        now = _fixed_test_now().replace(microsecond=0)
         first = _build_tariff(state_path=state_path)
         self._populate(first, now)
         first.save_state()
@@ -3166,7 +3389,7 @@ class TestStatePersistence:
                         "seeded": True,
                     },
                     "savings": {
-                        "day": datetime.now().date().isoformat(),
+                        "day": _fixed_test_now().date().isoformat(),
                         "saved_today_gbp": 0.12,
                     },
                 }
@@ -3194,11 +3417,10 @@ class TestRateFetchState:
     """The rate cache must be usable before the first successful fetch."""
 
     def test_complete_rates_check_before_first_fetch(self):
-        """A fresh process has no _last_fetch_date until a fetch stores one.
+        """A fresh process can check per-date completeness directly.
 
-        The check short-circuits on an empty rate list today, but the
-        attribute must still exist so externally supplied rates or a future
-        reordering cannot raise AttributeError.
+        ``_last_fetch_date`` is only used to detect a new day; the
+        completeness check filters the stored rates by their own date.
         """
         mock_thread = Mock()
         mock_thread.getBatteryChargeLevel = Mock(return_value=75)
@@ -3215,7 +3437,47 @@ class TestRateFetchState:
         tariff.agile_rates = create_mock_agile_rates()
 
         assert tariff._last_fetch_date is None
-        assert tariff._have_complete_rates_for_date(datetime.now().date()) is False
+        assert tariff._have_complete_rates_for_date(_fixed_test_now().date()) is True
+
+    def test_fetch_rates_from_api_requests_today_and_tomorrow(
+        self, monkeypatch
+    ):
+        import evse_controller.tariffs.octopus.ioctgo_with_agile_outgoing as module
+
+        tariff = _build_tariff()
+        calls = []
+
+        def fake_fetch(region, days, tariff_code=None):
+            calls.append((region, list(days)))
+            return []
+
+        monkeypatch.setattr(module, "fetch_rates", fake_fetch)
+
+        tariff._fetch_rates_from_api()
+
+        today = _fixed_test_now().date()
+        assert calls[0][1] == [today, today + timedelta(days=1)]
+
+    def test_complete_rates_are_checked_per_date(self):
+        tariff = _build_tariff()
+        today = _fixed_test_now().date()
+        tomorrow = today + timedelta(days=1)
+
+        def rates_for(day):
+            base = datetime.combine(day, datetime.min.time())
+            return [
+                {
+                    "start": base + timedelta(minutes=30 * index),
+                    "end": base + timedelta(minutes=30 * (index + 1)),
+                    "rate": 5.0,
+                }
+                for index in range(48)
+            ]
+
+        tariff.agile_rates = rates_for(today) + rates_for(tomorrow)
+
+        assert tariff._have_complete_rates_for_date(today) is True
+        assert tariff._have_complete_rates_for_date(tomorrow) is True
 
 
 class TestEnergySessions:
@@ -3223,7 +3485,7 @@ class TestEnergySessions:
 
     @staticmethod
     def _fixed(hour, minute=0):
-        return datetime.now().replace(
+        return _fixed_test_now().replace(
             hour=hour, minute=minute, second=0, microsecond=0
         )
 
@@ -3346,7 +3608,9 @@ class TestEnergySessions:
 
         snapshot = agile_tariff._decision_snapshot
         assert control_state == ControlState.DISCHARGE
-        assert snapshot.mode.startswith("Save Energy Session 12:00–13:00")
+        assert snapshot.mode.startswith(
+            "Save Energy Session (Max Discharge) 12:00–13:00"
+        )
         assert "grid support" in snapshot.reason.lower()
         assert "Save Energy Session" in reason
         assert snapshot.discharge_min_a == pytest.approx(
@@ -3425,7 +3689,7 @@ class TestBreakEvenExportPriority:
 
     @staticmethod
     def _set_time(tariff, hour, minute=0):
-        fixed = datetime.now().replace(
+        fixed = _fixed_test_now().replace(
             hour=hour, minute=minute, second=0, microsecond=0
         )
         tariff.set_time_functions(datetime_func=lambda: fixed)
@@ -3491,43 +3755,50 @@ class TestBreakEvenExportPriority:
         self, agile_tariff, monkeypatch
     ):
         monkeypatch.setattr(config, "IMPORT_HIGH", 30.0)
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 60)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 55)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 60)
         self._set_time(agile_tariff, 17, 0)
         agile_tariff.EXPORT_SLOT_SOC_LOSS_PERCENT = 10.0
         agile_tariff.NON_EXPORT_SLOT_SOC_LOSS_PERCENT = 1.0
 
-        # 17:00 starts at 56% and the 25% absolute minimum gives a 31% export
+        # 17:00 starts at 90% and the 60% bulk floor gives a 30% export
         # budget.  Three 10% priority exports fit (highest price first):
-        # 35 (32p), 36 (35p) and 37 (30p), ending at 26%.  The exports are
-        # allowed below the 55% house floor, but no house discharge is.
-        plan = agile_tariff.calculate_export_plan(56)
+        # 35 (32p), 36 (35p) and 37 (30p), ending at 60%.  House coverage may
+        # then spend down to the 55% buffer, but exports may not.
+        plan = agile_tariff.calculate_export_plan(90)
 
         assert plan == [35, 36, 37]
-        assert agile_tariff._project_soc_at_2330(
-            56, 34, slot_actions=agile_tariff._planned_slot_actions
-        ) == pytest.approx(26.0)
         assert agile_tariff._minimum_projected_soc(
-            56, 34, slot_actions=agile_tariff._planned_slot_actions
-        ) == pytest.approx(26.0)
-        # The remaining priority slot (34, 28p) and 38 are left idle: both
-        # are below the house floor, so there is no conservative coverage.
-        assert agile_tariff._planned_slot_actions[34] == "idle"
-        assert agile_tariff._planned_slot_actions[38] == "idle"
-        assert all(
-            action != "conservative"
-            for action in agile_tariff._planned_slot_actions.values()
-        )
+            90, 34, slot_actions=agile_tariff._planned_slot_actions
+        ) >= 55.0 - 1e-9
+        # The remaining priority slot (34, 28p) and 38 are not exported:
+        # they would cross the bulk floor.  They may be covered
+        # conservatively only while above the buffer.
+        assert agile_tariff._planned_slot_actions.get(34) != "export"
+        assert agile_tariff._planned_slot_actions.get(38) != "export"
 
     def test_shortfall_reserves_the_pack_for_a_planned_priority_export(
         self, agile_tariff, monkeypatch
     ):
         monkeypatch.setattr(config, "IMPORT_HIGH", 30.0)
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 60)
-        monkeypatch.setattr(config, "HOUSE_LOAD_MARGIN_PERCENT", 5)
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 25)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 55)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 60)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 25)
         self._set_time(agile_tariff, 12, 0)
         agile_tariff.EXPORT_SLOT_SOC_LOSS_PERCENT = 8.0
         agile_tariff.NON_EXPORT_SLOT_SOC_LOSS_PERCENT = 1.0
+        # Pin a committed plan and a shortfall projection.  With the bulk
+        # floor above the buffer, a freshly planned export normally keeps the
+        # running minimum at or above the bulk floor; this branch protects a
+        # plan committed earlier when a later projection turns short.
+        agile_tariff._last_plan_slot = 24
+        agile_tariff._prev_battery_level = 77
+        agile_tariff._planned_export_slots = [35]
+        agile_tariff._plan_cache = [35]
+        agile_tariff._planned_slot_actions = {35: "export"}
+        agile_tariff._projected_soc_at_2330 = 54
+        agile_tariff._energy_shortfall = True
+        agile_tariff._discharge_policy = "idle"
         state = create_test_state(77)
 
         control_state, _, _, _ = agile_tariff.get_control_state(
@@ -3539,7 +3810,7 @@ class TestBreakEvenExportPriority:
         assert snapshot.decision_tier == "export_reserve"
         assert snapshot.discharge_min_a == 0
         assert snapshot.discharge_max_a == 0
-        assert "house floor" in snapshot.reason
+        assert "buffer floor" in snapshot.reason
         assert "holding for" in snapshot.reason
         assert agile_tariff._planned_export_slots
         assert all(
@@ -3566,9 +3837,9 @@ class TestBreakEvenExportPriority:
     ):
         """A planned aggressive slot uses its stored gate when the band allows."""
         monkeypatch.setattr(config, "IMPORT_HIGH", 30.0)
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 60)
-        monkeypatch.setattr(config, "HOUSE_LOAD_MARGIN_PERCENT", 5)
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 25)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 55)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 60)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 25)
         TestDecisionSnapshot._set_time(agile_tariff, 11, 0)
         TestDecisionSnapshot._pin_plan(
             agile_tariff, 22, 79, shortfall=False
@@ -3602,14 +3873,14 @@ class TestBreakEvenExportPriority:
             3, agile_tariff.MAX_DISCHARGE_CURRENT
         )
 
-    def test_planned_aggressive_slot_yields_below_the_target(
+    def test_planned_aggressive_slot_executes_in_the_buffer_zone(
         self, agile_tariff, monkeypatch
     ):
-        """An aggressive plan action must not override a below-target policy."""
+        """The buffer allows either bias, so a planned aggressive slot runs."""
         monkeypatch.setattr(config, "IMPORT_HIGH", 30.0)
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 60)
-        monkeypatch.setattr(config, "HOUSE_LOAD_MARGIN_PERCENT", 5)
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 25)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 55)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 60)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 25)
         TestDecisionSnapshot._set_time(agile_tariff, 11, 0)
         TestDecisionSnapshot._pin_plan(
             agile_tariff, 22, 57, shortfall=True
@@ -3618,27 +3889,63 @@ class TestBreakEvenExportPriority:
         monkeypatch.setattr(
             agile_tariff,
             "_current_discharge_activation_w",
-            lambda *args, **kwargs: 720,
+            lambda *args, **kwargs: 275,
         )
         state = create_test_state(57)
 
         agile_tariff.get_control_state(state, 11 * 60)
 
         snapshot = agile_tariff._decision_snapshot
+        assert snapshot.discharge_aggressive is True
+        assert "aggressive discharge" in snapshot.mode
+        assert snapshot.discharge_activation_w == 275
+
+    def test_planned_aggressive_slot_yields_at_the_idle_floor(
+        self, agile_tariff, monkeypatch
+    ):
+        """An aggressive plan action must not override the idle floor."""
+        monkeypatch.setattr(config, "IMPORT_HIGH", 30.0)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 55)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 60)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 25)
+        TestDecisionSnapshot._set_time(agile_tariff, 11, 0)
+        TestDecisionSnapshot._pin_plan(
+            agile_tariff, 22, 54, shortfall=True, house_floor=True
+        )
+        agile_tariff._planned_slot_actions = {22: "aggressive"}
+        monkeypatch.setattr(
+            agile_tariff,
+            "_current_discharge_activation_w",
+            lambda *args, **kwargs: 720,
+        )
+        state = create_test_state(54)
+
+        agile_tariff.get_control_state(state, 11 * 60)
+
+        snapshot = agile_tariff._decision_snapshot
         assert snapshot.discharge_aggressive is False
-        assert "conservative discharge" in snapshot.mode
-        assert snapshot.discharge_activation_w == 720
+        assert snapshot.discharge_min_a == 0
+        assert snapshot.discharge_max_a == 0
 
     def test_dashboard_names_the_reserved_priority_plan(
         self, agile_tariff, monkeypatch
     ):
         monkeypatch.setattr(config, "IMPORT_HIGH", 30.0)
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 60)
-        monkeypatch.setattr(config, "HOUSE_LOAD_MARGIN_PERCENT", 5)
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 25)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 55)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 60)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 25)
         self._set_time(agile_tariff, 12, 0)
         agile_tariff.EXPORT_SLOT_SOC_LOSS_PERCENT = 8.0
         agile_tariff.NON_EXPORT_SLOT_SOC_LOSS_PERCENT = 1.0
+        # Pin the committed plan; the shortfall branch protects it.
+        agile_tariff._last_plan_slot = 24
+        agile_tariff._prev_battery_level = 77
+        agile_tariff._planned_export_slots = [34]
+        agile_tariff._plan_cache = [34]
+        agile_tariff._planned_slot_actions = {34: "export"}
+        agile_tariff._projected_soc_at_2330 = 54
+        agile_tariff._energy_shortfall = True
+        agile_tariff._discharge_policy = "idle"
 
         agile_tariff.get_control_state(create_test_state(77), 12 * 60)
         html = agile_tariff.get_dashboard_html()
@@ -3652,7 +3959,7 @@ class TestStageOneExportBudget:
 
     @staticmethod
     def _set_time(tariff, hour, minute=0):
-        fixed = datetime.now().replace(
+        fixed = _fixed_test_now().replace(
             hour=hour, minute=minute, second=0, microsecond=0
         )
         tariff.set_time_functions(datetime_func=lambda: fixed)
@@ -3661,7 +3968,7 @@ class TestStageOneExportBudget:
     @staticmethod
     def _set_rates(tariff, prices, default=8.0):
         """Replace the mock day with a slot -> export-price map."""
-        base = datetime.now().replace(
+        base = _fixed_test_now().replace(
             hour=0, minute=0, second=0, microsecond=0
         )
         tariff.agile_rates = []
@@ -3675,12 +3982,13 @@ class TestStageOneExportBudget:
                 }
             )
 
-    def test_high_value_exports_stop_house_discharge_below_the_target(
+    def test_high_value_exports_stop_at_the_bulk_floor(
         self, agile_tariff, monkeypatch
     ):
         monkeypatch.setattr(config, "IMPORT_HIGH", 30.0)
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 50)
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 40)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 45)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 50)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 40)
         self._set_time(agile_tariff, 9, 0)  # slot 18, 29 slots to 23:30
         agile_tariff.EXPORT_SLOT_SOC_LOSS_PERCENT = 4.0
         agile_tariff.NON_EXPORT_SLOT_SOC_LOSS_PERCENT = 1.1
@@ -3694,22 +4002,22 @@ class TestStageOneExportBudget:
 
         plan = agile_tariff.calculate_export_plan(79)
 
-        # 79% - 40% = 39% of budget; at 4% per export nine priority slots fit
-        # and the tenth would cross the floor.
-        assert len(plan) == 9
+        # 79% - 50% = 29% of export budget; at 4% per export seven priority
+        # slots fit and the eighth would cross the bulk floor.
+        assert len(plan) == 7
         assert set(plan) <= set(priority)
         assert plan == sorted(
-            sorted(priority, key=lambda slot: prices[slot], reverse=True)[:9]
+            sorted(priority, key=lambda slot: prices[slot], reverse=True)[:7]
         )
 
         actions = agile_tariff._planned_slot_actions
         minimum = agile_tariff._minimum_projected_soc(
             79, 18, slot_actions=actions
         )
-        assert minimum == pytest.approx(43.0)
+        # Exports stop at 50%; conservative house coverage may then spend
+        # down to the 45% buffer.
+        assert minimum == pytest.approx(45.5)
 
-        # The exports have spent the budget below both the 50% aggressive
-        # target and the 45% house floor, so no house discharge is planned.
         aggressive = [
             slot for slot, action in actions.items()
             if action == "aggressive"
@@ -3718,25 +4026,24 @@ class TestStageOneExportBudget:
             slot for slot, action in actions.items()
             if action == "conservative"
         ]
-        idle = [slot for slot, action in actions.items() if action == "idle"]
         assert aggressive == []
-        assert conservative == []
-        assert idle
-        assert agile_tariff._discharge_policy == "idle"
+        assert conservative
+        assert agile_tariff._discharge_policy == "buffer"
 
     def test_aggressive_plan_is_empty_when_exports_max_out_below_the_target(
         self, agile_tariff, monkeypatch
     ):
-        """Exports get first claim; no aggressive slot if they spend the pack.
+        """Exports get first claim; house coverage then uses the buffer.
 
-        This is the 16 A / 4%-per-slot case: seven high-value exports fit,
-        the running minimum lands below the 50% aggressive target, and the
-        remaining 15:00/15:30 slots must stay idle rather than load-follow.
+        This is the 16 A / 4%-per-slot case: five high-value exports fit down
+        to the 50% bulk floor, and the remaining slots may cover the house
+        conservatively down to the 45% buffer, but no aggressive slot is
+        added below the export budget.
         """
         monkeypatch.setattr(config, "IMPORT_HIGH", 30.0)
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 50)
-        monkeypatch.setattr(config, "HOUSE_LOAD_MARGIN_PERCENT", 5)
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 40)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 45)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 50)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 40)
         self._set_time(agile_tariff, 14, 0)  # slot 28
         agile_tariff.EXPORT_SLOT_SOC_LOSS_PERCENT = 4.0
         agile_tariff.NON_EXPORT_SLOT_SOC_LOSS_PERCENT = 1.1
@@ -3754,8 +4061,8 @@ class TestStageOneExportBudget:
 
         plan = agile_tariff.calculate_export_plan(70)
 
-        # Seven 4% exports fit above the 40% absolute floor.
-        assert plan == [33, 34, 35, 36, 37, 38, 39]
+        # Five 4% exports fit above the 50% bulk floor.
+        assert plan == [35, 36, 37, 38, 39]
         assert 30 not in plan
         assert 31 not in plan
 
@@ -3765,24 +4072,24 @@ class TestStageOneExportBudget:
         assert all(
             action != "aggressive" for action in actions.values()
         )
-        assert all(
-            action != "conservative" for action in actions.values()
+        assert any(
+            action == "conservative" for action in actions.values()
         )
         assert agile_tariff._minimum_projected_soc(
             70, 28, slot_actions=actions
-        ) == pytest.approx(42.0)
-        assert agile_tariff._discharge_policy == "idle"
+        ) == pytest.approx(45.6)
+        assert agile_tariff._discharge_policy == "buffer"
 
-    def test_aggressive_slots_are_the_next_highest_priority_prices(
+    def test_aggressive_slots_below_the_planned_export_are_rejected(
         self, agile_tariff, monkeypatch
     ):
         monkeypatch.setattr(config, "IMPORT_HIGH", 30.0)
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 50)
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 40)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 45)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 50)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 40)
         self._set_time(agile_tariff, 9, 0)
         # A large export loss leaves headroom above the 50% aggressive target
-        # after the one full export that fits.  The forecast says the house
-        # will not need conservative coverage, so aggressive may use it.
+        # after the one full export that fits.
         agile_tariff.EXPORT_SLOT_SOC_LOSS_PERCENT = 20.0
         agile_tariff.NON_EXPORT_SLOT_SOC_LOSS_PERCENT = 1.1
         monkeypatch.setattr(
@@ -3794,7 +4101,6 @@ class TestStageOneExportBudget:
             agile_tariff, "_conservative_would_activate", lambda slot: False
         )
 
-        priority = [38, 40, 42]
         prices = {42: 37.0, 40: 36.0, 38: 35.0}
         self._set_rates(agile_tariff, prices)
 
@@ -3805,11 +4111,11 @@ class TestStageOneExportBudget:
             for slot, action in agile_tariff._planned_slot_actions.items()
             if action == "aggressive"
         )
-        # 42 is the only full export that fits.  The two remaining priority
-        # slots are the next highest prices and still leave the running
-        # minimum above the 50% target, so they get aggressive load-following.
+        # 42 is the only full export that fits.  The lower-priced slots would
+        # spend the same stored energy for less than the planned export, so
+        # the future-aware gate rejects them.
         assert plan == [42]
-        assert aggressive == [38, 40]
+        assert aggressive == []
         assert agile_tariff._planned_slot_actions[42] == "export"
 
     def test_aggressive_cost_sits_between_conservative_and_bulk_export(
@@ -3861,8 +4167,9 @@ class TestStageOneExportBudget:
     ):
         """A gate of NEVER must fall back to conservative/idle, not promise."""
         monkeypatch.setattr(config, "IMPORT_HIGH", 30.0)
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 50)
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 40)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 45)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 50)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 40)
         self._set_time(agile_tariff, 9, 0)
         # Leave headroom above the 50% target so the aggressive phase really
         # considers these slots; the gate, not the budget, must reject them.
@@ -3896,10 +4203,11 @@ class TestStageOneExportBudget:
         self, agile_tariff, monkeypatch
     ):
         monkeypatch.setattr(config, "IMPORT_HIGH", 30.0)
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 50)
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 40)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 45)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 50)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 40)
         self._set_time(agile_tariff, 9, 0)
-        agile_tariff.EXPORT_SLOT_SOC_LOSS_PERCENT = 20.0
+        agile_tariff.EXPORT_SLOT_SOC_LOSS_PERCENT = 50.0
         agile_tariff.NON_EXPORT_SLOT_SOC_LOSS_PERCENT = 1.1
         monkeypatch.setattr(
             agile_tariff,
@@ -3914,16 +4222,16 @@ class TestStageOneExportBudget:
         prices = {42: 37.0, 40: 36.0, 38: 35.0}
         self._set_rates(agile_tariff, prices)
 
-        agile_tariff.get_control_state(create_test_state(79), 9 * 60)
+        agile_tariff.get_control_state(create_test_state(60), 9 * 60)
         explanation = agile_tariff.get_decision_explanation()
         plan = explanation["plan"]
 
-        assert plan["planned_slots"] == [42]
-        assert plan["aggressive_slots"] == [38, 40]
+        assert plan["planned_slots"] == []
+        assert plan["aggressive_slots"] == [42]
         aggressive_rows = [
             row for row in plan["rows"] if row["kind"] == "aggressive"
         ]
-        assert [row["slot"] for row in aggressive_rows] == [38, 40]
+        assert [row["slot"] for row in aggressive_rows] == [42]
         assert all(row["status"] == "aggressive" for row in aggressive_rows)
         assert all(row["revenue_gbp"] for row in aggressive_rows)
         # The plan is conditional: every aggressive row carries the live
@@ -3937,8 +4245,8 @@ class TestStageOneExportBudget:
                 in row["reason"]
                 or "starts on any grid import" in row["reason"]
             )
-        assert set(plan["aggressive_activation_w"]) == {38, 40}
-        assert set(plan["aggressive_hurdle_p"]) == {38, 40}
+        assert set(plan["aggressive_activation_w"]) == {42}
+        assert set(plan["aggressive_hurdle_p"]) == {42}
         assert plan["aggressive_conditional"] is True
         assert plan["selected_revenue_gbp"] == pytest.approx(
             sum(
@@ -3948,17 +4256,22 @@ class TestStageOneExportBudget:
             )
         )
         assert "aggressive" in plan["diagnosis"].lower()
-        assert {row["slot"] for row in plan["options"] if row["kind"] == "aggressive"} == {38, 40}
+        assert {
+            row["slot"]
+            for row in plan["options"]
+            if row["kind"] == "aggressive"
+        } == {42}
 
         html = agile_tariff.get_dashboard_html()
-        assert "2 aggressive (conditional house + surplus export)" in html
+        assert "Aggressive plan: 1 conditional slot(s)" in html
 
     def test_ordinary_exports_stop_at_the_bulk_target(
         self, agile_tariff, monkeypatch
     ):
         monkeypatch.setattr(config, "IMPORT_HIGH", 30.0)
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 50)
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 40)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 45)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 50)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 40)
         self._set_time(agile_tariff, 12, 0)
         agile_tariff.EXPORT_SLOT_SOC_LOSS_PERCENT = 4.0
         agile_tariff.NON_EXPORT_SLOT_SOC_LOSS_PERCENT = 1.1
@@ -4002,68 +4315,66 @@ class TestStageOneExportBudget:
 class TestFourBandDischargePolicy:
     """The house-load mode follows the projected 23:30 SoC."""
 
-    def test_aggressive_at_or_above_the_target(
+    def test_aggressive_at_or_above_the_bulk_floor(
         self, agile_tariff, monkeypatch
     ):
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 60)
-        monkeypatch.setattr(config, "HOUSE_LOAD_MARGIN_PERCENT", 5)
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 25)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 55)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 60)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 25)
 
         assert agile_tariff._apply_discharge_policy(70) == "aggressive"
         assert agile_tariff._apply_discharge_policy(60) == "aggressive"
-        assert agile_tariff._apply_discharge_policy(59.9) == "conservative"
+        assert agile_tariff._apply_discharge_policy(59.9) == "buffer"
         assert agile_tariff._energy_shortfall is True
         assert agile_tariff._discharge_inhibited is False
         assert agile_tariff._house_discharge_inhibited is False
 
-    def test_conservative_between_house_floor_and_target(
+    def test_buffer_between_the_buffer_and_bulk_floors(
         self, agile_tariff, monkeypatch
     ):
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 60)
-        monkeypatch.setattr(config, "HOUSE_LOAD_MARGIN_PERCENT", 5)
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 25)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 55)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 60)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 25)
 
-        assert agile_tariff._apply_discharge_policy(57) == "conservative"
+        assert agile_tariff._apply_discharge_policy(57) == "buffer"
         assert agile_tariff._energy_shortfall is True
         assert agile_tariff._discharge_inhibited is False
         assert agile_tariff._house_discharge_inhibited is False
 
-    def test_idle_below_the_house_floor(self, agile_tariff, monkeypatch):
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 60)
-        monkeypatch.setattr(config, "HOUSE_LOAD_MARGIN_PERCENT", 5)
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 25)
+    def test_idle_below_the_buffer_floor(self, agile_tariff, monkeypatch):
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 55)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 60)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 25)
 
         assert agile_tariff._apply_discharge_policy(54) == "idle"
         assert agile_tariff._energy_shortfall is True
         assert agile_tariff._discharge_inhibited is False
         assert agile_tariff._house_discharge_inhibited is True
 
-    def test_inhibited_below_the_absolute_floor(
+    def test_inhibited_below_the_hard_floor(
         self, agile_tariff, monkeypatch
     ):
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 60)
-        monkeypatch.setattr(config, "HOUSE_LOAD_MARGIN_PERCENT", 5)
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 25)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 55)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 60)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 25)
 
         assert agile_tariff._apply_discharge_policy(20) == "inhibited"
         assert agile_tariff._energy_shortfall is True
         assert agile_tariff._discharge_inhibited is True
 
-    def test_house_floor_never_falls_below_the_absolute_minimum(
+    def test_hard_floor_wins_over_the_buffer(self, agile_tariff, monkeypatch):
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 55)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 60)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 65)
+
+        assert agile_tariff._apply_discharge_policy(60) == "inhibited"
+
+    def test_hard_floor_cannot_go_below_the_physical_reserve(
         self, agile_tariff, monkeypatch
     ):
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 60)
-        monkeypatch.setattr(config, "HOUSE_LOAD_MARGIN_PERCENT", 5)
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 65)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 10)
 
-        assert agile_tariff._house_load_floor_soc() == 65
-
-    def test_absolute_minimum_cannot_go_below_the_physical_reserve(
-        self, agile_tariff, monkeypatch
-    ):
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 10)
-
-        assert agile_tariff.absolute_min_soc_percent() == 25
+        assert agile_tariff.hard_floor_soc() == 25
 
     def test_projection_uses_the_export_loss_for_planned_slots(
         self, agile_tariff
@@ -4097,28 +4408,28 @@ class TestFourBandDischargePolicy:
             3, agile_tariff.MAX_CHARGE_CURRENT
         )
 
-    def test_plan_landing_exactly_on_the_house_floor_is_conservative(
+    def test_plan_landing_exactly_on_the_buffer_floor_is_buffer(
         self, agile_tariff, monkeypatch
     ):
         """Floating-point noise must not turn a floor-level plan into Idle."""
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 50)
-        monkeypatch.setattr(config, "HOUSE_LOAD_MARGIN_PERCENT", 5)
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 40)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 45)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 50)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 40)
 
-        assert agile_tariff._apply_discharge_policy(45.0) == "conservative"
+        assert agile_tariff._apply_discharge_policy(45.0) == "buffer"
         assert (
             agile_tariff._apply_discharge_policy(45.0 - 1e-12)
-            == "conservative"
+            == "buffer"
         )
         assert agile_tariff._apply_discharge_policy(44.9) == "idle"
 
-    def test_plan_landing_exactly_on_the_absolute_floor_is_idle(
+    def test_plan_landing_exactly_on_the_hard_floor_is_idle(
         self, agile_tariff, monkeypatch
     ):
-        """The absolute floor allows committed exports but no house load."""
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 50)
-        monkeypatch.setattr(config, "HOUSE_LOAD_MARGIN_PERCENT", 5)
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 40)
+        """The hard floor allows committed exports but no house load."""
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 45)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 50)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 40)
 
         assert agile_tariff._apply_discharge_policy(40.0) == "idle"
         assert agile_tariff._apply_discharge_policy(39.9) == "inhibited"
@@ -4129,7 +4440,7 @@ class TestAbsoluteMinimumSocControl:
 
     @staticmethod
     def _fixed(hour, minute=0):
-        return datetime.now().replace(
+        return _fixed_test_now().replace(
             hour=hour, minute=minute, second=0, microsecond=0
         )
 
@@ -4142,7 +4453,7 @@ class TestAbsoluteMinimumSocControl:
     def test_grid_support_exports_just_above_the_configured_floor(
         self, agile_tariff, tmp_path, monkeypatch
     ):
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 40)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 40)
         store = self._set_up_store(agile_tariff, tmp_path)
         start = self._fixed(12)
         store.add(
@@ -4159,7 +4470,7 @@ class TestAbsoluteMinimumSocControl:
     def test_grid_support_stops_at_the_configured_floor(
         self, agile_tariff, tmp_path, monkeypatch
     ):
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 40)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 40)
         store = self._set_up_store(agile_tariff, tmp_path)
         start = self._fixed(12)
         store.add(
@@ -4204,7 +4515,7 @@ class TestAbsoluteMinimumSocControl:
     def test_absolute_floor_explanation_stops_discharge(
         self, agile_tariff, monkeypatch
     ):
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 40)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 40)
         TestDecisionSnapshot._set_time(agile_tariff, 12, 0)
         # No pinned plan: with ordinary slots idle the running minimum is the
         # current 30%, already below the configured 40% absolute floor.
@@ -4212,11 +4523,10 @@ class TestAbsoluteMinimumSocControl:
         explanation = agile_tariff.get_decision_explanation()
 
         labels = [row["label"] for row in explanation["state"]]
-        assert explanation["answer"]["heading"] == "Hold at the absolute minimum"
+        assert explanation["answer"]["heading"] == "Hold at the hard floor"
         assert "Hard protection floor" in labels
-        assert "Aggressive floor" in labels
-        assert "Conservative floor" in labels
-        assert "Bulk discharge floor" in labels
+        assert "Bulk floor" in labels
+        assert "Buffer floor" in labels
         assert explanation["answer"]["discharge"]["headline"] == (
             "Do not discharge"
         )
@@ -4225,7 +4535,7 @@ class TestAbsoluteMinimumSocControl:
         self, agile_tariff, monkeypatch
     ):
         """Idle at the floor still has to say how solar is harvested."""
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 40)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 40)
         TestDecisionSnapshot._set_time(agile_tariff, 12, 0)
 
         agile_tariff.get_control_state(create_test_state(40), 12 * 60)
@@ -4258,7 +4568,7 @@ class TestAbsoluteMinimumSocControl:
         self, agile_tariff, monkeypatch
     ):
         """3 A is not automatic: the floor follows the export price."""
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 40)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 40)
         TestDecisionSnapshot._set_time(agile_tariff, 12, 0)
         # 18p at the current slot makes 3 A solar storage uneconomic; the
         # measured efficiency curve only clears it from 8 A.
@@ -4284,7 +4594,7 @@ class TestAbsoluteMinimumSocControl:
         self, agile_tariff, monkeypatch
     ):
         """No measured current clears a very high export price."""
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 40)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 40)
         TestDecisionSnapshot._set_time(agile_tariff, 12, 0)
         TestStageOneExportBudget._set_rates(
             agile_tariff, {24: 19.9}, default=5.0
@@ -4315,22 +4625,23 @@ class TestPlanExplanation:
         self, agile_tariff, monkeypatch
     ):
         monkeypatch.setattr(config, "IMPORT_HIGH", 30.0)
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 60)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 55)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 60)
         self._set_time(agile_tariff, 17, 0)
         agile_tariff.EXPORT_SLOT_SOC_LOSS_PERCENT = 10.0
         agile_tariff.NON_EXPORT_SLOT_SOC_LOSS_PERCENT = 1.0
 
-        agile_tariff.get_control_state(create_test_state(56), 17 * 60)
+        agile_tariff.get_control_state(create_test_state(90), 17 * 60)
         explanation = agile_tariff.get_decision_explanation()
         plan = explanation["plan"]
 
-        assert plan["current_soc"] == pytest.approx(56.0)
+        assert plan["current_soc"] == pytest.approx(90.0)
         # The stage-1 baseline is the day with no discretionary house load.
-        assert plan["baseline_projection"] == pytest.approx(56.0)
-        assert plan["priority_headroom_soc"] == pytest.approx(31.0)
-        assert plan["headroom_soc"] == pytest.approx(-4.0)
+        assert plan["baseline_projection"] == pytest.approx(90.0)
+        assert plan["priority_headroom_soc"] == pytest.approx(30.0)
+        assert plan["headroom_soc"] == pytest.approx(30.0)
         assert plan["planned_slots"] == [35, 36, 37]
-        assert plan["skipped_qualifying_slots"] == [34, 38]
+        assert plan["skipped_qualifying_slots"] == []
         assert plan["plan_projection"] == pytest.approx(
             plan["rows"][-1]["projected_soc_after"]
         )
@@ -4354,10 +4665,10 @@ class TestPlanExplanation:
             row["slot"] for row in plan["options"] if row["planned"]
         } == {35, 36, 37}
 
-        # 34 and 38 qualify but are below the house floor, so both are
-        # skipped rather than used conservatively.
+        # 34 and 38 are used for conservative house coverage, which is
+        # allowed down to the buffer floor rather than skipped.
         html = agile_tariff.get_dashboard_html()
-        assert "2 qualifying slot(s) skipped (headroom used)" in html
+        assert "buffer floor" in html
         # Idle plan rows mean "no discharge", not "no solar".  The charge floor
         # is price-dependent, so the note must not imply a fixed 3 A.
         assert "Idle rows stop battery discharge, not solar charging" in (
@@ -4368,22 +4679,23 @@ class TestPlanExplanation:
         self, agile_tariff, monkeypatch
     ):
         monkeypatch.setattr(config, "IMPORT_HIGH", 30.0)
-        monkeypatch.setattr(config, "MIN_AGILE_DISCHARGE_SOC", 60)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 25)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 25)
         self._set_time(agile_tariff, 12, 0)
 
         agile_tariff.get_control_state(create_test_state(25), 12 * 60)
         explanation = agile_tariff.get_decision_explanation()
         plan = explanation["plan"]
 
-        # With ordinary slots idle, 25% is already at the absolute minimum.
+        # With ordinary slots idle, 25% is already at the hard floor.
         # Even the high-value afternoon peak cannot be committed without
         # breaching the hard floor.
         assert plan["planned_slots"] == []
-        assert plan["headroom_soc"] < 0
+        assert plan["headroom_soc"] == pytest.approx(0.0)
         assert plan["priority_headroom_soc"] == pytest.approx(0.0)
         assert plan["skipped_qualifying_slots"] == [34, 35, 36, 37, 38]
         assert "No export is planned" in plan["diagnosis"]
-        assert "bulk discharge floor" in plan["diagnosis"]
+        assert "bulk floor" in plan["diagnosis"]
         assert "5 slot(s) beat" in plan["diagnosis"]
 
         skipped_rows = [
@@ -4402,7 +4714,7 @@ class TestPlanExplanation:
 
         html = agile_tariff.get_dashboard_html()
         assert "break-even, but" in html
-        assert "25% absolute minimum" in html
+        assert "25% hard floor" in html
 
     def test_session_slots_are_named_and_excluded_from_export_options(
         self, agile_tariff, tmp_path
@@ -4618,15 +4930,14 @@ class TestLoadProfileForecastHierarchy:
 
 
 class TestExportFloors:
-    """Normal exports stop at their economic floor, not the hard floor."""
+    """Planned exports stop at the bulk floor, not the hard floor."""
 
     def test_priority_export_stops_at_the_bulk_floor(
         self, agile_tariff, monkeypatch
     ):
-        monkeypatch.setattr(config, "AGGRESSIVE_SOC_LOWER_LIMIT", 50)
-        monkeypatch.setattr(config, "CONSERVATIVE_SOC_LOWER_LIMIT", 45)
-        monkeypatch.setattr(config, "BULK_DISCHARGE_SOC_LOWER_LIMIT", 40)
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 25)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 35)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 40)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 25)
         TestDecisionSnapshot._set_time(agile_tariff, 18, 0)
         TestDecisionSnapshot._pin_plan(agile_tariff, 36, 40)
         agile_tariff._planned_export_slots = [36]
@@ -4642,10 +4953,9 @@ class TestExportFloors:
     def test_priority_export_runs_above_the_bulk_floor(
         self, agile_tariff, monkeypatch
     ):
-        monkeypatch.setattr(config, "AGGRESSIVE_SOC_LOWER_LIMIT", 50)
-        monkeypatch.setattr(config, "CONSERVATIVE_SOC_LOWER_LIMIT", 45)
-        monkeypatch.setattr(config, "BULK_DISCHARGE_SOC_LOWER_LIMIT", 40)
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 25)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 35)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 40)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 25)
         TestDecisionSnapshot._set_time(agile_tariff, 18, 0)
         TestDecisionSnapshot._pin_plan(agile_tariff, 36, 41)
         agile_tariff._planned_export_slots = [36]
@@ -4660,40 +4970,38 @@ class TestExportFloors:
         assert control_state == ControlState.DISCHARGE
         assert snapshot.decision_tier == "export_priority"
 
-    def test_surplus_export_stops_at_the_aggressive_floor(
+    def test_surplus_export_stops_at_the_bulk_floor(
         self, agile_tariff, monkeypatch
     ):
-        monkeypatch.setattr(config, "AGGRESSIVE_SOC_LOWER_LIMIT", 50)
-        monkeypatch.setattr(config, "CONSERVATIVE_SOC_LOWER_LIMIT", 45)
-        monkeypatch.setattr(config, "BULK_DISCHARGE_SOC_LOWER_LIMIT", 40)
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 25)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 35)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 40)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 25)
         TestDecisionSnapshot._set_time(agile_tariff, 20, 0)
-        TestDecisionSnapshot._pin_plan(agile_tariff, 40, 50)
+        TestDecisionSnapshot._pin_plan(agile_tariff, 40, 40)
         agile_tariff._planned_export_slots = [40]
         agile_tariff._plan_cache = [40]
         agile_tariff._planned_slot_actions = {40: "export"}
 
-        agile_tariff.get_control_state(create_test_state(50), 20 * 60)
+        agile_tariff.get_control_state(create_test_state(40), 20 * 60)
 
         snapshot = agile_tariff._decision_snapshot
         assert snapshot.decision_tier != "planned_export"
         assert not snapshot.mode.startswith("Max discharge")
 
-    def test_surplus_export_runs_above_the_aggressive_floor(
+    def test_surplus_export_runs_above_the_bulk_floor(
         self, agile_tariff, monkeypatch
     ):
-        monkeypatch.setattr(config, "AGGRESSIVE_SOC_LOWER_LIMIT", 50)
-        monkeypatch.setattr(config, "CONSERVATIVE_SOC_LOWER_LIMIT", 45)
-        monkeypatch.setattr(config, "BULK_DISCHARGE_SOC_LOWER_LIMIT", 40)
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 25)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 35)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 40)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 25)
         TestDecisionSnapshot._set_time(agile_tariff, 20, 0)
-        TestDecisionSnapshot._pin_plan(agile_tariff, 40, 51)
+        TestDecisionSnapshot._pin_plan(agile_tariff, 40, 41)
         agile_tariff._planned_export_slots = [40]
         agile_tariff._plan_cache = [40]
         agile_tariff._planned_slot_actions = {40: "export"}
 
         control_state, _, _, _ = agile_tariff.get_control_state(
-            create_test_state(51), 20 * 60
+            create_test_state(41), 20 * 60
         )
 
         snapshot = agile_tariff._decision_snapshot
@@ -4707,7 +5015,7 @@ class TestLoadProfileIntegration:
     def test_tariff_uses_the_rolling_profile(
         self, agile_tariff, tmp_path
     ):
-        fixed = datetime.now().replace(
+        fixed = _fixed_test_now().replace(
             hour=12, minute=0, second=0, microsecond=0
         )
         agile_tariff.set_time_functions(datetime_func=lambda: fixed)
@@ -4756,16 +5064,3196 @@ class TestLoadProfileIntegration:
 
 
 class TestExplicitSocLimitsInTheTariff:
-    """The tariff's bands follow the explicit new limits."""
+    """The tariff's bands follow the three explicit floors."""
 
     def test_explicit_limits_drive_the_bands(self, agile_tariff, monkeypatch):
-        monkeypatch.setattr(config, "AGGRESSIVE_SOC_LOWER_LIMIT", 55)
-        monkeypatch.setattr(config, "CONSERVATIVE_SOC_LOWER_LIMIT", 48)
-        monkeypatch.setattr(config, "BULK_DISCHARGE_SOC_LOWER_LIMIT", 42)
-        monkeypatch.setattr(config, "IOCTGO_ABSOLUTE_MIN_SOC_PERCENT", 40)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 48)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 55)
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 40)
 
-        assert agile_tariff._house_load_floor_soc() == 48
+        assert agile_tariff._buffer_floor_soc() == 48
         assert agile_tariff._apply_discharge_policy(55) == "aggressive"
-        assert agile_tariff._apply_discharge_policy(50) == "conservative"
+        assert agile_tariff._apply_discharge_policy(50) == "buffer"
         assert agile_tariff._apply_discharge_policy(47) == "idle"
         assert agile_tariff._apply_discharge_policy(39) == "inhibited"
+
+
+class TestFutureAwareGate:
+    """The gate current is the first current that beats the future gain."""
+
+    def _tariff(self, monkeypatch, efficiency):
+        tariff = _build_tariff()
+        tariff.MIN_DISCHARGE_CURRENT = 3
+        tariff.MIN_PROFIT_MARGIN_P_PER_KWH = 0
+        monkeypatch.setattr(
+            tariff, "_aggressive_energy_dc_cost_p", lambda alternative: 20.0
+        )
+
+        class FakeEfficiency:
+            def discharge_efficiency(self, current):
+                return efficiency(float(current))
+
+        tariff.EFFICIENCY_MODEL = FakeEfficiency()
+        return tariff
+
+    def test_aggressive_gate_current_is_the_first_current_that_beats_future(
+        self, monkeypatch
+    ):
+        tariff = self._tariff(
+            monkeypatch,
+            lambda current: 0.9 if current < 11 else 1.0,
+        )
+
+        activation_w, _, current_a = tariff._aggressive_activation_scan(
+            20.1,
+            import_rate_p=20.1,
+            alternative_rate_p=20.0,
+            voltage=240.0,
+        )
+
+        assert current_a == 11
+        assert activation_w == pytest.approx(2400, abs=10)
+
+    def test_aggressive_gate_can_start_at_the_minimum_current(
+        self, monkeypatch
+    ):
+        tariff = self._tariff(monkeypatch, lambda current: 1.0)
+
+        activation_w, _, current_a = tariff._aggressive_activation_scan(
+            20.1,
+            import_rate_p=20.1,
+            alternative_rate_p=20.0,
+            voltage=240.0,
+        )
+
+        assert current_a == 3
+        assert activation_w == 0.0
+
+    def test_aggressive_gate_is_absent_when_no_current_beats_future(
+        self, monkeypatch
+    ):
+        tariff = self._tariff(monkeypatch, lambda current: 0.5)
+
+        activation_w, _, _ = tariff._aggressive_activation_scan(
+            20.1,
+            import_rate_p=20.1,
+            alternative_rate_p=20.0,
+            voltage=240.0,
+        )
+
+        assert activation_w == tariff.NEVER_DISCHARGE_ACTIVATION_W
+
+    def test_worst_planned_export_price_uses_the_plan(self, monkeypatch):
+        tariff = _build_tariff()
+        tariff._planned_export_slots = [25, 26]
+        monkeypatch.setattr(
+            tariff,
+            "_today_rates",
+            lambda: [
+                {
+                    "start": datetime(2026, 11, 18, 12, 30),
+                    "rate": 20.0,
+                },
+                {
+                    "start": datetime(2026, 11, 18, 13, 0),
+                    "rate": 27.4,
+                },
+            ],
+        )
+
+        assert tariff._worst_planned_export_price(24) == 20.0
+        assert tariff._worst_planned_export_price(26) == 0.0
+
+    def test_follow_gates_use_the_worst_planned_export(self, monkeypatch):
+        from evse_controller.planner.dp import PlannerSlot
+        from evse_controller.planner.inputs import PlannerInput
+
+        tariff = _build_tariff()
+        tariff._planned_export_slots = [25, 26]
+        monkeypatch.setattr(
+            tariff,
+            "_today_rates",
+            lambda: [
+                {
+                    "start": datetime(2026, 11, 18, 12, 30),
+                    "rate": 20.0,
+                },
+                {
+                    "start": datetime(2026, 11, 18, 13, 0),
+                    "rate": 27.4,
+                },
+            ],
+        )
+        captured = []
+
+        def fake_gate(export_rate_p, **kwargs):
+            captured.append(kwargs.get("alternative_rate_p"))
+            return 720.0
+
+        monkeypatch.setattr(
+            tariff, "discharge_activation_threshold_w", fake_gate
+        )
+        planner_input = PlannerInput(
+            day=datetime(2026, 11, 18).date(),
+            slots=(
+                PlannerSlot(
+                    start=datetime(2026, 11, 18, 12, 0),
+                    slot=24,
+                    import_p=32.26,
+                    export_p=18.0,
+                    load_kw=0.5,
+                    load_samples=((0.5, 1.0),),
+                    max_discharge_current_a=16.0,
+                ),
+            ),
+            initial_soc=60.0,
+            target_soc=None,
+            source_name="test",
+        )
+
+        tariff._with_follow_gates(planner_input)
+
+        assert captured
+        assert all(rate == 20.0 for rate in captured)
+
+    def test_planned_export_energy_prices_uses_the_reference_current(
+        self, monkeypatch
+    ):
+        tariff = _build_tariff()
+        tariff._planned_export_slots = [25, 26]
+        tariff.EXPORT_REFERENCE_CURRENT = 11.0
+        monkeypatch.setattr(
+            tariff,
+            "_today_rates",
+            lambda: [
+                {
+                    "start": datetime(2026, 11, 18, 12, 30),
+                    "rate": 20.0,
+                },
+                {
+                    "start": datetime(2026, 11, 18, 13, 0),
+                    "rate": 27.4,
+                },
+            ],
+        )
+
+        planned = tariff._planned_export_energy_prices(24, 240.0)
+
+        assert [price for price, _ in planned] == [20.0, 27.4]
+        assert all(
+            energy == pytest.approx(1.32) for _, energy in planned
+        )
+
+    def test_current_discharge_gate_uses_worst_planned_export(
+        self, monkeypatch
+    ):
+        tariff = _build_tariff()
+        tariff._aggressive_slot_gates = {}
+        monkeypatch.setattr(
+            tariff,
+            "_worst_planned_export_price",
+            lambda slot: 20.0,
+        )
+        captured = {}
+
+        def fake_threshold(export_rate_p, **kwargs):
+            captured.update(kwargs)
+            return 720.0
+
+        monkeypatch.setattr(
+            tariff, "discharge_activation_threshold_w", fake_threshold
+        )
+        monkeypatch.setattr(
+            tariff,
+            "_read_power_snapshot",
+            lambda: {"voltage": 240.0},
+        )
+        monkeypatch.setattr(
+            tariff, "_current_export_rate_p", lambda slot: 20.0
+        )
+        monkeypatch.setattr(
+            tariff, "_current_import_rate_p", lambda minute: 20.0
+        )
+
+        assert tariff._current_discharge_activation_w(
+            24, 24 * 30, aggressive=True
+        ) == 720.0
+        assert captured["alternative_rate_p"] == 20.0
+        assert captured.get("planned_exports") is None
+
+    def test_aggressive_scan_uses_the_energy_weighted_marginal(
+        self, monkeypatch
+    ):
+        from evse_controller.tariffs.octopus import (
+            ioctgo_with_agile_outgoing as module,
+        )
+
+        tariff = self._tariff(monkeypatch, lambda current: 1.0)
+        calls = []
+
+        def fake_marginal(planned, energy_kwh):
+            calls.append((tuple(planned), energy_kwh))
+            return 20.0
+
+        monkeypatch.setattr(
+            module, "energy_weighted_export_price", fake_marginal
+        )
+
+        tariff._aggressive_activation_scan(
+            20.1,
+            import_rate_p=20.1,
+            alternative_rate_p=20.0,
+            voltage=240.0,
+            planned_exports=[(20.0, 1.0)],
+        )
+
+        assert calls
+        assert calls[0][0] == ((20.0, 1.0),)
+        assert calls[0][1] == pytest.approx(3 * 240 * 0.5 / 1000.0)
+
+    def test_conservative_gate_uses_the_future_gain(self, monkeypatch):
+        tariff = _build_tariff()
+        tariff.MIN_DISCHARGE_CURRENT = 3
+        tariff.MIN_PROFIT_MARGIN_P_PER_KWH = 0
+        monkeypatch.setattr(
+            tariff, "_delivered_cost_per_kwh_p", lambda current=None: 10.0
+        )
+        monkeypatch.setattr(
+            tariff, "export_discharge_efficiency", lambda: 1.0
+        )
+
+        base = tariff.discharge_activation_threshold_w(
+            5.0,
+            import_rate_p=30.0,
+            aggressive=False,
+            voltage=240.0,
+            alternative_rate_p=0.0,
+            floor_current_a=11.0,
+        )
+        future = tariff.discharge_activation_threshold_w(
+            5.0,
+            import_rate_p=30.0,
+            aggressive=False,
+            voltage=240.0,
+            alternative_rate_p=20.0,
+            floor_current_a=11.0,
+        )
+
+        assert future > base
+
+
+class TestLiveSpikeOverride:
+    """Live load and solar spikes override only an idle DP action."""
+
+    def _tariff(
+        self,
+        monkeypatch,
+        *,
+        baseline_w=4800.0,
+        surplus_w=None,
+        import_p=32.26,
+        best_export_p=27.4,
+        solar_floor=(0.0, 0.0),
+    ):
+        tariff = _build_tariff()
+        tariff._learning_mode = "control_hist"
+        tariff._last_shadow_soc = 60.0
+        if surplus_w is None:
+            surplus_w = -baseline_w
+        snapshot = {
+            "baseline_w": baseline_w,
+            "surplus_w": surplus_w,
+            "voltage": 240.0,
+            "soc": 60,
+        }
+        monkeypatch.setattr(
+            tariff, "_read_power_snapshot", lambda: snapshot
+        )
+        monkeypatch.setattr(
+            tariff,
+            "_current_import_price",
+            lambda slot: import_p,
+        )
+        monkeypatch.setattr(
+            tariff,
+            "_best_alternative_export_rate",
+            lambda slot: best_export_p,
+        )
+        monkeypatch.setattr(
+            tariff, "_normal_discharge_floor", lambda: 40.0
+        )
+        monkeypatch.setattr(
+            tariff,
+            "_solar_charge_floor_for_slot",
+            lambda slot: solar_floor,
+        )
+        monkeypatch.setattr(ev_readiness_store, "active", lambda: None)
+        return tariff
+
+    def test_live_load_spike_overrides_idle_then_returns_to_dp(
+        self, monkeypatch
+    ):
+        tariff = self._tariff(monkeypatch)
+        action = {"kind": "idle"}
+
+        override = tariff._live_spike_override(
+            24, action, tariff.get_current_datetime()
+        )
+
+        assert override is not None
+        assert override.kind == "load"
+        assert override.min_current_a == 3
+        assert override.max_current_a == tariff.MAX_DISCHARGE_CURRENT
+        assert override.activation_w == 0.0
+
+        monkeypatch.setattr(
+            tariff,
+            "_read_power_snapshot",
+            lambda: {
+                "baseline_w": 300.0,
+                "surplus_w": -300.0,
+                "voltage": 240.0,
+                "soc": 60,
+            },
+        )
+        assert tariff._live_spike_override(
+            24, action, tariff.get_current_datetime()
+        ) is None
+
+    def test_live_load_spike_override_can_be_disabled(self, monkeypatch):
+        tariff = self._tariff(monkeypatch)
+        monkeypatch.setattr(
+            Config,
+            "LIVE_LOAD_SPIKE_OVERRIDE",
+            property(lambda self: False),
+        )
+
+        assert tariff._live_spike_override(
+            24, {"kind": "idle"}, tariff.get_current_datetime()
+        ) is None
+
+    def test_disabling_load_override_keeps_solar_override(
+        self, monkeypatch
+    ):
+        tariff = self._tariff(
+            monkeypatch,
+            baseline_w=-3500.0,
+            surplus_w=3500.0,
+            solar_floor=(3.0, 720.0),
+        )
+        monkeypatch.setattr(
+            Config,
+            "LIVE_LOAD_SPIKE_OVERRIDE",
+            property(lambda self: False),
+        )
+
+        override = tariff._live_spike_override(
+            24, {"kind": "idle"}, tariff.get_current_datetime()
+        )
+
+        assert override is not None
+        assert override.kind == "solar"
+
+    def test_live_load_spike_does_not_override_a_follow_action(
+        self, monkeypatch
+    ):
+        tariff = self._tariff(monkeypatch)
+
+        assert tariff._live_spike_override(
+            24,
+            {"kind": "follow_house_aggressive"},
+            tariff.get_current_datetime(),
+        ) is None
+
+    def test_live_solar_spike_overrides_idle_then_returns_to_dp(
+        self, monkeypatch
+    ):
+        tariff = self._tariff(
+            monkeypatch,
+            baseline_w=-3500.0,
+            surplus_w=3500.0,
+            solar_floor=(3.0, 720.0),
+        )
+        action = {"kind": "idle"}
+
+        override = tariff._live_spike_override(
+            24, action, tariff.get_current_datetime()
+        )
+
+        assert override is not None
+        assert override.kind == "solar"
+        assert override.min_current_a == 3
+        assert override.max_current_a == tariff.MAX_CHARGE_CURRENT
+        assert override.activation_w == 720.0
+
+        monkeypatch.setattr(
+            tariff,
+            "_read_power_snapshot",
+            lambda: {
+                "baseline_w": -100.0,
+                "surplus_w": 100.0,
+                "voltage": 240.0,
+                "soc": 60,
+            },
+        )
+        assert tariff._live_spike_override(
+            24, action, tariff.get_current_datetime()
+        ) is None
+
+    def test_get_control_state_uses_live_load_override_then_returns_to_dp(
+        self, monkeypatch
+    ):
+        tariff = self._tariff(monkeypatch)
+        tariff._shadow_enabled = True
+        monkeypatch.setattr(
+            tariff,
+            "_decide_control_state",
+            lambda state, minute: (
+                ControlState.DORMANT,
+                None,
+                None,
+                "heuristic",
+            ),
+        )
+        monkeypatch.setattr(
+            tariff, "_shadow_plan", lambda state, slot, now: None
+        )
+
+        def dp_result(state, minute):
+            tariff._last_dp_action = {"kind": "idle", "slot": 24}
+            return ControlState.DORMANT, None, None, "DP: Idle"
+
+        monkeypatch.setattr(tariff, "_dp_control_result", dp_result)
+        monkeypatch.setattr(
+            tariff, "_dp_action_blocked", lambda state, action: False
+        )
+        monkeypatch.setattr(
+            tariff,
+            "_readiness_floor_blocks",
+            lambda state, now, result: False,
+        )
+        monkeypatch.setattr(
+            tariff,
+            "_readiness_charge_override",
+            lambda state, now: None,
+        )
+        state = create_test_state(60)
+
+        result = tariff.get_control_state(state, 24 * 30)
+
+        assert result[0] == ControlState.LOAD_FOLLOW_DISCHARGE
+        assert "Unforecasted load" in result[3]
+        assert tariff._last_live_override is not None
+
+        monkeypatch.setattr(
+            tariff,
+            "_read_power_snapshot",
+            lambda: {
+                "baseline_w": 300.0,
+                "surplus_w": -300.0,
+                "voltage": 240.0,
+                "soc": 60,
+            },
+        )
+
+        result = tariff.get_control_state(state, 24 * 30)
+
+        assert result[0] == ControlState.DORMANT
+        assert result[3] == "DP: Idle"
+        assert tariff._last_live_override is None
+
+    def test_get_control_state_uses_live_solar_override_then_returns_to_dp(
+        self, monkeypatch
+    ):
+        tariff = self._tariff(
+            monkeypatch,
+            baseline_w=-3500.0,
+            surplus_w=3500.0,
+            solar_floor=(3.0, 720.0),
+        )
+        tariff._shadow_enabled = True
+        monkeypatch.setattr(
+            tariff,
+            "_decide_control_state",
+            lambda state, minute: (
+                ControlState.DORMANT,
+                None,
+                None,
+                "heuristic",
+            ),
+        )
+        monkeypatch.setattr(
+            tariff, "_shadow_plan", lambda state, slot, now: None
+        )
+
+        def dp_result(state, minute):
+            tariff._last_dp_action = {"kind": "idle", "slot": 24}
+            return ControlState.DORMANT, None, None, "DP: Idle"
+
+        monkeypatch.setattr(tariff, "_dp_control_result", dp_result)
+        monkeypatch.setattr(
+            tariff, "_dp_action_blocked", lambda state, action: False
+        )
+        monkeypatch.setattr(
+            tariff,
+            "_readiness_floor_blocks",
+            lambda state, now, result: False,
+        )
+        monkeypatch.setattr(
+            tariff,
+            "_readiness_charge_override",
+            lambda state, now: None,
+        )
+        state = create_test_state(60)
+
+        result = tariff.get_control_state(state, 24 * 30)
+
+        assert result[0] == ControlState.LOAD_FOLLOW_CHARGE
+        assert "Unforecasted solar" in result[3]
+
+        monkeypatch.setattr(
+            tariff,
+            "_read_power_snapshot",
+            lambda: {
+                "baseline_w": -100.0,
+                "surplus_w": 100.0,
+                "voltage": 240.0,
+                "soc": 60,
+            },
+        )
+
+        result = tariff.get_control_state(state, 24 * 30)
+
+        assert result[0] == ControlState.DORMANT
+        assert result[3] == "DP: Idle"
+        assert tariff._last_live_override is None
+
+    def test_set_home_demand_levels_applies_live_override(self):
+        tariff = _build_tariff()
+        tariff.SMART_OCPP_OPERATION = False
+        tariff._last_live_override = LiveOverride(
+            "load", 3, 16, 0.0, "test"
+        )
+        controller = Mock()
+        state = create_test_state(60)
+
+        tariff.set_home_demand_levels(controller, state, 24 * 30)
+
+        controller.setDischargeCurrentRange.assert_called_with(3, 16)
+        controller.setDischargeActivationPower.assert_called_with(0)
+
+    def test_worst_planned_export_rate_uses_the_lowest_planned_slot(
+        self, monkeypatch
+    ):
+        tariff = _build_tariff()
+        tariff._learning_mode = "control_hist"
+        run = {
+            "actions": [
+                {
+                    "slot": 24,
+                    "horizon_index": 0,
+                    "kind": "idle",
+                    "ac_power_kw": 0.0,
+                },
+                {
+                    "slot": 25,
+                    "horizon_index": 1,
+                    "kind": "discharge",
+                    "ac_power_kw": -3.0,
+                },
+                {
+                    "slot": 26,
+                    "horizon_index": 2,
+                    "kind": "discharge",
+                    "ac_power_kw": -3.0,
+                },
+            ],
+            "inputs": [
+                {
+                    "slot": 24,
+                    "horizon_index": 0,
+                    "load_kw": 0.5,
+                    "export_p": 18.0,
+                },
+                {
+                    "slot": 25,
+                    "horizon_index": 1,
+                    "load_kw": 0.5,
+                    "export_p": 20.0,
+                },
+                {
+                    "slot": 26,
+                    "horizon_index": 2,
+                    "load_kw": 0.5,
+                    "export_p": 27.4,
+                },
+            ],
+        }
+        monkeypatch.setattr(tariff, "_selected_dp_run", lambda: run)
+
+        assert tariff._worst_planned_export_rate(
+            24, {"horizon_index": 0}
+        ) == 20.0
+        assert tariff._worst_planned_export_rate(
+            24, {"horizon_index": 1}
+        ) == 27.4
+
+    def test_worst_planned_export_ignores_slots_after_the_plan(
+        self, monkeypatch
+    ):
+        tariff = _build_tariff()
+        tariff._learning_mode = "control_hist"
+        run = {
+            "actions": [
+                {
+                    "slot": 24,
+                    "horizon_index": 0,
+                    "kind": "idle",
+                    "ac_power_kw": 0.0,
+                },
+                {
+                    "slot": 25,
+                    "horizon_index": 1,
+                    "kind": "discharge",
+                    "ac_power_kw": -3.0,
+                },
+            ],
+            "inputs": [
+                {
+                    "slot": 24,
+                    "horizon_index": 0,
+                    "load_kw": 0.5,
+                    "export_p": 18.0,
+                },
+                {
+                    "slot": 25,
+                    "horizon_index": 1,
+                    "load_kw": 0.5,
+                    "export_p": 20.0,
+                },
+                {
+                    "slot": 26,
+                    "horizon_index": 2,
+                    "load_kw": 0.5,
+                    "export_p": 27.4,
+                },
+            ],
+        }
+        monkeypatch.setattr(tariff, "_selected_dp_run", lambda: run)
+
+        assert tariff._worst_planned_export_rate(
+            24, {"horizon_index": 0}
+        ) == 20.0
+
+    def test_worst_planned_export_falls_back_when_nothing_is_planned(
+        self, monkeypatch
+    ):
+        tariff = _build_tariff()
+        tariff._learning_mode = "control_hist"
+        run = {
+            "actions": [
+                {
+                    "slot": 24,
+                    "horizon_index": 0,
+                    "kind": "idle",
+                    "ac_power_kw": 0.0,
+                }
+            ],
+            "inputs": [
+                {
+                    "slot": 24,
+                    "horizon_index": 0,
+                    "load_kw": 0.5,
+                    "export_p": 18.0,
+                }
+            ],
+        }
+        monkeypatch.setattr(tariff, "_selected_dp_run", lambda: run)
+        monkeypatch.setattr(
+            tariff, "_best_alternative_export_rate", lambda slot: 27.4
+        )
+
+        assert tariff._worst_planned_export_rate(
+            24, {"horizon_index": 0}
+        ) == 27.4
+
+    def test_live_load_override_uses_the_worst_planned_export(
+        self, monkeypatch
+    ):
+        tariff = self._tariff(monkeypatch, import_p=22.0)
+        monkeypatch.setattr(
+            tariff,
+            "_worst_planned_export_rate",
+            lambda slot, action=None: 20.0,
+        )
+
+        override = tariff._live_spike_override(
+            24, {"kind": "idle"}, tariff.get_current_datetime()
+        )
+        assert override is not None
+        assert override.kind == "load"
+
+        monkeypatch.setattr(
+            tariff,
+            "_worst_planned_export_rate",
+            lambda slot, action=None: 27.4,
+        )
+        assert tariff._live_spike_override(
+            24, {"kind": "idle"}, tariff.get_current_datetime()
+        ) is None
+
+    def test_learning_preview_label_shows_live_override(self):
+        tariff = _build_tariff()
+        tariff._learning_mode = "control_hist"
+        tariff._shadow_enabled = True
+        tariff._last_live_override = LiveOverride(
+            "load", 3, 16, 0.0, "Unforecasted load 4800W"
+        )
+
+        assert (
+            tariff.learning_preview_label()
+            == "Live: Unforecasted load 4800W"
+        )
+
+    def test_apply_live_override_sets_load_ranges(self):
+        tariff = _build_tariff()
+        tariff._last_live_override = LiveOverride(
+            "load", 3, 16, 0.0, "test"
+        )
+        controller = Mock()
+
+        assert tariff._apply_live_override(controller)
+
+        controller.setDischargeCurrentBias.assert_called_with(
+            tariff.AGGRESSIVE_DISCHARGE_BIAS_A
+        )
+        controller.setDischargeCurrentRange.assert_called_with(3, 16)
+        controller.setDischargeActivationPower.assert_called_with(0)
+
+    def test_apply_live_override_sets_solar_ranges(self):
+        tariff = _build_tariff()
+        tariff._last_live_override = LiveOverride(
+            "solar", 3, 16, 720.0, "test"
+        )
+        controller = Mock()
+
+        assert tariff._apply_live_override(controller)
+
+        controller.setChargeCurrentBias.assert_called_with(-0.5)
+        controller.setChargeCurrentRange.assert_called_with(3, 16)
+        controller.setChargeActivationPower.assert_called_with(720.0)
+
+
+class TestShadowPlannerAndEstimator:
+    """The DP observes and records; the heuristic still decides."""
+
+    @staticmethod
+    def _write_profile_day(directory, day):
+        directory.mkdir(parents=True, exist_ok=True)
+        slots = []
+        for index in range(48):
+            has_data = index == 24
+            slots.append(
+                {
+                    "index": index,
+                    "closed": True,
+                    "coverage_s": {"house": 1800.0} if has_data else {},
+                    "bins_s": (
+                        {"house": {"24": 1800.0}} if has_data else {}
+                    ),
+                }
+            )
+        (directory / f"{day.isoformat()}.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "date": day.isoformat(),
+                    "bin_width_w": 25.0,
+                    "slots": slots,
+                }
+            )
+        )
+
+    def test_soc_estimator_seeds_and_tracks_reports(self, tmp_path):
+        tariff = _build_tariff()
+        tariff._shadow_enabled = True
+        tariff._history.set_directory(tmp_path / "history")
+        now = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        tariff.set_time_functions(datetime_func=lambda: now)
+
+        state = create_test_state(60)
+        estimator = tariff._update_soc_estimator(state, now)
+        assert estimator.soc_percent == pytest.approx(60.0)
+
+        state.ac_power = 3600.0
+        state.current = 10.0
+        estimator = tariff._update_soc_estimator(
+            state, now + timedelta(minutes=30)
+        )
+        assert estimator.soc_percent > 60.0
+
+        state.battery_level = 63
+        estimator = tariff._update_soc_estimator(
+            state, now + timedelta(minutes=31)
+        )
+        assert 60.0 < estimator.soc_percent <= 63.0
+
+        samples = tariff._history.soc_samples_for_day(now.date())
+        assert samples
+        assert samples[0]["estimate"] == pytest.approx(60.0, abs=0.5)
+
+    def test_shadow_plan_records_a_run(self, tmp_path):
+        tariff = _build_tariff()
+        tariff._shadow_enabled = True
+        tariff._history.set_directory(tmp_path / "history")
+        today = _fixed_test_now().date()
+        profile_dir = tmp_path / "profiles"
+        for offset in range(14):
+            self._write_profile_day(
+                profile_dir, today - timedelta(days=offset)
+            )
+        tariff._load_profile.set_directory(profile_dir)
+        TestDecisionSnapshot._set_time(tariff, 12, 0)
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        runs = tariff._history.runs_for_day(today)
+        assert len(runs) == 1
+        run = runs[0]
+        assert run["slot"] == 24
+        assert run["solver_version"] == SOLVER_VERSION
+        assert run["solver_mode"] == "preview"
+        assert run["reported_soc"] == 60
+        assert run["estimate_soc"] == pytest.approx(60.0)
+        assert run["target_soc"] is None
+        assert run["forecast_days"] >= 14
+        assert run["horizon_limited_by_export"] is True
+        assert run["horizon_end_date"] == today.isoformat()
+        assert run["inputs"][-1]["horizon_index"] == 23
+        assert len(run["actions"]) == 24
+        assert len(run["inputs"]) == 24
+        assert run["actions"][0]["slot"] == 24
+        assert run["actions"][-1]["slot"] == 47
+        assert run["inputs"][0]["slot"] == 24
+        assert run["inputs"][-1]["slot"] == 47
+        assert run["planner"]["capacity_kwh"] > 0
+        assert run["planner"]["soc_step_percent"] == 0.1
+        assert run["planner"]["load_fallback_kw"] == pytest.approx(0.72)
+        assert run["planner"]["load_prior"] == "uniform_0_400"
+        assert run["planner"]["target_soc_percent"] is None
+        assert run["planner"]["efficiency_model"]["points"]
+        assert any(
+            item["load_source"] == "prior" for item in run["inputs"]
+        )
+        assert run["inputs"][0]["load_samples"]
+        assert any(
+            item["follow_aggressive_gate_w"] is not None
+            for item in run["inputs"]
+        )
+
+        decisions = tariff._history.decisions_for_day(today)
+        assert len(decisions) == 1
+        assert decisions[0]["slot"] == 24
+        assert decisions[0]["mode"]
+        assert decisions[0]["control_state"]
+
+    def test_shadow_plan_records_hybrid_floors_when_enabled(self, tmp_path):
+        tariff = _build_tariff()
+        tariff._shadow_enabled = True
+        tariff._hybrid_discharge_mode = "aggressive"
+        tariff._bank_dc_kwh = 1.0
+        tariff._bank_cost_gbp = 0.0
+        tariff._history.set_directory(tmp_path / "history")
+        today = _fixed_test_now().date()
+        profile_dir = tmp_path / "profiles"
+        for offset in range(14):
+            self._write_profile_day(
+                profile_dir, today - timedelta(days=offset)
+            )
+        tariff._load_profile.set_directory(profile_dir)
+        TestDecisionSnapshot._set_time(tariff, 12, 0)
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        runs = tariff._history.runs_for_day(today)
+        assert len(runs) == 1
+        run = runs[0]
+        assert run["hybrid_discharge"] == "aggressive"
+        assert any(
+            item["follow_hybrid_floors"] for item in run["inputs"]
+        )
+
+    def test_shadow_plan_runs_once_per_slot_until_the_soc_moves(
+        self, tmp_path
+    ):
+        with patch.object(
+            IOctGoWithAgileOutgoingTariff, "_fetch_rates_async"
+        ):
+            tariff = _build_tariff()
+        tariff._shadow_enabled = True
+        tariff._history.set_directory(tmp_path / "history")
+        today = _fixed_test_now().date()
+        profile_dir = tmp_path / "profiles"
+        for offset in range(14):
+            self._write_profile_day(
+                profile_dir, today - timedelta(days=offset)
+            )
+        tariff._load_profile.set_directory(profile_dir)
+        TestDecisionSnapshot._set_time(tariff, 12, 0)
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+        assert len(tariff._history.runs_for_day(today)) == 1
+
+        # A report more than 3% away means the old plan is no longer about
+        # the same battery state, so plan again in the same slot.
+        tariff.get_control_state(create_test_state(64), 12 * 60)
+        assert len(tariff._history.runs_for_day(today)) == 2
+
+    def test_learning_mode_off_disables_preview(self, monkeypatch):
+        monkeypatch.setattr(
+            Config, "LEARNING_MODE", property(lambda self: "off")
+        )
+
+        tariff = _build_tariff()
+
+        assert tariff._learning_mode == "off"
+        assert tariff._shadow_enabled is False
+
+    def test_preview_mode_enables_the_planner(self, monkeypatch):
+        monkeypatch.setattr(
+            Config, "LEARNING_MODE", property(lambda self: "preview")
+        )
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+
+        tariff = _build_tariff()
+
+        assert tariff._learning_mode == "preview"
+        assert tariff._shadow_enabled is True
+
+    def test_control_mode_is_accepted(self, monkeypatch):
+        monkeypatch.setattr(
+            Config, "LEARNING_MODE", property(lambda self: "control")
+        )
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+
+        tariff = _build_tariff()
+
+        assert tariff._learning_mode == "control_hist"
+        assert tariff._shadow_enabled is True
+        assert tariff._dp_control_enabled is True
+
+    def test_readiness_charge_override_after_ready_by(self, monkeypatch):
+        tariff = _build_tariff()
+        now = tariff.get_current_datetime()
+        target = EvReadinessTarget(
+            97, now - timedelta(hours=1)
+        )
+        monkeypatch.setattr(
+            ev_readiness_store, "active", lambda: target
+        )
+
+        result = tariff._readiness_charge_override(
+            create_test_state(50), now
+        )
+
+        assert result[0] == ControlState.CHARGE
+        assert result[1] == tariff.MAX_CHARGE_CURRENT
+        assert "EV readiness" in result[3]
+
+    def test_readiness_charge_override_when_at_risk(self, monkeypatch):
+        tariff = _build_tariff()
+        now = tariff.get_current_datetime()
+        target = EvReadinessTarget(
+            97, now + timedelta(hours=1)
+        )
+        monkeypatch.setattr(
+            ev_readiness_store, "active", lambda: target
+        )
+
+        result = tariff._readiness_charge_override(
+            create_test_state(20), now
+        )
+
+        assert result is not None
+        assert result[0] == ControlState.CHARGE
+
+    def test_readiness_floor_blocks_discharge_at_target(
+        self, monkeypatch
+    ):
+        tariff = _build_tariff()
+        now = tariff.get_current_datetime()
+        target = EvReadinessTarget(
+            80, now - timedelta(hours=1)
+        )
+        monkeypatch.setattr(
+            ev_readiness_store, "active", lambda: target
+        )
+
+        assert tariff._readiness_floor_blocks(
+            create_test_state(80),
+            now,
+            (ControlState.DISCHARGE, 5, 5, "test"),
+        )
+        assert not tariff._readiness_floor_blocks(
+            create_test_state(80),
+            now,
+            (ControlState.CHARGE, 5, 5, "test"),
+        )
+
+    def test_readiness_target_plan_records_target(
+        self, tmp_path, monkeypatch
+    ):
+        tariff = _build_tariff()
+        tariff._shadow_enabled = True
+        tariff._history.set_directory(tmp_path / "history")
+        today = _fixed_test_now().date()
+        profile_dir = tmp_path / "profiles"
+        for offset in range(14):
+            self._write_profile_day(
+                profile_dir, today - timedelta(days=offset)
+            )
+        tariff._load_profile.set_directory(profile_dir)
+        TestDecisionSnapshot._set_time(tariff, 12, 0)
+        now = tariff.get_current_datetime()
+        target = EvReadinessTarget(
+            97, now + timedelta(hours=6)
+        )
+        monkeypatch.setattr(
+            ev_readiness_store, "active", lambda: target
+        )
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        runs = tariff._history.runs_for_day(today)
+        assert runs
+        run = runs[0]
+        expected = min(97.0, tariff.charge_cap_percent())
+        assert run["readiness"]["target_soc"] == pytest.approx(expected)
+        assert run["target_soc"] == pytest.approx(expected)
+        assert run["planner"]["target_soc_percent"] == pytest.approx(expected)
+        assert len(run["actions"]) == 24
+
+    def test_readiness_plan_records_post_deadline_mode(
+        self, tmp_path, monkeypatch
+    ):
+        tariff = _build_tariff()
+        tariff._shadow_enabled = True
+        tariff._history.set_directory(tmp_path / "history")
+        today = _fixed_test_now().date()
+        profile_dir = tmp_path / "profiles"
+        for offset in range(14):
+            self._write_profile_day(
+                profile_dir, today - timedelta(days=offset)
+            )
+        tariff._load_profile.set_directory(profile_dir)
+        TestDecisionSnapshot._set_time(tariff, 12, 0)
+        now = tariff.get_current_datetime()
+        target = EvReadinessTarget(
+            97, now - timedelta(hours=1)
+        )
+        monkeypatch.setattr(
+            ev_readiness_store, "active", lambda: target
+        )
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        runs = tariff._history.runs_for_day(today)
+        assert runs
+        run = runs[0]
+        expected = min(97.0, tariff.charge_cap_percent())
+        assert run["readiness"]["post_deadline"] is True
+        assert run["planner"]["target_soc_percent"] is None
+        assert run["planner"]["max_charge_below_percent"] == pytest.approx(
+            expected
+        )
+        assert run["target_soc"] == pytest.approx(expected)
+
+    def test_readiness_plan_splits_at_ready_by(self):
+        from evse_controller.planner.dp import PlannerSlot
+        from evse_controller.planner.inputs import PlannerInput
+
+        tariff = _build_tariff()
+        now = datetime(2026, 11, 16, 12, 0)
+        slots = tuple(
+            PlannerSlot(
+                start=now + timedelta(minutes=30 * index),
+                slot=24 + index,
+                import_p=20.0,
+                export_p=5.0,
+                load_kw=0.5,
+                load_samples=((0.5, 1.0),),
+                load_source="profile",
+                max_discharge_current_a=16.0,
+            )
+            for index in range(4)
+        )
+        planner_input = PlannerInput(
+            day=now.date(),
+            slots=slots,
+            initial_soc=50.0,
+            target_soc=None,
+            source_name="test",
+        )
+        target = EvReadinessTarget(
+            80, now + timedelta(hours=1)
+        )
+
+        planned, result, info = tariff._readiness_plan(
+            planner_input, target
+        )
+
+        assert result is not None
+        assert len(result.actions) == 4
+        assert info["target_soc"] == pytest.approx(80.0)
+        assert info["floor"] >= 80.0
+        assert planned.target_soc is None
+
+    def test_readiness_plan_charges_at_maximum_after_ready_by(self):
+        from evse_controller.planner.dp import PlannerSlot
+        from evse_controller.planner.inputs import PlannerInput
+
+        tariff = _build_tariff()
+        now = datetime(2026, 11, 16, 12, 0)
+        slots = tuple(
+            PlannerSlot(
+                start=now + timedelta(minutes=30 * index),
+                slot=24 + index,
+                import_p=20.0,
+                export_p=100.0,
+                load_kw=0.5,
+                load_samples=((0.5, 1.0),),
+                load_source="profile",
+                max_discharge_current_a=16.0,
+            )
+            for index in range(4)
+        )
+        planner_input = PlannerInput(
+            day=now.date(),
+            slots=slots,
+            initial_soc=50.0,
+            target_soc=None,
+            source_name="test",
+        )
+        target = EvReadinessTarget(
+            80, now - timedelta(minutes=30)
+        )
+
+        _, result, info = tariff._readiness_plan(
+            planner_input, target
+        )
+
+        assert result is not None
+        assert info["floor"] >= 80.0
+        assert result.actions[0].kind == "charge"
+        assert result.actions[0].current_a == pytest.approx(
+            slots[0].max_charge_current_a
+        )
+
+    def test_readiness_plan_ignores_a_target_beyond_the_horizon(self):
+        from evse_controller.planner.dp import PlannerSlot
+        from evse_controller.planner.inputs import PlannerInput
+
+        tariff = _build_tariff()
+        now = datetime(2026, 11, 16, 12, 0)
+        planner_input = PlannerInput(
+            day=now.date(),
+            slots=(
+                PlannerSlot(
+                    start=now,
+                    slot=24,
+                    import_p=20.0,
+                    export_p=5.0,
+                    load_kw=0.5,
+                    load_samples=((0.5, 1.0),),
+                ),
+            ),
+            initial_soc=50.0,
+            target_soc=None,
+            source_name="test",
+        )
+        target = EvReadinessTarget(
+            80, now + timedelta(days=2)
+        )
+
+        _, result, info = tariff._readiness_plan(
+            planner_input, target
+        )
+
+        assert result is None
+        assert info["target_soc"] == pytest.approx(80.0)
+
+    def test_auto_completes_readiness_target_on_unplug(
+        self, monkeypatch
+    ):
+        tariff = _build_tariff()
+        now = tariff.get_current_datetime()
+        target = EvReadinessTarget(
+            80, now - timedelta(hours=1)
+        )
+        completed = []
+        monkeypatch.setattr(
+            ev_readiness_store, "active", lambda: target
+        )
+        monkeypatch.setattr(
+            ev_readiness_store,
+            "complete",
+            lambda target_id=None: completed.append(target_id) or True,
+        )
+        state = create_test_state(90)
+        state.evse_state = EvseState.DISCONNECTED
+
+        tariff.get_control_state(state, 12 * 60)
+
+        assert completed == [target.id]
+
+    def test_direction_hedge_covers_unseen_surplus_and_import(
+        self, monkeypatch
+    ):
+        from types import SimpleNamespace
+
+        from evse_controller.planner.dp import PlannerSlot
+        from evse_controller.planner.inputs import PlannerInput
+        from evse_controller.tariffs.octopus import (
+            ioctgo_with_agile_outgoing as module,
+        )
+
+        tariff = _build_tariff()
+        monkeypatch.setattr(
+            module,
+            "config",
+            SimpleNamespace(
+                SOLAR_AVAILABLE=True,
+                SOLAR_MODEL_CONFIGURED=True,
+                WEATHER_LATITUDE=51.5,
+                WEATHER_LONGITUDE=-0.1,
+                WALLBOX_NOMINAL_VOLTAGE=240.0,
+            ),
+        )
+        tariff._follow_gate_voltage = 240.0
+        start = datetime(2026, 6, 21, 12, 0, tzinfo=timezone.utc)
+        slot = PlannerSlot(
+            start=start,
+            slot=24,
+            import_p=20.0,
+            export_p=5.0,
+            load_kw=0.2,
+            load_samples=((0.2, 1.0),),
+            load_days=14,
+            follow_conservative_gate_w=500.0,
+            follow_aggressive_gate_w=500.0,
+            follow_conservative_floor_percent=40.0,
+            follow_aggressive_floor_percent=50.0,
+        )
+        planner_input = PlannerInput(
+            day=start.date(),
+            slots=(slot,),
+            initial_soc=60.0,
+            target_soc=None,
+            source_name="test",
+        )
+
+        hedged = tariff._with_direction_hedge(planner_input).slots[0]
+
+        assert len(hedged.load_hedge) == 2
+        assert hedged.load_hedge[0][0] == pytest.approx(-0.72)
+        assert hedged.load_hedge[1][0] == pytest.approx(0.5)
+        expected = 0.5 / (14 + 1) / 2
+        assert hedged.load_hedge[0][1] == pytest.approx(expected)
+        assert sum(
+            weight for _, weight in hedged.load_samples
+        ) == pytest.approx(1.0)
+
+    def test_direction_hedge_leaves_a_two_sided_forecast_alone(self):
+        from evse_controller.planner.dp import PlannerSlot
+        from evse_controller.planner.inputs import PlannerInput
+
+        tariff = _build_tariff()
+        start = datetime(2026, 6, 21, 12, 0, tzinfo=timezone.utc)
+        slot = PlannerSlot(
+            start=start,
+            slot=24,
+            import_p=20.0,
+            export_p=5.0,
+            load_kw=0.2,
+            load_samples=((-0.8, 0.5), (0.6, 0.5)),
+            load_days=14,
+            follow_aggressive_gate_w=500.0,
+            follow_aggressive_floor_percent=50.0,
+        )
+        planner_input = PlannerInput(
+            day=start.date(),
+            slots=(slot,),
+            initial_soc=60.0,
+            target_soc=None,
+            source_name="test",
+        )
+
+        hedged = tariff._with_direction_hedge(planner_input).slots[0]
+
+        assert hedged.load_hedge == ()
+        assert hedged.load_samples == slot.load_samples
+
+    def test_direction_hedge_skips_forced_slots(self):
+        from evse_controller.planner.dp import PlannerSlot
+        from evse_controller.planner.inputs import PlannerInput
+
+        tariff = _build_tariff()
+        start = datetime(2026, 6, 21, 12, 0, tzinfo=timezone.utc)
+        slot = PlannerSlot(
+            start=start,
+            slot=24,
+            import_p=20.0,
+            export_p=5.0,
+            load_kw=0.2,
+            load_samples=((0.2, 1.0),),
+            load_days=14,
+            forced="idle",
+            follow_aggressive_gate_w=500.0,
+        )
+        planner_input = PlannerInput(
+            day=start.date(),
+            slots=(slot,),
+            initial_soc=60.0,
+            target_soc=None,
+            source_name="test",
+        )
+
+        hedged = tariff._with_direction_hedge(planner_input).slots[0]
+
+        assert hedged.load_hedge == ()
+        assert hedged.load_samples == slot.load_samples
+
+    def test_unconditional_hybrid_uses_fixed_floor_below_its_output(
+        self, monkeypatch
+    ):
+        tariff = _build_tariff()
+        tariff._hybrid_discharge_mode = "aggressive"
+        action = {
+            "kind": "follow_house_floor_aggressive",
+            "floor_current_a": 11.0,
+            "current_max_a": 16.0,
+        }
+        monkeypatch.setattr(
+            tariff,
+            "_read_power_snapshot",
+            lambda: {"baseline_w": 500.0, "voltage": 240.0},
+        )
+
+        result = tariff._dp_action_control(action)
+
+        assert result[0] == ControlState.DISCHARGE
+        assert result[1] == 11
+        assert result[2] == 11
+
+        monkeypatch.setattr(
+            tariff,
+            "_read_power_snapshot",
+            lambda: {"baseline_w": 3000.0, "voltage": 240.0},
+        )
+
+        result = tariff._dp_action_control(action)
+
+        assert result[0] == ControlState.LOAD_FOLLOW_DISCHARGE
+        assert result[1] == 11
+        assert result[2] == 16
+
+    def test_unconditional_hybrid_applies_fixed_and_follow_ranges(self):
+        tariff = _build_tariff()
+        tariff._hybrid_discharge_mode = "aggressive"
+        tariff._last_dp_action = {
+            "slot": 24,
+            "kind": "follow_house_floor_aggressive",
+            "floor_current_a": 11.0,
+            "current_max_a": 16.0,
+        }
+        controller = Mock()
+        state = create_test_state(60)
+
+        tariff._last_dp_hybrid_fixed = True
+        assert tariff._apply_dp_home_demand_levels(
+            controller, state, 24 * 30
+        )
+        controller.setDischargeCurrentRange.assert_called_with(11, 11)
+        controller.setDischargeActivationPower.assert_called_with(0)
+
+        controller.reset_mock()
+        tariff._last_dp_hybrid_fixed = False
+        assert tariff._apply_dp_home_demand_levels(
+            controller, state, 24 * 30
+        )
+        controller.setDischargeCurrentRange.assert_called_with(
+            11, tariff.MAX_DISCHARGE_CURRENT
+        )
+        controller.setDischargeActivationPower.assert_called_with(0)
+
+    def test_hybrid_discharge_mode_is_off_by_default(self):
+        tariff = _build_tariff()
+
+        assert tariff._hybrid_discharge_mode == "off"
+        assert tariff.set_hybrid_discharge_mode("aggressive") == "aggressive"
+        assert tariff._hybrid_discharge_mode == "aggressive"
+        assert tariff.set_hybrid_discharge_mode("off") == "off"
+
+    def test_learning_preview_label_uses_the_current_slot_action(self):
+        tariff = _build_tariff()
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=10, second=0, microsecond=0
+        )
+        tariff.set_time_functions(datetime_func=lambda: fixed)
+        tariff._learning_mode = "preview"
+        tariff._shadow_enabled = True
+        tariff._last_shadow_run = {
+            "day": fixed.date().isoformat(),
+            "slot": 24,
+            "actions": [
+                {"slot": 24, "kind": "charge", "current_a": 11.0},
+                {"slot": 25, "kind": "idle", "current_a": 0.0},
+            ],
+            "inputs": [{"slot": 24}],
+        }
+
+        assert tariff.learning_preview_label() == "Would: Charge 11A"
+
+    def test_learning_preview_label_includes_the_component_action(self):
+        tariff = _build_tariff()
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=10, second=0, microsecond=0
+        )
+        tariff.set_time_functions(datetime_func=lambda: fixed)
+        tariff._learning_mode = "preview"
+        tariff._shadow_enabled = True
+        tariff._last_shadow_run = {
+            "day": fixed.date().isoformat(),
+            "slot": 24,
+            "actions": [
+                {"slot": 24, "kind": "charge", "current_a": 11.0},
+                {"slot": 25, "kind": "idle", "current_a": 0.0},
+            ],
+            "inputs": [{"slot": 24}],
+        }
+        tariff._last_component_shadow_run = {
+            "day": fixed.date().isoformat(),
+            "slot": 24,
+            "actions": [
+                {"slot": 24, "kind": "discharge", "current_a": 5.0},
+                {"slot": 25, "kind": "idle", "current_a": 0.0},
+            ],
+            "inputs": [{"slot": 24}],
+        }
+
+        assert tariff.learning_preview_label() == (
+            "Would: Charge 11A · Component: Discharge 5A"
+        )
+
+    def test_component_planner_input_uses_the_live_weather(
+        self, monkeypatch
+    ):
+        from evse_controller.planner.dp import PlannerSlot
+        from evse_controller.planner.inputs import PlannerInput
+        import evse_controller.tariffs.octopus.ioctgo_with_agile_outgoing as module
+
+        class StubModel:
+            timezone = "Europe/London"
+
+            def samples(self, when, temperature_c, gti_wm2):
+                return ((0.5, 0.5), (1.0, 0.5))
+
+        class Hour:
+            time = datetime(2026, 11, 14, 12, 0)
+            temperature_c = 8.0
+            tilted_irradiance_wm2 = 200.0
+
+        class Snapshot:
+            timezone = "Europe/London"
+            hours = (Hour(),)
+
+        tariff = _build_tariff()
+        tariff._shadow_enabled = True
+        monkeypatch.setattr(
+            tariff, "_live_component_model", lambda: StubModel()
+        )
+        monkeypatch.setattr(
+            module.weather_refresher.client,
+            "latest",
+            lambda **kwargs: Snapshot(),
+        )
+        planner_input = PlannerInput(
+            day=datetime(2026, 11, 14).date(),
+            slots=(
+                PlannerSlot(
+                    start=datetime(2026, 11, 14, 12, 0),
+                    slot=24,
+                    import_p=20.0,
+                    export_p=5.0,
+                    load_kw=0.2,
+                    load_samples=((0.2, 1.0),),
+                    load_source="profile",
+                ),
+            ),
+            initial_soc=50.0,
+            target_soc=None,
+            source_name="test",
+        )
+
+        updated = tariff._component_planner_input(planner_input)
+
+        assert updated is not None
+        assert updated.slots[0].load_source == "component"
+        assert updated.slots[0].load_kw == pytest.approx(0.75)
+        assert len(updated.slots[0].load_samples) == 2
+        assert planner_input.slots[0].load_source == "profile"
+
+    def test_with_follow_gates_adds_aggressive_hybrid_floors(self):
+        from evse_controller.planner.dp import PlannerSlot
+        from evse_controller.planner.inputs import PlannerInput
+
+        tariff = _build_tariff()
+        tariff._bank_dc_kwh = 1.0
+        tariff._bank_cost_gbp = 0.0
+        planner_input = PlannerInput(
+            day=datetime(2026, 11, 16).date(),
+            slots=(
+                PlannerSlot(
+                    start=datetime(2026, 11, 16, 12, 0),
+                    slot=24,
+                    import_p=25.0,
+                    export_p=10.0,
+                    load_kw=1.0,
+                    load_samples=((1.0, 1.0),),
+                    load_source="profile",
+                    max_discharge_current_a=16.0,
+                ),
+            ),
+            initial_soc=60.0,
+            target_soc=None,
+            source_name="test",
+        )
+
+        updated = tariff._with_follow_gates(
+            planner_input, hybrid_floors=[11.0]
+        )
+
+        entry = updated.slots[0].follow_hybrid_floors[0]
+        assert entry[0] == pytest.approx(11.0)
+        assert entry[1] is None
+        assert entry[2] is not None
+
+    def test_with_follow_gates_skips_hybrid_floor_at_the_limit(self):
+        from evse_controller.planner.dp import PlannerSlot
+        from evse_controller.planner.inputs import PlannerInput
+
+        tariff = _build_tariff()
+        planner_input = PlannerInput(
+            day=datetime(2026, 11, 16).date(),
+            slots=(
+                PlannerSlot(
+                    start=datetime(2026, 11, 16, 12, 0),
+                    slot=24,
+                    import_p=25.0,
+                    export_p=10.0,
+                    load_kw=1.0,
+                    load_samples=((1.0, 1.0),),
+                    load_source="profile",
+                    max_discharge_current_a=16.0,
+                ),
+            ),
+            initial_soc=60.0,
+            target_soc=None,
+            source_name="test",
+        )
+
+        updated = tariff._with_follow_gates(
+            planner_input, hybrid_floors=[16.0, 15.0]
+        )
+
+        entries = updated.slots[0].follow_hybrid_floors
+        assert [entry[0] for entry in entries] == [15.0]
+
+    def test_live_component_model_prefers_the_live_file(
+        self, tmp_path, monkeypatch
+    ):
+        live = tmp_path / "live_model.json"
+        holdout = tmp_path / "model.json"
+        payload = {
+            "timezone": "Europe/London",
+            "baseload_profile_kw": {"24": 0.3},
+            "baseload_overall_kw": 0.3,
+            "residual_quantiles_kw": {"0.5": 0.0},
+            "solar_model": {
+                "kwp": 4.7,
+                "latitude": 51.5,
+                "longitude": -3.2,
+                "performance_ratio": 0.8,
+                "inverter_limit_kw": 3.6,
+                "shading": {},
+            },
+            "heatpump_model": {
+                "timezone": "Europe/London",
+                "bins": {},
+                "slot_profiles": {},
+                "overall": {"n": 0, "p50": 0.0, "p90": 0.0},
+            },
+        }
+        live.write_text(json.dumps(payload))
+        holdout.write_text(json.dumps(payload))
+        monkeypatch.setattr(
+            Config,
+            "LIVE_COMPONENT_MODEL_FILE",
+            property(lambda self: live),
+        )
+        monkeypatch.setattr(
+            Config,
+            "NET_GRID_MODEL_FILE",
+            property(lambda self: holdout),
+        )
+        tariff = _build_tariff()
+
+        assert tariff._live_component_model() is not None
+        assert tariff._component_model_path == live
+
+        live.unlink()
+        tariff._component_model = None
+        tariff._component_model_path = None
+        tariff._component_model_mtime = None
+
+        assert tariff._live_component_model() is not None
+        assert tariff._component_model_path == holdout
+
+    def test_learning_preview_label_is_absent_when_preview_is_off(self):
+        tariff = _build_tariff()
+        tariff._learning_mode = "off"
+        tariff._shadow_enabled = False
+        tariff._last_shadow_run = {
+            "day": _fixed_test_now().date().isoformat(),
+            "slot": 24,
+            "actions": [{"slot": 24, "kind": "charge", "current_a": 11.0}],
+            "inputs": [{"slot": 24}],
+        }
+
+        assert tariff.learning_preview_label() is None
+
+    def test_set_learning_mode_switches_control_and_observer(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+
+        assert tariff.set_learning_mode("control_hist") == "control_hist"
+        assert tariff._learning_mode == "control_hist"
+        assert tariff._shadow_enabled is True
+        assert tariff._dp_control_enabled is True
+
+        assert tariff.set_learning_mode("control_comp") == "control_comp"
+        assert tariff._dp_control_enabled is True
+
+        assert tariff.set_learning_mode("preview") == "preview"
+        assert tariff._shadow_enabled is True
+        assert tariff._dp_control_enabled is False
+
+        assert tariff.set_learning_mode("off") == "off"
+        assert tariff._shadow_enabled is False
+        assert tariff._dp_control_enabled is False
+
+    def test_control_mode_returns_the_dp_action(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_hist")
+        today = tariff.get_current_datetime().date().isoformat()
+        tariff._last_shadow_slot = 24
+        tariff._last_shadow_run = {
+            "day": today,
+            "slot": 24,
+            "actions": [
+                {
+                    "slot": 24,
+                    "kind": "charge",
+                    "current_a": 7.0,
+                    "commanded_current_a": 7,
+                }
+            ],
+            "inputs": [{"slot": 24}],
+        }
+        monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
+
+        result = tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        assert result[0] == ControlState.CHARGE
+        assert result[1] == 7
+        assert result[2] == 7
+        assert result[3] == "DP: Charge 7A"
+
+    def test_control_mode_retains_the_previous_plan_while_replanning(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_hist")
+        today = tariff.get_current_datetime().date().isoformat()
+        # The run was generated in the previous slot, but its horizon
+        # already covers the current slot.
+        tariff._last_shadow_slot = 23
+        tariff._last_shadow_run = {
+            "day": today,
+            "slot": 23,
+            "actions": [
+                {
+                    "slot": 24,
+                    "kind": "charge",
+                    "current_a": 7.0,
+                    "commanded_current_a": 7,
+                }
+            ],
+            "inputs": [{"slot": 24}],
+        }
+        monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
+
+        result = tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        assert result[0] == ControlState.CHARGE
+        assert result[1] == 7
+        assert result[3] == "DP: Charge 7A"
+
+    def test_control_mode_rejects_an_expired_retained_plan(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_hist")
+        now = tariff.get_current_datetime()
+        tariff._last_shadow_slot = 23
+        tariff._last_shadow_run = {
+            "day": now.date().isoformat(),
+            "slot": 23,
+            "ts": (now - timedelta(hours=3)).isoformat(),
+            "actions": [
+                {
+                    "slot": 24,
+                    "kind": "charge",
+                    "current_a": 7.0,
+                    "commanded_current_a": 7,
+                }
+            ],
+            "inputs": [{"slot": 24}],
+        }
+        monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
+
+        result = tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        assert not str(result[3]).startswith("DP:")
+        assert tariff._last_dp_action is None
+
+    def test_dp_discharge_is_blocked_at_the_absolute_floor(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_hist")
+        today = tariff.get_current_datetime().date().isoformat()
+        tariff._last_shadow_slot = 24
+        tariff._last_shadow_run = {
+            "day": today,
+            "slot": 24,
+            "actions": [
+                {
+                    "slot": 24,
+                    "kind": "discharge",
+                    "current_a": -7.0,
+                    "commanded_current_a": 7,
+                }
+            ],
+            "inputs": [{"slot": 24}],
+        }
+        tariff._discharge_inhibited = True
+        monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
+
+        result = tariff.get_control_state(create_test_state(5), 12 * 60)
+
+        assert not str(result[3]).startswith("DP:")
+        assert tariff._last_dp_action is None
+
+    def test_dp_discharge_is_blocked_by_the_actual_floor_without_the_flag(
+        self, tmp_path, monkeypatch
+    ):
+        """A retained/estimator plan must not discharge a pack at 16% SoC."""
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_hist")
+        today = tariff.get_current_datetime().date().isoformat()
+        tariff._last_shadow_slot = 24
+        tariff._last_shadow_run = {
+            "day": today,
+            "slot": 24,
+            "actions": [
+                {
+                    "slot": 24,
+                    "kind": "discharge",
+                    "current_a": -16.0,
+                    "commanded_current_a": 16,
+                }
+            ],
+            "inputs": [{"slot": 24}],
+        }
+        tariff._discharge_inhibited = False
+        monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
+
+        result = tariff.get_control_state(create_test_state(16), 12 * 60)
+
+        assert not str(result[3]).startswith("DP:")
+        assert tariff._last_dp_action is None
+        assert (
+            tariff.learning_preview_label()
+            == "Heuristic fallback for this slot"
+        )
+
+    def test_dp_charge_is_blocked_at_the_actual_ceiling(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_hist")
+        today = tariff.get_current_datetime().date().isoformat()
+        tariff._last_shadow_slot = 24
+        tariff._last_shadow_run = {
+            "day": today,
+            "slot": 24,
+            "actions": [
+                {
+                    "slot": 24,
+                    "kind": "charge",
+                    "current_a": 16.0,
+                    "commanded_current_a": 16,
+                }
+            ],
+            "inputs": [{"slot": 24}],
+        }
+        monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
+
+        result = tariff.get_control_state(create_test_state(97), 12 * 60)
+
+        assert not str(result[3]).startswith("DP:")
+        assert tariff._last_dp_action is None
+
+    def test_control_comp_uses_the_component_run(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_comp")
+        today = tariff.get_current_datetime().date().isoformat()
+        tariff._last_shadow_slot = 24
+        tariff._last_shadow_run = {
+            "day": today,
+            "slot": 24,
+            "load_source": "recorded",
+            "actions": [
+                {
+                    "slot": 24,
+                    "kind": "charge",
+                    "current_a": 7.0,
+                    "commanded_current_a": 7,
+                }
+            ],
+            "inputs": [{"slot": 24}],
+        }
+        tariff._last_component_shadow_run = {
+            "day": today,
+            "slot": 24,
+            "load_source": "component",
+            "actions": [
+                {
+                    "slot": 24,
+                    "kind": "discharge",
+                    "current_a": 5.0,
+                    "commanded_current_a": 5,
+                }
+            ],
+            "inputs": [{"slot": 24}],
+        }
+        monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
+
+        result = tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        assert result[0] == ControlState.DISCHARGE
+        assert result[1] == 5
+        assert result[2] == 5
+        assert result[3] == "DP: Discharge 5A"
+
+    def test_control_mode_falls_back_without_a_dp_plan(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_hist")
+        tariff._last_shadow_slot = -1
+        tariff._last_shadow_run = None
+        tariff._last_dp_action = {
+            "slot": 24,
+            "kind": "charge",
+            "current_a": 7.0,
+            "commanded_current_a": 7,
+        }
+        monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
+
+        result = tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        assert not str(result[3]).startswith("DP:")
+        assert tariff._last_dp_action is None
+
+    def test_dp_follow_action_sets_the_load_follow_ranges(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_hist")
+        tariff.SMART_OCPP_OPERATION = False
+        tariff._last_dp_action = {
+            "slot": 24,
+            "kind": "follow_house_conservative",
+            "current_min_a": 3.0,
+            "current_max_a": 12.0,
+        }
+        tariff._last_shadow_run = {
+            "day": tariff.get_current_datetime().date().isoformat(),
+            "slot": 24,
+            "actions": [dict(tariff._last_dp_action)],
+            "inputs": [
+                {"slot": 24, "follow_conservative_gate_w": 830.0}
+            ],
+        }
+        controller = Mock()
+
+        tariff.set_home_demand_levels(
+            controller, create_test_state(60), 12 * 60
+        )
+
+        controller.setDischargeCurrentRange.assert_called_once_with(
+            3, tariff.MAX_DISCHARGE_CURRENT
+        )
+        controller.setDischargeCurrentBias.assert_called_once_with(
+            tariff.CONSERVATIVE_DISCHARGE_BIAS_A
+        )
+        controller.setDischargeActivationPower.assert_called_once_with(
+            pytest.approx(830.0)
+        )
+
+    def test_dp_follow_solar_action_gates_on_its_own_floor(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_hist")
+        tariff._last_dp_action = {
+            "slot": 24,
+            "kind": "follow_solar",
+            "current_min_a": 4.0,
+            "current_max_a": 9.0,
+        }
+        controller = Mock()
+
+        tariff.set_home_demand_levels(
+            controller, create_test_state(60), 12 * 60
+        )
+
+        controller.setChargeCurrentRange.assert_called_once_with(
+            4, tariff.MAX_CHARGE_CURRENT
+        )
+        controller.setChargeCurrentBias.assert_called_once_with(-0.5)
+        controller.setChargeActivationPower.assert_called_once_with(
+            pytest.approx(960.0)
+        )
+
+    def test_charge_activation_uses_the_measured_voltage(self):
+        tariff = _build_tariff()
+        power = Mock()
+        power.ch1Watts = 0.0
+        power.ch2Watts = 0.0
+        power.voltage = 230.0
+        power.soc = 60
+        tariff.evseController = Mock()
+        tariff.evseController.current_grid_power = power
+
+        assert tariff._charge_activation_w_for_current(3) == pytest.approx(
+            690.0
+        )
+
+    def test_charge_activation_defaults_to_240_without_a_sample(self):
+        tariff = _build_tariff()
+
+        assert tariff._charge_activation_w_for_current(3) == pytest.approx(
+            720.0
+        )
+
+    def test_dp_bidirectional_follow_is_not_capped_by_the_modelled_current(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_hist")
+        tariff._last_dp_action = {
+            "slot": 24,
+            "kind": "follow_bidirectional_conservative",
+            "current_a": 0.0,
+            "current_min_a": -5.0,
+            "current_max_a": 5.0,
+        }
+        tariff._last_shadow_run = {
+            "day": tariff.get_current_datetime().date().isoformat(),
+            "slot": 24,
+            "actions": [dict(tariff._last_dp_action)],
+            "inputs": [
+                {"slot": 24, "follow_conservative_gate_w": 830.0}
+            ],
+        }
+        controller = Mock()
+
+        tariff.set_home_demand_levels(
+            controller, create_test_state(60), 12 * 60
+        )
+
+        controller.setDischargeCurrentRange.assert_called_once_with(
+            3, tariff.MAX_DISCHARGE_CURRENT
+        )
+        controller.setChargeCurrentRange.assert_called_once_with(
+            3, tariff.MAX_CHARGE_CURRENT
+        )
+        controller.setDischargeCurrentBias.assert_called_once_with(
+            tariff.CONSERVATIVE_DISCHARGE_BIAS_A
+        )
+        controller.setDischargeActivationPower.assert_called_once_with(
+            pytest.approx(830.0)
+        )
+
+    def test_dp_hybrid_aggressive_sets_floor_and_gate(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_hist")
+        tariff.SMART_OCPP_OPERATION = False
+        action = {
+            "slot": 24,
+            "kind": "follow_house_floor_aggressive",
+            "floor_current_a": 11.0,
+            "current_min_a": 11.0,
+            "current_max_a": 16.0,
+        }
+        tariff._last_dp_action = dict(action)
+        tariff._last_shadow_run = {
+            "day": tariff.get_current_datetime().date().isoformat(),
+            "slot": 24,
+            "actions": [dict(action)],
+            "inputs": [
+                {
+                    "slot": 24,
+                    "follow_hybrid_floors": [[11.0, None, 720.0]],
+                }
+            ],
+        }
+        controller = Mock()
+
+        tariff.set_home_demand_levels(
+            controller, create_test_state(60), 12 * 60
+        )
+
+        controller.setDischargeCurrentRange.assert_called_once_with(
+            11, tariff.MAX_DISCHARGE_CURRENT
+        )
+        controller.setDischargeCurrentBias.assert_called_once_with(
+            tariff.AGGRESSIVE_DISCHARGE_BIAS_A
+        )
+        controller.setDischargeActivationPower.assert_called_once_with(
+            720.0
+        )
+        control = tariff._dp_action_control(action)
+        assert control[0] == ControlState.LOAD_FOLLOW_DISCHARGE
+        assert control[1] == 11
+        assert control[2] == 16
+
+    def test_learning_preview_label_shows_dp_action_in_control_mode(
+        self,
+    ):
+        tariff = _build_tariff()
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=10, second=0, microsecond=0
+        )
+        tariff.set_time_functions(datetime_func=lambda: fixed)
+        tariff._learning_mode = "control_hist"
+        tariff._shadow_enabled = True
+        tariff._last_shadow_slot = 24
+        tariff._last_dp_action = {
+            "slot": 24,
+            "kind": "charge",
+            "current_a": 7.0,
+        }
+        tariff._last_shadow_run = {
+            "day": fixed.date().isoformat(),
+            "slot": 24,
+            "actions": [
+                {"slot": 24, "kind": "charge", "current_a": 7.0}
+            ],
+            "inputs": [{"slot": 24}],
+        }
+
+        assert tariff.learning_preview_label() == "DP: Charge 7A"
+
+    def test_disabled_shadow_planner_records_nothing(self, tmp_path):
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        today = _fixed_test_now().date()
+        TestDecisionSnapshot._set_time(tariff, 12, 0)
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        assert tariff._shadow_enabled is False
+        assert tariff._history.runs_for_day(today) == []
+        assert tariff._history.soc_samples_for_day(today) == []
+
+    def test_estimator_failure_does_not_break_control(self, tmp_path):
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        TestDecisionSnapshot._set_time(tariff, 12, 0)
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("estimator failed")
+
+        tariff._update_soc_estimator = boom
+
+        result = tariff.get_control_state(
+            create_test_state(60), 12 * 60
+        )
+
+        assert isinstance(result, tuple)
+        assert result[0] is not None
+
+    def test_shadow_planner_is_disabled_by_default(self):
+        tariff = _build_tariff()
+        assert tariff._shadow_enabled is False
+
+
+class TestHighValueExportRecharge:
+    @pytest.fixture(autouse=True)
+    def _low_bulk_floor(self, monkeypatch):
+        """These recharge cases use the old priority-export headroom."""
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 25)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 25)
+
+    def test_low_soc_plans_peak_charge_before_high_export(self):
+        tariff = _build_tariff()
+        tariff._shadow_enabled = False
+        TestDecisionSnapshot._set_time(tariff, 12, 0)
+
+        rates = []
+        for rate in tariff.agile_rates:
+            slot = rate['start'].hour * 2 + (
+                1 if rate['start'].minute == 30 else 0
+            )
+            updated = dict(rate)
+            updated['rate'] = 90.0 if 36 <= slot <= 41 else 5.0
+            rates.append(updated)
+        tariff.agile_rates = rates
+
+        planned_exports = tariff.calculate_export_plan(30)
+        charge_slots = {
+            slot
+            for slot, action in tariff._planned_slot_actions.items()
+            if action == "charge"
+        }
+
+        assert planned_exports
+        assert set(planned_exports) & set(range(36, 42))
+        assert tariff._planned_import_slots
+        assert charge_slots & set(range(24, 36))
+
+        html = tariff.get_dashboard_html()
+        assert "data-import=\"True\"" in html
+        assert ">IM<" in html
+        assert "Planned import / charge (IM)" in html
+
+    def test_peak_recharge_charges_at_max(self):
+        tariff = _build_tariff()
+        tariff._shadow_enabled = False
+        TestDecisionSnapshot._set_time(tariff, 12, 0)
+        rates = []
+        for rate in tariff.agile_rates:
+            slot = rate['start'].hour * 2 + (
+                1 if rate['start'].minute == 30 else 0
+            )
+            updated = dict(rate)
+            updated['rate'] = 90.0 if 36 <= slot <= 41 else 5.0
+            rates.append(updated)
+        tariff.agile_rates = rates
+        tariff._planned_slot_actions = {24: "charge"}
+        tariff._planned_import_slots = [24]
+        tariff._planned_export_slots = [36]
+        # Keep the manual action map: this test is about the live branch, not
+        # about recalculating the plan.
+        tariff._last_plan_slot = 24
+        tariff._plan_cache = [36]
+        tariff._prev_battery_level = 30
+
+        control_state, minimum, maximum, _ = tariff.get_control_state(
+            create_test_state(30), 12 * 60
+        )
+
+        assert control_state == ControlState.CHARGE
+        assert minimum == maximum == config.WALLBOX_MAX_CHARGE_CURRENT
+
+
+class TestStandardOctopusGo:
+    """Standard Go is the same controller with a 00:30 cheap window."""
+
+    @pytest.fixture(autouse=True)
+    def _standard_go(self, monkeypatch):
+        tariffs = config._config_data.setdefault("tariffs", {})
+        monkeypatch.setitem(tariffs, "preset", "octopus_go")
+        for side, tier, value in (
+            ("import", "standard", 31.42),
+            ("import", "cheap", 8.50),
+            ("import", "peak", 31.42),
+            ("export", "standard", 15.0),
+            ("export", "cheap", 15.0),
+            ("export", "peak", 15.0),
+        ):
+            prices = config._config_data.setdefault("prices", {}).setdefault(
+                side, {}
+            )
+            monkeypatch.setitem(prices, tier, value)
+        # Keep this class independent of floor values another test left in
+        # the shared config.
+        monkeypatch.setattr(config, "HARD_FLOOR_SOC", 25)
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 45)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 50)
+
+    def test_cheap_window_is_0030_to_0530(self):
+        tariff = _build_tariff()
+
+        assert tariff.is_off_peak(0) is False
+        assert tariff.is_off_peak(30) is True
+        assert tariff.is_off_peak(5 * 60 + 29) is True
+        assert tariff.is_off_peak(5 * 60 + 30) is False
+        assert tariff.is_off_peak(23 * 60 + 45) is False
+        assert tariff.time_of_use["low"]["start"] == "00:30"
+        assert tariff.time_of_use["low"]["end"] == "05:30"
+
+    def test_ocpp_is_not_auto_triggered(self, monkeypatch):
+        monkeypatch.setattr(config, "IOCTGO_SMART_OCPP_OPERATION", True)
+        tariff = _build_tariff()
+        queue = Mock()
+        tariff.command_queue = queue
+
+        assert tariff.AUTO_OCPP_SUPPORTED is False
+        assert tariff.SMART_OCPP_OPERATION is False
+        assert tariff.should_enable_ocpp_due_to_soc(
+            create_test_state(10)
+        ) is False
+        assert tariff.should_enable_ocpp_due_to_time(23 * 60 + 45) is False
+
+        tariff._ocpp_check_turn_on(create_test_state(10), 23 * 60 + 45)
+        queue.put.assert_not_called()
+
+    def test_manual_ocpp_uses_the_actual_slot_price(self):
+        tariff = _build_tariff()
+        day = _fixed_test_now().date()
+
+        assert tariff.ocpp_import_price_p(day, 2) == pytest.approx(
+            tariff._import_cheap_p()
+        )
+        assert tariff.ocpp_import_price_p(day, 24) == pytest.approx(
+            tariff._current_import_rate_p(12 * 60)
+        )
+
+    def test_fixed_export_rates_feed_the_planner(self, monkeypatch):
+        tariff = _build_tariff()
+        monkeypatch.setattr(
+            tariff, "_conservative_would_activate", lambda slot: False
+        )
+
+        rates = tariff._today_rates()
+        assert len(rates) == 48
+        assert all(rate["rate"] == pytest.approx(15.0) for rate in rates)
+
+        plan = tariff.calculate_export_plan(90)
+        assert plan
+        assert all(
+            tariff._planned_slot_actions[slot] == "export"
+            for slot in plan
+        )
+
+    def test_dashboard_uses_the_fixed_export_label(self):
+        tariff = _build_tariff()
+
+        html = tariff.get_dashboard_html()
+
+        assert "Export tariff" in html
+        assert "Agile Outgoing Export" not in html
+
+
+class TestCosyOctopusShared:
+    """Cosy Octopus is the same controller with three cheap bands and a peak."""
+
+    @pytest.fixture(autouse=True)
+    def _cosy(self, monkeypatch):
+        tariffs = config._config_data.setdefault("tariffs", {})
+        monkeypatch.setitem(tariffs, "preset", "cosy")
+        for side, tier, value in (
+            ("import", "standard", 28.75),
+            ("import", "cheap", 14.10),
+            ("import", "peak", 43.13),
+            ("export", "standard", 15.0),
+            ("export", "cheap", 15.0),
+            ("export", "peak", 15.0),
+        ):
+            prices = config._config_data.setdefault("prices", {}).setdefault(
+                side, {}
+            )
+            monkeypatch.setitem(prices, tier, value)
+        monkeypatch.setattr(config, "MAX_CHARGE_PERCENT", 90)
+        monkeypatch.setattr(config, "SOLAR_PERIOD_MAX_CHARGE", 80)
+
+    @staticmethod
+    def _at(tariff, hour, minute=0):
+        fixed = _fixed_test_now().replace(
+            hour=hour, minute=minute, second=0, microsecond=0
+        )
+        tariff.set_time_functions(datetime_func=lambda: fixed)
+        return fixed
+
+    def test_cheap_and_peak_windows(self):
+        tariff = _build_tariff()
+
+        for minute in (4 * 60 + 30, 13 * 60 + 30, 22 * 60 + 30):
+            assert tariff.is_off_peak(minute) is True
+        assert tariff.is_off_peak(12 * 60) is False
+        assert tariff.is_off_peak(16 * 60 + 30) is False
+        assert tariff.is_expensive_period(16 * 60 + 30) is True
+        assert tariff.is_expensive_period(12 * 60) is False
+
+    def test_afternoon_charge_cap_is_cosy_only(self):
+        tariff = _build_tariff()
+
+        assert tariff.charge_cap_percent(13 * 60 + 30) == 80
+        assert tariff.charge_cap_percent(22 * 60 + 30) == 90
+
+        config.TARIFF_PRESET = "iog_agile"
+        iog = _build_tariff()
+        assert iog.charge_cap_percent(13 * 60 + 30) == 90
+
+    def test_off_peak_charge_respects_the_afternoon_cap(self):
+        tariff = _build_tariff()
+
+        self._at(tariff, 13, 30)
+        afternoon, _, _, _ = tariff.get_control_state(
+            create_test_state(85), 13 * 60 + 30
+        )
+        assert afternoon == ControlState.DORMANT
+
+        self._at(tariff, 22, 30)
+        evening, _, _, _ = tariff.get_control_state(
+            create_test_state(85), 22 * 60 + 30
+        )
+        assert evening == ControlState.CHARGE
+
+    def test_self_use_value_uses_the_peak_ahead(self):
+        tariff = _build_tariff()
+        self._at(tariff, 10, 0)
+
+        assert tariff._best_remaining_import_p() == pytest.approx(43.13)
+        round_trip = tariff.EFFICIENCY_MODEL.round_trip_efficiency(
+            tariff.SOLAR_CHARGE_REFERENCE_CURRENT,
+            tariff.SELF_USE_DISCHARGE_REFERENCE_CURRENT,
+        )
+        assert tariff.self_use_value_threshold_p() == pytest.approx(
+            (43.13 - tariff.MIN_PROFIT_MARGIN_P_PER_KWH) * round_trip
+        )
+
+        self._at(tariff, 20, 0)
+        assert tariff._best_remaining_import_p() == pytest.approx(28.75)
+
+    def test_peak_slot_uses_the_peak_import_price(self):
+        tariff = _build_tariff()
+        self._at(tariff, 16, 30)
+
+        assert tariff._current_import_rate_p(16 * 60 + 30) == pytest.approx(
+            43.13
+        )
+        state = create_test_state(60)
+        control_state, _, _, _ = tariff.get_control_state(
+            state, 16 * 60 + 30
+        )
+        assert control_state != ControlState.DORMANT
+        assert tariff._decision_snapshot.import_rate_p == pytest.approx(43.13)
+
+    def test_ocpp_is_not_auto_triggered(self, monkeypatch):
+        monkeypatch.setattr(config, "IOCTGO_SMART_OCPP_OPERATION", True)
+        tariff = _build_tariff()
+        queue = Mock()
+        tariff.command_queue = queue
+
+        assert tariff.AUTO_OCPP_SUPPORTED is False
+        assert tariff.SMART_OCPP_OPERATION is False
+        assert tariff.should_enable_ocpp_due_to_soc(
+            create_test_state(10)
+        ) is False
+        assert tariff.should_enable_ocpp_due_to_time(16 * 60 + 30) is False
+
+        tariff._ocpp_check_turn_on(create_test_state(10), 16 * 60 + 30)
+        queue.put.assert_not_called()
+
+        # A manual OCPP slot is booked at its actual time-of-use price.
+        day = _fixed_test_now().date()
+        assert tariff.ocpp_import_price_p(day, 33) == pytest.approx(43.13)
+
+    def test_zero_export_rate_can_be_selected(self, monkeypatch):
+        monkeypatch.setattr(config, "EXPORT_SOURCE", "zero")
+        tariff = _build_tariff()
+
+        rates = tariff._today_rates()
+        assert len(rates) == 48
+        assert all(rate["rate"] == 0.0 for rate in rates)
+        assert "Zero-rate export" in tariff.get_dashboard_html()
+        assert tariff.calculate_export_plan(90) == []
+
+    def test_agile_export_can_be_selected_for_cosy(self, monkeypatch):
+        monkeypatch.setattr(config, "EXPORT_SOURCE", "agile")
+        tariff = _build_tariff()
+
+        assert tariff.dynamic_export is True
+        assert tariff._today_rates()
+
+
+class TestFluxShared:
+    """Flux is coupled: one import/export product on the shared controller."""
+
+    @pytest.fixture(autouse=True)
+    def _flux(self, monkeypatch):
+        tariffs = config._config_data.setdefault("tariffs", {})
+        monkeypatch.setitem(tariffs, "preset", "flux")
+        for side, tier, value in (
+            ("import", "standard", 26.73),
+            ("import", "cheap", 16.14),
+            ("import", "peak", 37.33),
+            ("export", "standard", 11.10),
+            ("export", "cheap", 4.71),
+            ("export", "peak", 30.26),
+        ):
+            prices = config._config_data.setdefault("prices", {}).setdefault(
+                side, {}
+            )
+            monkeypatch.setitem(prices, tier, value)
+
+    @staticmethod
+    def _at(tariff, hour, minute=0):
+        fixed = _fixed_test_now().replace(
+            hour=hour, minute=minute, second=0, microsecond=0
+        )
+        tariff.set_time_functions(datetime_func=lambda: fixed)
+        return fixed
+
+    def test_import_and_export_windows_are_coupled(self):
+        tariff = _build_tariff()
+        day = _fixed_test_now().date()
+
+        assert tariff.is_off_peak(2 * 60 + 30) is True
+        assert tariff.is_expensive_period(16 * 60 + 30) is True
+        assert tariff.import_price_p(day, 4) == pytest.approx(16.14)
+        assert tariff.import_price_p(day, 33) == pytest.approx(37.33)
+        assert tariff.export_price_p(day, 4) == pytest.approx(4.71)
+        assert tariff.export_price_p(day, 33) == pytest.approx(30.26)
+
+    def test_export_source_override_is_ignored(self, monkeypatch):
+        monkeypatch.setattr(config, "EXPORT_SOURCE", "zero")
+        tariff = _build_tariff()
+        day = _fixed_test_now().date()
+
+        assert tariff.export_price_p(day, 33) == pytest.approx(30.26)
+        assert tariff.dynamic_export is False
+
+    def test_peak_export_is_a_priority_slot(self):
+        tariff = _build_tariff()
+        self._at(tariff, 12, 0)
+
+        assert 33 in tariff._export_priority_slots(24)
+
+    def test_off_peak_charges_and_peak_does_not_idle(self):
+        tariff = _build_tariff()
+
+        self._at(tariff, 2, 30)
+        morning, _, _, _ = tariff.get_control_state(
+            create_test_state(50), 2 * 60 + 30
+        )
+        assert morning == ControlState.CHARGE
+
+        self._at(tariff, 16, 30)
+        evening, _, _, _ = tariff.get_control_state(
+            create_test_state(60), 16 * 60 + 30
+        )
+        assert evening != ControlState.DORMANT
+        assert tariff._decision_snapshot.import_rate_p == pytest.approx(37.33)
+
+    def test_ocpp_is_not_auto_triggered(self, monkeypatch):
+        monkeypatch.setattr(config, "IOCTGO_SMART_OCPP_OPERATION", True)
+        tariff = _build_tariff()
+
+        assert tariff.AUTO_OCPP_SUPPORTED is False
+        assert tariff.SMART_OCPP_OPERATION is False
+
+
+class TestAgileImportShared:
+    """Agile import is dynamic and DP-first, with a minimal fallback."""
+
+    @pytest.fixture(autouse=True)
+    def _agile_import(self, monkeypatch):
+        tariffs = config._config_data.setdefault("tariffs", {})
+        monkeypatch.setitem(tariffs, "preset", "agile_import")
+        monkeypatch.setitem(tariffs, "export_source", "zero")
+        monkeypatch.setattr(
+            "evse_controller.tariffs.octopus.ioctgo_with_agile_outgoing."
+            "fetch_import_rates",
+            lambda *args, **kwargs: [],
+        )
+        prices = config._config_data.setdefault("prices", {}).setdefault(
+            "import", {}
+        )
+        for tier, value in (
+            ("standard", 30.0),
+            ("cheap", 10.0),
+            ("peak", 30.0),
+        ):
+            monkeypatch.setitem(prices, tier, value)
+
+    @staticmethod
+    def _rates(tariff, rates_by_slot):
+        base = tariff.get_current_datetime().replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        return [
+            {
+                "start": base + timedelta(minutes=30 * slot),
+                "end": base + timedelta(minutes=30 * (slot + 1)),
+                "rate": float(rates_by_slot.get(slot, 20.0)),
+            }
+            for slot in range(48)
+        ]
+
+    def test_dynamic_import_prices_drive_the_heuristic(self):
+        tariff = _build_tariff()
+        fixed = _fixed_test_now().replace(
+            hour=10, minute=0, second=0, microsecond=0
+        )
+        tariff.set_time_functions(datetime_func=lambda: fixed)
+        tariff.agile_import_rates = self._rates(
+            tariff, {19: -5.0, 20: 12.0, 32: 45.0}
+        )
+        day = fixed.date()
+
+        assert tariff.dynamic_import is True
+        assert tariff.import_price_p(day, 19) == pytest.approx(-5.0)
+        assert tariff.import_price_p(day, 20) == pytest.approx(12.0)
+        assert tariff.import_price_p(day, 32) == pytest.approx(45.0)
+        assert tariff._current_import_rate_p(19 * 30) == pytest.approx(-5.0)
+        assert tariff.is_off_peak(19 * 30) is True
+        assert tariff.is_off_peak(20 * 30) is False
+        assert tariff._best_remaining_import_p() == pytest.approx(45.0)
+        assert tariff.AUTO_OCPP_SUPPORTED is False
+
+    def test_negative_price_charges_at_max(self):
+        tariff = _build_tariff()
+        fixed = _fixed_test_now().replace(
+            hour=9, minute=30, second=0, microsecond=0
+        )
+        tariff.set_time_functions(datetime_func=lambda: fixed)
+        tariff.agile_import_rates = self._rates(tariff, {19: -5.0})
+
+        control_state, _, _, _ = tariff.get_control_state(
+            create_test_state(50), 9 * 60 + 30
+        )
+
+        assert control_state == ControlState.CHARGE
+        assert tariff._decision_snapshot.current_rate_p == pytest.approx(-5.0)
+
+    def test_missing_import_price_falls_back_to_standard(self):
+        tariff = _build_tariff()
+        fixed = _fixed_test_now().replace(
+            hour=10, minute=0, second=0, microsecond=0
+        )
+        tariff.set_time_functions(datetime_func=lambda: fixed)
+        tariff.agile_import_rates = []
+
+        assert tariff.import_price_p(fixed.date(), 20) is None
+        assert tariff._current_import_rate_p(20 * 30) == pytest.approx(
+            tariff._import_standard_p()
+        )
+
+    def test_dashboard_shows_the_import_strip(self):
+        tariff = _build_tariff()
+        fixed = _fixed_test_now().replace(
+            hour=10, minute=0, second=0, microsecond=0
+        )
+        tariff.set_time_functions(datetime_func=lambda: fixed)
+        tariff.agile_import_rates = self._rates(
+            tariff, {19: -5.0, 20: 12.0, 32: 45.0}
+        )
+
+        html = tariff.get_dashboard_html()
+
+        assert "Agile import (Region" in html
+        assert "Low: -5.0p" in html
+        assert "High: 45.0p" in html
+
+    def test_readiness_checkpoint_target_keeps_the_target_reachable(self):
+        tariff = _build_tariff()
+
+        # Ten half-hour slots at 5%/slot: 80% target needs 30% by the
+        # checkpoint.
+        assert tariff._readiness_checkpoint_target(
+            80.0,
+            datetime(2026, 11, 18, 16, 0),
+            datetime(2026, 11, 18, 21, 0),
+            5.0,
+        ) == pytest.approx(30.0)
+
+        # Beyond the maximum possible gain the checkpoint is already zero.
+        assert tariff._readiness_checkpoint_target(
+            80.0,
+            datetime(2026, 11, 18, 16, 0),
+            datetime(2026, 11, 19, 7, 0),
+            5.0,
+        ) == 0.0
+
+
+class TestIntelligentOctopusGoStillUsesItsOwnWindow:
+    def test_cheap_window_and_ocpp_are_unchanged(self, monkeypatch):
+        tariffs = config._config_data.setdefault("tariffs", {})
+        monkeypatch.setitem(tariffs, "preset", "iog_agile")
+        monkeypatch.setattr(config, "IOCTGO_SMART_OCPP_OPERATION", True)
+        tariff = _build_tariff()
+
+        assert tariff.is_off_peak(0) is True
+        assert tariff.is_off_peak(23 * 60 + 45) is True
+        assert tariff.is_off_peak(30) is True
+        assert tariff.is_off_peak(5 * 60 + 30) is False
+        assert tariff.time_of_use["low"]["start"] == "23:30"
+        assert tariff.AUTO_OCPP_SUPPORTED is True
+        assert tariff.SMART_OCPP_OPERATION is True
+
+
+class TestTieredExportVariants:
+    """The three outgoing products share one controller and one price table."""
+
+    def _tariff_with(self, preset, export_prices, monkeypatch):
+        from evse_controller.price_tiers import build_price_table
+
+        def set_price(side, tier, value):
+            prices = config._config_data.setdefault("prices", {}).setdefault(
+                side, {}
+            )
+            monkeypatch.setitem(prices, tier, value)
+
+        set_price("import", "standard", 30.0)
+        set_price("import", "cheap", 7.5)
+        set_price("import", "peak", 30.0)
+        for tier, value in export_prices.items():
+            set_price("export", tier, value)
+
+        tariff = _build_tariff()
+        table = build_price_table(
+            preset,
+            {"standard": 30.0, "cheap": 7.5, "peak": 30.0},
+            export_prices,
+        )
+        tariff._resolved_price_table = table
+        tariff.dynamic_export = table.dynamic_export
+        return tariff
+
+    def test_flat_outgoing_export_uses_the_standard_tier(self, monkeypatch):
+        tariff = self._tariff_with(
+            "iog_outgoing",
+            {"standard": 12.0, "cheap": 12.0, "peak": 12.0},
+            monkeypatch,
+        )
+
+        assert tariff.export_price_p(_fixed_test_now().date(), 0) == 12.0
+        assert tariff.export_price_p(_fixed_test_now().date(), 34) == 12.0
+        assert tariff.dynamic_export is False
+
+    def test_prime_export_uses_the_peak_window(self, monkeypatch):
+        tariff = self._tariff_with(
+            "iog_prime",
+            {"standard": 9.0, "cheap": 9.0, "peak": 16.0},
+            monkeypatch,
+        )
+
+        assert tariff.export_price_p(_fixed_test_now().date(), 32) == 16.0  # 16:00
+        assert tariff.export_price_p(_fixed_test_now().date(), 20) == 9.0
+
+    def test_no_export_tariff_returns_unknown(self, monkeypatch):
+        tariff = self._tariff_with(
+            "iog_no_export",
+            {"standard": 9.0, "cheap": 9.0, "peak": 16.0},
+            monkeypatch,
+        )
+
+        assert tariff.export_price_p(_fixed_test_now().date(), 32) is None
+
+    def test_live_import_price_uses_the_table(self, monkeypatch):
+        tariff = self._tariff_with(
+            "iog_prime",
+            {"standard": 9.0, "cheap": 9.0, "peak": 16.0},
+            monkeypatch,
+        )
+
+        assert tariff._current_import_rate_p(0) == pytest.approx(7.5)
+        assert tariff._current_import_rate_p(12 * 60) == pytest.approx(30.0)
+
+    def test_other_product_preset_falls_back_to_the_legacy_bands(
+        self, monkeypatch
+    ):
+        tariffs = config._config_data.setdefault("tariffs", {})
+        monkeypatch.setitem(tariffs, "preset", "unknown_product")
+
+        tariff = _build_tariff()
+
+        assert tariff.resolved_price_table() is None
+        assert tariff.dynamic_export is True
+        assert tariff.import_price_p(_fixed_test_now().date(), 0) == pytest.approx(
+            config.IMPORT_LOW
+        )
+
+
+class TestTerminalEnergyValue:
+    """The shadow DP should not leave cheap charging slots half-used."""
+
+    def test_terminal_value_is_just_above_cheap_replacement_cost(
+        self, agile_tariff
+    ):
+        efficiency = agile_tariff.EFFICIENCY_MODEL.charge_efficiency(
+            agile_tariff.GRID_CHARGE_REFERENCE_CURRENT
+        )
+        cheap_cost = agile_tariff._import_cheap_p() / efficiency
+        standard_cost = agile_tariff._import_standard_p() / efficiency
+
+        value = agile_tariff.dp_terminal_energy_value_p_per_kwh()
+
+        assert value > cheap_cost
+        assert value < standard_cost
+
+
+class TestJustInTimeExportRecharge:
+    """Pre-export buying should wait for the last slots before the export."""
+
+    @pytest.fixture(autouse=True)
+    def _low_bulk_floor(self, monkeypatch):
+        """These recharge cases use the old priority-export headroom."""
+        monkeypatch.setattr(config, "BUFFER_FLOOR_SOC", 25)
+        monkeypatch.setattr(config, "BULK_FLOOR_SOC", 25)
+
+    def _plan(self, tariff, cheap_early=5.0, cheap_late=5.0):
+        TestDecisionSnapshot._set_time(tariff, 12, 0)
+        rates = []
+        for rate in tariff.agile_rates:
+            slot = rate['start'].hour * 2 + (
+                1 if rate['start'].minute == 30 else 0
+            )
+            updated = dict(rate)
+            if 36 <= slot <= 41:
+                updated['rate'] = 90.0
+            elif slot < 28:
+                updated['rate'] = cheap_early
+            else:
+                updated['rate'] = cheap_late
+            rates.append(updated)
+        tariff.agile_rates = rates
+        tariff.calculate_export_plan(30)
+        return {
+            slot
+            for slot, action in tariff._planned_slot_actions.items()
+            if action == "charge"
+        }
+
+    def test_recharge_starts_immediately_before_the_export(self):
+        tariff = _build_tariff()
+        tariff._shadow_enabled = False
+
+        charge_slots = self._plan(tariff)
+
+        assert charge_slots
+        assert max(charge_slots) == 35
+        assert all(slot >= 28 for slot in charge_slots)
+
+    def test_earlier_cheaper_slots_do_not_win_over_just_in_time(self):
+        tariff = _build_tariff()
+        tariff._shadow_enabled = False
+
+        charge_slots = self._plan(
+            tariff, cheap_early=1.0, cheap_late=10.0
+        )
+
+        assert charge_slots
+        assert max(charge_slots) == 35
+        assert all(slot >= 28 for slot in charge_slots)
+
+    def test_recharge_leaves_a_buffer_above_the_export_floor(self):
+        tariff = _build_tariff()
+        tariff._shadow_enabled = False
+        TestDecisionSnapshot._set_time(tariff, 12, 0)
+        charge_slots = self._plan(tariff)
+        assert charge_slots
+
+        current_slot = 24
+        minimum = tariff._minimum_projected_soc(
+            30,
+            current_slot,
+            slot_actions=tariff._planned_slot_actions,
+        )
+
+        # The plan may use the buffer for later house coverage, but no export
+        # may take it below the bulk floor.
+        assert minimum >= float(config.BULK_FLOOR_SOC) - 1e-9
+
+        # The recharge target itself leaves the configured buffer above the
+        # bulk floor before the first export starts.
+        path = tariff._soc_projection_path(
+            30,
+            current_slot,
+            slot_actions=tariff._planned_slot_actions,
+        )
+        soc_after = {slot: soc for slot, soc, _ in path}
+        first_export = min(
+            slot
+            for slot, action in tariff._planned_slot_actions.items()
+            if action == "export"
+        )
+        soc_before = soc_after.get(first_export - 1, 30.0)
+        assert soc_before >= (
+            float(config.BULK_FLOOR_SOC)
+            + tariff.EXPORT_RECHARGE_BUFFER_SOC
+            - 1e-9
+        )
+
+
+class TestIdleOcppWindow:
+    def test_contiguous_idle_slots_form_one_run(self, agile_tariff, monkeypatch):
+        monkeypatch.setattr(config, "OCPP_IDLE_ENABLED", True)
+        agile_tariff._learning_mode = "preview"
+        agile_tariff._planned_slot_actions = {
+            24: "idle",
+            25: "idle",
+            26: "export",
+        }
+        now = agile_tariff.get_current_datetime().replace(
+            hour=12, minute=5, second=0, microsecond=0
+        )
+
+        window = agile_tariff.idle_ocpp_window(now)
+
+        assert window is not None
+        assert window[0].strftime("%H:%M") == "12:00"
+        assert window[1].strftime("%H:%M") == "13:00"
+
+    def test_a_planned_action_breaks_the_idle_run(self, agile_tariff, monkeypatch):
+        monkeypatch.setattr(config, "OCPP_IDLE_ENABLED", True)
+        agile_tariff._learning_mode = "preview"
+        agile_tariff._planned_slot_actions = {
+            24: "idle",
+            25: "charge",
+            26: "idle",
+        }
+        now = agile_tariff.get_current_datetime().replace(
+            hour=12, minute=5, second=0, microsecond=0
+        )
+
+        window = agile_tariff.idle_ocpp_window(now)
+
+        assert window is not None
+        assert window[0].strftime("%H:%M") == "12:00"
+        assert window[1].strftime("%H:%M") == "12:30"
+
+    def test_disabled_or_unplanned_idle_handoff_returns_none(
+        self, agile_tariff, monkeypatch
+    ):
+        now = agile_tariff.get_current_datetime().replace(
+            hour=12, minute=5, second=0, microsecond=0
+        )
+        agile_tariff._learning_mode = "preview"
+        agile_tariff._planned_slot_actions = {24: "idle"}
+
+        monkeypatch.setattr(config, "OCPP_IDLE_ENABLED", False)
+        assert agile_tariff.idle_ocpp_window(now) is None
+
+        monkeypatch.setattr(config, "OCPP_IDLE_ENABLED", True)
+        agile_tariff._planned_slot_actions = {}
+        assert agile_tariff.idle_ocpp_window(now) is None
+
+    @staticmethod
+    def _dp_run(agile_tariff, start_slot, *, idle_slots, kinds=None, day=None):
+        when = agile_tariff.get_current_datetime()
+        day = day or when.date()
+        actions = []
+        for slot in range(start_slot, 48):
+            start = datetime.combine(day, time()) + timedelta(
+                minutes=30 * slot
+            )
+            kind = (
+                "idle" if slot in idle_slots else "follow_house_conservative"
+            )
+            if kinds and slot in kinds:
+                kind = kinds[slot]
+            actions.append(
+                {
+                    "slot": slot,
+                    "start": start.isoformat(),
+                    "kind": kind,
+                }
+            )
+        return {
+            "day": day.isoformat(),
+            "slot": start_slot,
+            "actions": actions,
+            "success": True,
+        }
+
+    def test_dp_mode_uses_the_selected_dp_actions(
+        self, agile_tariff, monkeypatch
+    ):
+        monkeypatch.setattr(config, "OCPP_IDLE_ENABLED", True)
+        agile_tariff._learning_mode = "control_hist"
+        agile_tariff._last_shadow_slot = 24
+        agile_tariff._last_shadow_run = self._dp_run(
+            agile_tariff, 24, idle_slots={24, 25}
+        )
+        # The heuristic map deliberately disagrees; the DP must win.
+        agile_tariff._planned_slot_actions = {24: "export"}
+        now = agile_tariff.get_current_datetime().replace(
+            hour=12, minute=5, second=0, microsecond=0
+        )
+
+        window = agile_tariff.idle_ocpp_window(now)
+
+        assert window is not None
+        assert window[0].strftime("%H:%M") == "12:00"
+        assert window[1].strftime("%H:%M") == "13:00"
+        assert agile_tariff.idle_ocpp_source() == "dp"
+
+    def test_dp_mode_retains_the_previous_plan_for_the_current_slot(
+        self, agile_tariff, monkeypatch
+    ):
+        monkeypatch.setattr(config, "OCPP_IDLE_ENABLED", True)
+        agile_tariff._learning_mode = "control_hist"
+        agile_tariff._planned_slot_actions = {24: "idle"}
+        # The plan was generated in the previous slot but already covers the
+        # current one.  Keep it until the new plan is ready instead of
+        # releasing and re-arming OCPP at the slot boundary.
+        agile_tariff._last_shadow_slot = 23
+        agile_tariff._last_shadow_run = self._dp_run(
+            agile_tariff, 23, idle_slots={24, 25}
+        )
+        now = agile_tariff.get_current_datetime().replace(
+            hour=12, minute=5, second=0, microsecond=0
+        )
+
+        window = agile_tariff.idle_ocpp_window(now)
+
+        assert window is not None
+        assert window[0].strftime("%H:%M") == "12:00"
+        assert window[1].strftime("%H:%M") == "13:00"
+
+    def test_dp_mode_does_not_use_an_expired_retained_plan(
+        self, agile_tariff, monkeypatch
+    ):
+        monkeypatch.setattr(config, "OCPP_IDLE_ENABLED", True)
+        agile_tariff._learning_mode = "control_hist"
+        agile_tariff._planned_slot_actions = {24: "idle"}
+        agile_tariff._last_shadow_slot = 23
+        run = self._dp_run(
+            agile_tariff, 23, idle_slots={23, 24, 25}
+        )
+        now = agile_tariff.get_current_datetime().replace(
+            hour=12, minute=5, second=0, microsecond=0
+        )
+        run["ts"] = (now - timedelta(hours=3)).isoformat()
+        agile_tariff._last_shadow_run = run
+
+        assert agile_tariff.idle_ocpp_window(now) is None
+
+    def test_dp_fallback_uses_the_heuristic_idle_window(
+        self, agile_tariff, monkeypatch
+    ):
+        monkeypatch.setattr(config, "OCPP_IDLE_ENABLED", True)
+        agile_tariff._learning_mode = "control_hist"
+        agile_tariff._last_dp_blocked = True
+        agile_tariff._last_shadow_run = None
+        agile_tariff._planned_slot_actions = {
+            24: "idle",
+            25: "idle",
+            26: "export",
+        }
+        now = agile_tariff.get_current_datetime().replace(
+            hour=12, minute=5, second=0, microsecond=0
+        )
+
+        window = agile_tariff.idle_ocpp_window(now)
+
+        assert window is not None
+        assert window[0].strftime("%H:%M") == "12:00"
+        assert window[1].strftime("%H:%M") == "13:00"
+
+    def test_dp_mode_does_not_hand_off_a_non_idle_action(
+        self, agile_tariff, monkeypatch
+    ):
+        monkeypatch.setattr(config, "OCPP_IDLE_ENABLED", True)
+        agile_tariff._learning_mode = "control_hist"
+        agile_tariff._last_shadow_slot = 24
+        agile_tariff._last_shadow_run = self._dp_run(
+            agile_tariff,
+            24,
+            idle_slots=set(),
+            kinds={24: "follow_house_conservative"},
+        )
+        now = agile_tariff.get_current_datetime().replace(
+            hour=12, minute=5, second=0, microsecond=0
+        )
+
+        assert agile_tariff.idle_ocpp_window(now) is None
+
+    def test_learn_forecast_uses_the_component_run(
+        self, agile_tariff, monkeypatch
+    ):
+        monkeypatch.setattr(config, "OCPP_IDLE_ENABLED", True)
+        agile_tariff._learning_mode = "control_comp"
+        agile_tariff._last_shadow_slot = 24
+        agile_tariff._last_shadow_run = self._dp_run(
+            agile_tariff, 24, idle_slots=set()
+        )
+        agile_tariff._last_component_shadow_run = self._dp_run(
+            agile_tariff, 24, idle_slots={24}
+        )
+        now = agile_tariff.get_current_datetime().replace(
+            hour=12, minute=5, second=0, microsecond=0
+        )
+
+        window = agile_tariff.idle_ocpp_window(now)
+
+        assert window is not None
+        assert window[0].strftime("%H:%M") == "12:00"
+        assert window[1].strftime("%H:%M") == "12:30"
+
+    def test_mode_change_holds_off_the_idle_handoff(
+        self, agile_tariff, monkeypatch
+    ):
+        monkeypatch.setattr(config, "OCPP_IDLE_ENABLED", True)
+        agile_tariff._planned_slot_actions = {24: "idle"}
+        # The tariff clock in _build_tariff is fixed at 12:00.
+        agile_tariff._learning_mode = "preview"
+        agile_tariff.set_learning_mode("off")
+        base = agile_tariff.get_current_datetime()
+
+        assert agile_tariff.idle_ocpp_window(
+            base.replace(minute=4, second=59)
+        ) is None
+        assert agile_tariff.idle_ocpp_window(
+            base.replace(minute=5, second=1)
+        ) is not None
+
+    def test_idle_source_follows_the_control_selection(self, agile_tariff):
+        agile_tariff._learning_mode = "preview"
+        assert agile_tariff.idle_ocpp_source() == "heuristic"
+        agile_tariff._learning_mode = "control_hist"
+        assert agile_tariff.idle_ocpp_source() == "dp"
+        agile_tariff._learning_mode = "control_comp"
+        assert agile_tariff.idle_ocpp_source() == "dp"
+
+
+class TestVehicleReturn:
+    def test_returning_ev_forces_a_fresh_export_plan_and_dp_run(
+        self, agile_tariff
+    ):
+        agile_tariff._shadow_force_replan = False
+        agile_tariff._last_shadow_slot = 24
+        agile_tariff._last_shadow_soc = 28
+        agile_tariff._last_plan_slot = 24
+        agile_tariff._last_plan_soc = 28
+        agile_tariff._prev_battery_level = 28
+        agile_tariff._last_dp_action = {"kind": "idle"}
+
+        agile_tariff.note_vehicle_returned()
+
+        assert agile_tariff._shadow_force_replan is True
+        assert agile_tariff._last_shadow_slot == -1
+        assert agile_tariff._last_shadow_soc is None
+        assert agile_tariff._last_plan_slot == -1
+        assert agile_tariff._last_plan_soc == -1
+        assert agile_tariff._prev_battery_level == -1
+        assert agile_tariff._last_dp_action is None

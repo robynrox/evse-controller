@@ -1,0 +1,839 @@
+{% extends "base.html" %}
+
+{% block head %}
+<title>DP backtest</title>
+<style>
+    body {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+        background: #f4f5f7;
+        color: #222;
+        margin: 0;
+        max-width: none;
+        padding: 0;
+    }
+    .page {
+        max-width: 1500px;
+        margin: 0 auto;
+        padding: 24px 20px 60px;
+    }
+    h1 { margin: 0 0 6px; font-size: 26px; }
+    h2 { margin: 28px 0 10px; font-size: 19px; }
+    p { color: #555; line-height: 1.5; }
+    .nav-links {
+        margin: 14px 0 18px;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 14px;
+        align-items: center;
+    }
+    .nav-links a { color: #0b5cad; font-weight: 600; text-decoration: none; }
+    .nav-links a:hover { text-decoration: underline; }
+    .picker {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        align-items: center;
+        margin: 8px 0 18px;
+    }
+    .picker .label {
+        color: #666;
+        font-size: 12px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: .04em;
+        margin-right: 4px;
+    }
+    .picker a, .picker span.current {
+        display: inline-block;
+        padding: 4px 10px;
+        border-radius: 4px;
+        background: #fff;
+        border: 1px solid #d9dde2;
+        color: #0b5cad;
+        text-decoration: none;
+        font-size: 12px;
+    }
+    .picker span.current {
+        background: #0b5cad;
+        border-color: #0b5cad;
+        color: #fff;
+        font-weight: 700;
+    }
+    .cards {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+        margin: 18px 0 6px;
+    }
+    .card {
+        background: #fff;
+        border: 1px solid #d9dde2;
+        border-radius: 7px;
+        padding: 12px 14px;
+        min-width: 150px;
+        flex: 1 1 150px;
+    }
+    .card .label {
+        color: #666;
+        font-size: 11px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: .04em;
+        margin-bottom: 5px;
+    }
+    .card .value {
+        font-size: 23px;
+        font-weight: 700;
+        font-variant-numeric: tabular-nums;
+    }
+    .card .note { color: #777; font-size: 12px; margin-top: 4px; }
+    .panel {
+        background: #fff;
+        border: 1px solid #d9dde2;
+        border-radius: 7px;
+        padding: 10px;
+        margin-bottom: 14px;
+    }
+    .chart { width: 100%; height: auto; display: block; }
+    .zero { stroke: #b8bec6; stroke-width: 1; }
+    .axis { fill: #666; font-size: 11px; }
+    .better-bar { fill: #2e7d32; opacity: .8; }
+    .worse-bar { fill: #c62828; opacity: .8; }
+    .legend { font-size: 11px; font-weight: 700; }
+    .better-legend { fill: #2e7d32; }
+    .worse-legend { fill: #c62828; }
+    .table-wrap {
+        overflow-x: auto;
+        border: 1px solid #d9dde2;
+        border-radius: 7px;
+        background: #fff;
+    }
+    table.detail {
+        border-collapse: collapse;
+        width: 100%;
+        min-width: 900px;
+        font-size: 12px;
+        font-variant-numeric: tabular-nums;
+    }
+    table.detail th, table.detail td {
+        border-bottom: 1px solid #eceff2;
+        padding: 5px 7px;
+        text-align: right;
+        white-space: nowrap;
+    }
+    table.detail th {
+        color: #666;
+        font-weight: 600;
+        background: #fafbfc;
+        position: sticky;
+        top: 0;
+    }
+    table.detail th:first-child,
+    table.detail td:first-child { text-align: left; }
+    .empty {
+        padding: 18px;
+        background: #fff;
+        border: 1px solid #d9dde2;
+        border-radius: 7px;
+        color: #666;
+    }
+    .job-controls {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 10px;
+        margin: 10px 0;
+    }
+    .job-controls button {
+        padding: 7px 12px;
+        border: 1px solid #b8c0c8;
+        border-radius: 4px;
+        background: #fff;
+        color: #222;
+        font-weight: 600;
+        cursor: pointer;
+    }
+    .job-controls button:disabled { opacity: 0.55; cursor: default; }
+    .job-status { font-size: 13px; color: #555; }
+    .job-status.running { color: #0b5cad; }
+    .job-status.complete { color: #1b5e20; }
+    .job-status.failed, .job-status.cancelled, .job-status.interrupted {
+        color: #b00020;
+    }
+    .job-help {
+        margin-top: 10px;
+        font-size: 13px;
+        color: #444;
+    }
+    .job-help summary {
+        cursor: pointer;
+        font-weight: 600;
+        color: #0b5cad;
+    }
+    .job-help dl { margin: 8px 0 0; }
+    .job-help dt { font-weight: 600; margin-top: 7px; }
+    .job-help dd { margin: 1px 0 0 18px; }
+    .footer-link { margin-top: 18px; }
+    .footer-link a { color: #0b5cad; font-weight: 600; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="page">
+    <div class="page-header">
+        <h1>DP backtest</h1>
+        <p>
+            This is the technical view of <strong>Learning mode</strong>, which
+            uses dynamic programming (DP). The first preview plan of each day
+            is replayed against the measured grid load and frozen prices. The
+            DP cost replaces the actual EVSE action, so it is comparable with
+            the heuristic's net cost over the same slots. Positive delta means
+            the DP plan would have been cheaper. This is a first-order sanity
+            check: it does not re-solve battery constraints or supplier
+            rewards. The solver version records which planner generation
+            produced each day.
+        </p>
+    </div>
+
+    <div class="panel" id="backtest-job-panel">
+        <h2 style="margin-top:0;">Re-solve with the current solver</h2>
+        <p style="margin-top:0;">
+            Re-runs recorded plans using the current planner parameters and
+            writes the results to a new job directory. First plan is fast;
+            rolling re-solves at every slot and is much slower. The recorded
+            runs are never modified, so jobs can be compared by solver version
+            and by date.
+        </p>
+        <div class="job-controls">
+            <label for="backtest-job-scope"
+                   title="First plan re-solves only the first recorded plan of each day. Rolling re-solves at every slot.">
+                Scope
+            </label>
+            <select id="backtest-job-scope">
+                <option value="first_plan">First plan (fast)</option>
+                <option value="rolling">Rolling, every slot (slower)</option>
+            </select>
+            <label for="backtest-job-baseline"
+                   title="The recorded plan the re-solved plan is compared against.">
+                Baseline
+            </label>
+            <select id="backtest-job-baseline">
+                <option value="first_plan">First plan</option>
+                <option value="plan_in_force">Plan in force</option>
+            </select>
+            <label for="backtest-job-state"
+                   title="Rolling only: carry the solver's SoC forward, or use the recorded SoC estimate at each slot.">
+                Rolling SoC
+            </label>
+            <select id="backtest-job-state">
+                <option value="simulated">Simulated (closed loop)</option>
+                <option value="recorded">Recorded estimate</option>
+            </select>
+            <label for="backtest-job-load"
+                   title="Use the recorded load profile, or the weather-driven baseload + heat-pump − solar forecast.">
+                Load input
+            </label>
+            <select id="backtest-job-load">
+                <option value="recorded">Recorded load</option>
+                <option value="component">Component forecast</option>
+            </select>
+            <button type="button" id="start-backtest-job"
+                    data-days="{{ days }}">Re-run solver</button>
+            <button type="button" id="cancel-backtest-job" hidden>Cancel</button>
+            <span id="backtest-job-status" class="job-status"></span>
+        </div>
+        <details class="job-help">
+            <summary>What do these settings mean?</summary>
+            <dl>
+                <dt>Scope</dt>
+                <dd>
+                    <strong>First plan</strong> re-solves only the first
+                    recorded plan of each day, then prices it against the
+                    measured day. It is fast and is the right choice for a
+                    first look. <strong>Rolling</strong> re-solves at every
+                    half-hour slot using the latest recorded plan available at
+                    that time. It is much slower but closer to how the planner
+                    would behave in a live closed loop.
+                </dd>
+                <dt>Baseline</dt>
+                <dd>
+                    The recorded plan the re-solved plan is compared against.
+                    <strong>First plan</strong> uses the day's first recorded
+                    plan. <strong>Plan in force</strong> stitches together the
+                    latest recorded action for each slot, which is what the
+                    controller was actually following at the time. The
+                    baseline always keeps the recorded load input.
+                </dd>
+                <dt>Rolling SoC</dt>
+                <dd>
+                    Only used by the rolling scope. <strong>Simulated</strong>
+                    carries the solver's own SoC path forward from slot to
+                    slot. <strong>Recorded estimate</strong> uses the SoC
+                    estimate recorded at each slot instead, which isolates
+                    policy decisions from simulated SoC drift.
+                </dd>
+                <dt>Load input</dt>
+                <dd>
+                    <strong>Recorded load</strong> uses the load profile
+                    recorded with the original plan. <strong>Component
+                    forecast</strong> replaces the re-solved plan's load with
+                    the weather-driven forecast:
+                    baseload(slot) + heat pump(temperature) − solar(irradiance).
+                    The baseline still uses recorded load, so the A/B result
+                    shows whether the better forecast changes decisions.
+                    Days with missing forecast weather are skipped and listed
+                    in the result.
+                </dd>
+            </dl>
+        </details>
+    </div>
+
+    {% if jobs %}
+    <h2>Re-solve jobs</h2>
+    <div class="table-wrap">
+        <table class="detail">
+            <thead>
+                <tr>
+                    <th>Created</th>
+                    <th>Status</th>
+                    <th>Days</th>
+                    <th>Scope</th>
+                    <th>Baseline</th>
+                    <th>Rolling SoC</th>
+                    <th>Load input</th>
+                    <th>Solver</th>
+                    <th>Improvement</th>
+                    <th></th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for job in jobs %}
+                {% set summary = job.get('summary') %}
+                <tr>
+                    <td>{{ job.created_at }}</td>
+                    <td>{{ job.status }}{% if job.days_total %} · {{ job.days_done }}/{{ job.days_total }}{% endif %}</td>
+                    <td>{{ job.days_total or '—' }}</td>
+                    <td>{% if job.scope == 'rolling' %}Rolling{% else %}First plan{% endif %}</td>
+                    <td>{% if job.baseline_source == 'plan_in_force' %}Plan in force{% else %}First plan{% endif %}</td>
+                    <td>{% if job.state_source == 'recorded' %}Recorded{% else %}Simulated{% endif %}</td>
+                    <td>{% if job.load_source == 'component' %}Component{% else %}Recorded{% endif %}</td>
+                    <td>{{ job.solver_version }}</td>
+                    <td>
+                        {% if summary and summary.get('improvement_gbp') is not none %}
+                            {{ fmt_money(summary.get('improvement_gbp')) }}
+                        {% else %}—{% endif %}
+                    </td>
+                    <td>
+                        {% if job.status == 'complete' %}
+                            <a href="/reports/backtest?days={{ days }}&job={{ job.job_id }}">A/B</a>
+                        {% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+
+    {% if selected_job %}
+    <h2>A/B re-solve: {{ selected_job.job_id }}</h2>
+    <p>
+        {% if selected_job.baseline_source == 'plan_in_force' %}
+            Baseline is the recorded plan in force at each slot.
+        {% else %}
+            Baseline is the recorded first plan.
+        {% endif %}
+        {% if selected_job.scope == 'rolling' %}
+            Resolved is a rolling re-solve using the
+            {% if selected_job.state_source == 'recorded' %}
+                recorded SoC estimate at each slot.
+            {% else %}
+                simulated SoC path carried forward from the solver.
+            {% endif %}
+        {% else %}
+            Resolved is the same recorded inputs re-solved with
+            {{ selected_job.solver_version }}.
+        {% endif %}
+        Positive improvement means the re-solved plan was cheaper on grid
+        cost. Grid cost does not include the soft SoC band's comfort
+        deduction, so the comfort and comfort-adjusted columns show what the
+        plan gives up outside the band and the net effect after that cost.
+    </p>
+    {% if selected_job.load_source == 'component' %}
+    <p>
+        The resolved plan uses the component net-grid forecast
+        (baseload + heat pump − solar) as its load input. The baseline still
+        uses the recorded load profile, so the comparison shows whether the
+        better forecast changes the decisions.
+    </p>
+    {% if selected_job.skipped_weather_days %}
+    <p class="note">
+        These days were skipped because the forecast weather file did not
+        cover them:
+        {% for item in selected_job.skipped_weather_days %}
+            {{ item.day }}{% if not loop.last %}, {% endif %}
+        {% endfor %}.
+        Refresh the weather file and re-run to include them.
+    </p>
+    {% endif %}
+    {% endif %}
+    {% if job_summary %}
+    <div class="cards">
+        <div class="card">
+            <div class="label">Baseline DP cost</div>
+            <div class="value">{{ fmt_money(job_summary.get('baseline', {}).get('dp_cost_gbp')) }}</div>
+        </div>
+        <div class="card">
+            <div class="label">Re-solved DP cost</div>
+            <div class="value">{{ fmt_money(job_summary.get('resolved', {}).get('dp_cost_gbp')) }}</div>
+        </div>
+        <div class="card">
+            <div class="label">
+                {% if selected_job.load_source == 'component' %}
+                    Resolved improvement
+                {% else %}
+                    Solver improvement
+                {% endif %}
+            </div>
+            <div class="value">{{ fmt_money(job_summary.get('improvement_gbp')) }}</div>
+            <div class="note">
+                {% if selected_job.load_source == 'component' %}
+                    baseline DP minus component-load DP, grid cost only
+                {% else %}
+                    baseline DP minus re-solved DP, grid cost only
+                {% endif %}
+            </div>
+        </div>
+        <div class="card">
+            <div class="label">Terminal value adjustment</div>
+            <div class="value">{{ fmt_money(job_summary.get('terminal_value_gbp')) }}</div>
+            <div class="note">
+                value of re-solved minus baseline planned end SoC
+                {% if job_summary.get('terminal_value_days') is not none %}
+                    · {{ job_summary.get('terminal_value_days') }} days
+                {% endif %}
+            </div>
+        </div>
+        <div class="card">
+            <div class="label">SoC-adjusted improvement</div>
+            <div class="value">{{ fmt_money(job_summary.get('improvement_after_terminal_gbp')) }}</div>
+            <div class="note">resolved improvement plus terminal energy value</div>
+        </div>
+        <div class="card">
+            <div class="label">Comfort cost</div>
+            <div class="value">{{ fmt_money(job_summary.get('resolved_comfort_gbp')) }}</div>
+            <div class="note">
+                soft-band deduction in the re-solved plan
+                {% if job_summary.get('comfort_days') %}
+                    · {{ job_summary.get('comfort_days') }} days
+                {% endif %}
+            </div>
+        </div>
+        <div class="card">
+            <div class="label">Comfort-adjusted improvement</div>
+            <div class="value">{{ fmt_money(job_summary.get('improvement_after_comfort_gbp')) }}</div>
+            <div class="note">grid improvement minus the re-solved plan's comfort cost</div>
+        </div>
+        {% set band = job_summary.get('soft_band') %}
+        {% if band %}
+        <div class="card">
+            <div class="label">Planned time outside soft band</div>
+            <div class="value">{{ fmt_pct(band.get('share_outside')) }}</div>
+            <div class="note">
+                {{ band.get('slots_outside', 0) }} of {{ band.get('slots', 0) }}
+                slots · {{ band.get('slots_below', 0) }} below
+                {{ band.get('floor_percent')|round(0)|int }}%,
+                {{ band.get('slots_above', 0) }} above
+                {{ band.get('ceiling_percent')|round(0)|int }}%
+            </div>
+        </div>
+        <div class="card">
+            <div class="label">Maximum soft-band excursion</div>
+            <div class="value">{{ '%.1f'|format(band.get('max_excursion_pp', 0.0)) }}pp</div>
+            <div class="note">
+                {{ '%.1f'|format(band.get('max_low_excursion_pp', 0.0)) }}pp below ·
+                {{ '%.1f'|format(band.get('max_high_excursion_pp', 0.0)) }}pp above
+            </div>
+        </div>
+        <div class="card">
+            <div class="label">Longest run outside soft band</div>
+            <div class="value">{{ band.get('longest_run_slots', 0) }} slots</div>
+            <div class="note">
+                average longest run {{ '%.1f'|format(band.get('mean_longest_run_slots', 0.0)) }}
+                · one slot is 30 minutes
+            </div>
+        </div>
+        {% endif %}
+        <div class="card">
+            <div class="label">Mean planned SoC Δ</div>
+            <div class="value">{{ fmt_pp(job_summary.get('soc_delta_pp')) }}</div>
+            <div class="note">re-solved minus baseline, average per paired day</div>
+        </div>
+        <div class="card">
+            <div class="label">Baseline vs heuristic</div>
+            <div class="value">{{ fmt_money(job_summary.get('baseline', {}).get('delta_gbp')) }}</div>
+            <div class="note">actual minus baseline DP; positive is better</div>
+        </div>
+        <div class="card">
+            <div class="label">Re-solved vs heuristic</div>
+            <div class="value">{{ fmt_money(job_summary.get('resolved', {}).get('delta_gbp')) }}</div>
+            <div class="note">
+                {% if selected_job.load_source == 'component' %}
+                    actual minus component-load DP; positive is better
+                {% else %}
+                    actual minus re-solved DP; positive is better
+                {% endif %}
+            </div>
+        </div>
+        <div class="card">
+            <div class="label">Days</div>
+            <div class="value">{{ job_summary.get('baseline', {}).get('paired_days', 0) }}</div>
+            <div class="note">{{ job_summary.get('days_skipped', 0) }} skipped</div>
+        </div>
+    </div>
+    {% endif %}
+    {% if job_days %}
+    <div class="table-wrap">
+        <table class="detail">
+            <thead>
+                <tr>
+                    <th>Date</th>
+                    <th>Baseline DP</th>
+                    <th>Re-solved DP</th>
+                    <th>
+                        {% if selected_job.load_source == 'component' %}
+                            Resolved gain
+                        {% else %}
+                            Improvement
+                        {% endif %}
+                    </th>
+                    <th>Planned end SoC</th>
+                    <th>SoC Δ</th>
+                    <th>SoC-adjusted gain</th>
+                    <th>Comfort</th>
+                    <th>Comfort-adjusted gain</th>
+                    <th>Outside band</th>
+                    <th>Max excursion</th>
+                    <th>Longest run</th>
+                    <th>Baseline delta</th>
+                    <th>Re-solved delta</th>
+                    <th>Vehicle</th>
+                    <th>Action match</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for item in job_days %}
+                {% set baseline = item.get('baseline', {}) %}
+                {% set resolved = item.get('resolved', {}) %}
+                {% set band = item.get('soft_band') %}
+                <tr>
+                    <td>{{ item.get('day') }}</td>
+                    <td>{{ fmt_money(baseline.get('dp_cost_gbp')) }}</td>
+                    <td>{{ fmt_money(resolved.get('dp_cost_gbp')) }}</td>
+                    <td>
+                        {% if baseline.get('dp_cost_gbp') is not none and resolved.get('dp_cost_gbp') is not none %}
+                            {{ fmt_money(baseline.get('dp_cost_gbp') - resolved.get('dp_cost_gbp')) }}
+                        {% else %}—{% endif %}
+                    </td>
+                    <td>
+                        {% if baseline.get('end_soc') is not none and resolved.get('end_soc') is not none %}
+                            {{ '%.1f'|format(baseline.get('end_soc')) }}% →
+                            {{ '%.1f'|format(resolved.get('end_soc')) }}%
+                        {% else %}—{% endif %}
+                    </td>
+                    <td>{{ fmt_pp(item.get('soc_delta_pp')) }}</td>
+                    <td>{{ fmt_money(item.get('improvement_after_terminal_gbp')) }}</td>
+                    <td>{{ fmt_money(item.get('resolved_comfort_gbp')) }}</td>
+                    <td>{{ fmt_money(item.get('improvement_after_comfort_gbp')) }}</td>
+                    <td>
+                        {% if band and band.get('share_outside') is not none %}
+                            {{ fmt_pct(band.get('share_outside')) }}
+                            ({{ band.get('slots_outside') }})
+                        {% else %}—{% endif %}
+                    </td>
+                    <td>
+                        {% if band %}
+                            {{ '%.1f'|format(band.get('max_excursion_pp')) }}pp
+                        {% else %}—{% endif %}
+                    </td>
+                    <td>
+                        {% if band %}
+                            {{ band.get('longest_run_slots') }}
+                        {% else %}—{% endif %}
+                    </td>
+                    <td>{{ fmt_money(baseline.get('delta_gbp')) }}</td>
+                    <td>{{ fmt_money(resolved.get('delta_gbp')) }}</td>
+                    <td title="Away slots: {{ item.get('disconnected_slots', [])|join(', ') }}">
+                        {{ item.get('vehicle_events', 0) }} events ·
+                        {{ item.get('disconnected_slots', [])|length }} away
+                    </td>
+                    <td>{{ fmt_pct(resolved.get('action_match_rate')) }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+    {% endif %}
+
+    <div class="nav-links">
+        <a href="/">← Dashboard</a>
+        <a href="/reports/daily">Daily energy report</a>
+        <a href="/reports/plan">Plan vs actual</a>
+        <a href="/reports/value">Battery value</a>
+        <a href="/reports/export">Export</a>
+        <a href="/reports/data-quality">Data quality</a>
+        <a href="/reports/policy">DP policy</a>
+        <a href="/reports/battery-telemetry">Battery telemetry</a>
+        <a href="/reports/forecast-skill">Forecast skill</a>
+    </div>
+
+    <div class="picker">
+        <span class="label">Window</span>
+        {% for choice in window_choices %}
+            {% if choice == days %}
+                <span class="current">{{ choice }} days</span>
+            {% else %}
+                <a href="/reports/backtest?days={{ choice }}">{{ choice }} days</a>
+            {% endif %}
+        {% endfor %}
+    </div>
+
+    {% if rows %}
+        <div class="panel" style="margin-top:18px;">
+            <strong>Historical first-plan reference</strong>
+            <p style="margin:8px 0 0;">
+                This lower report always compares the recorded first plan with
+                the heuristic's actual cost. It is a stable historical
+                reference; for the current solver use the A/B re-solve above.
+            </p>
+        </div>
+        <div class="cards">
+            <div class="card">
+                <div class="label">Paired days</div>
+                <div class="value">{{ metrics.paired_days }} / {{ metrics.days }}</div>
+                <div class="note">Days with both costs</div>
+            </div>
+            <div class="card">
+                <div class="label">First-plan DP cost</div>
+                <div class="value">{{ fmt_money(metrics.dp_cost_gbp) }}</div>
+                <div class="note">recorded first plan</div>
+            </div>
+            <div class="card">
+                <div class="label">Heuristic actual</div>
+                <div class="value">{{ fmt_money(metrics.actual_cost_gbp) }}</div>
+                <div class="note">Same slots, measured</div>
+            </div>
+            <div class="card">
+                <div class="label">Delta</div>
+                <div class="value">{{ fmt_money(metrics.delta_gbp) }}</div>
+                <div class="note">Actual minus first-plan DP; positive is better</div>
+            </div>
+            <div class="card">
+                <div class="label">SoC MAE</div>
+                <div class="value">{{ fmt_pp(metrics.soc_mae) }}</div>
+                <div class="note">{{ metrics.soc_pairs }} matched slots</div>
+            </div>
+            <div class="card">
+                <div class="label">Action match</div>
+                <div class="value">{{ fmt_pct(metrics.action_match_rate) }}</div>
+                <div class="note">{{ metrics.action_slots }} slots</div>
+            </div>
+        </div>
+
+        <h2>Daily delta</h2>
+        <div class="panel chart-panel">
+            <button type="button" class="chart-zoom-button" data-chart-zoom>Zoom</button>
+            {{ chart|safe }}
+        </div>
+
+        <h2>Daily detail</h2>
+        <div class="table-wrap">
+            <table class="detail">
+                <thead>
+                    <tr>
+                        <th>Date</th>
+                        <th>Start slot</th>
+                        <th>Solver</th>
+                        <th>Linked</th>
+                        <th>Skipped</th>
+                        <th>DP cost</th>
+                        <th>Actual</th>
+                        <th>Delta</th>
+                        <th>SoC MAE</th>
+                        <th>SoC bias</th>
+                        <th>Action match</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for row in rows|reverse %}
+                        <tr>
+                            <td><a href="/reports/plan/{{ row.day }}">{{ row.day }}</a></td>
+                            <td>{{ row.start_slot }}</td>
+                            <td title="{{ row.solver_mode or 'legacy run' }}">
+                                {{ row.solver_version or 'legacy' }}
+                            </td>
+                            <td>{{ row.linked_slots }}</td>
+                            <td>{{ row.skipped_slots }}</td>
+                            <td>{{ fmt_money(row.dp_cost_gbp) }}</td>
+                            <td>{{ fmt_money(row.actual_cost_gbp) }}</td>
+                            <td>{{ fmt_money(row.delta_gbp) }}</td>
+                            <td>{{ fmt_pp(row.soc_mae) }}</td>
+                            <td>{{ fmt_pp(row.soc_bias) }}</td>
+                            <td>{{ fmt_pct(row.action_match_rate) }}</td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+
+        <p class="footer-link">
+            <a href="/reports/backtest.csv?days={{ days }}">
+                Download this window as CSV
+            </a>
+        </p>
+    {% else %}
+        <p class="empty">
+            No Learning mode preview plans are recorded yet. Set Learning mode
+            to Preview and let it run for at least one slot; the backtest will
+            appear here.
+        </p>
+    {% endif %}
+</div>
+<script>
+(function () {
+    const startButton = document.getElementById('start-backtest-job');
+    const cancelButton = document.getElementById('cancel-backtest-job');
+    const scopeElement = document.getElementById('backtest-job-scope');
+    const baselineElement = document.getElementById('backtest-job-baseline');
+    const stateElement = document.getElementById('backtest-job-state');
+    const loadElement = document.getElementById('backtest-job-load');
+    const statusElement = document.getElementById('backtest-job-status');
+    if (!startButton || !statusElement) return;
+
+    let activeJobId = null;
+    let pollTimer = null;
+
+    function setStatus(text, state) {
+        statusElement.textContent = text;
+        statusElement.className = 'job-status' + (state ? ' ' + state : '');
+    }
+
+    async function pollJob() {
+        if (!activeJobId) return;
+        try {
+            const response = await fetch(
+                '/api/reports/backtest/jobs/' + encodeURIComponent(activeJobId)
+            );
+            const job = await response.json();
+            if (!response.ok) throw new Error(job.error || 'Status failed');
+            const slotText = (
+                job.current_slot !== null &&
+                job.current_slot !== undefined
+            ) ? ' · slot ' + job.current_slot : '';
+            setStatus(
+                job.status + ' · ' + (job.days_done || 0) + '/' +
+                (job.days_total || 0) + ' days' + slotText,
+                job.status
+            );
+            if (job.status === 'complete') {
+                clearInterval(pollTimer);
+                pollTimer = null;
+                cancelButton.hidden = true;
+                const days = encodeURIComponent(startButton.dataset.days);
+                window.location.href = '/reports/backtest?days=' + days +
+                    '&job=' + encodeURIComponent(activeJobId);
+                return;
+            }
+            if (['failed', 'cancelled', 'interrupted'].includes(job.status)) {
+                clearInterval(pollTimer);
+                pollTimer = null;
+                cancelButton.hidden = true;
+                startButton.disabled = false;
+                if (scopeElement) scopeElement.disabled = false;
+                if (baselineElement) baselineElement.disabled = false;
+                if (stateElement) stateElement.disabled = false;
+                if (loadElement) loadElement.disabled = false;
+                setStatus(
+                    job.status + (job.error ? ': ' + job.error : ''),
+                    job.status
+                );
+            }
+        } catch (error) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+            cancelButton.hidden = true;
+            startButton.disabled = false;
+            if (scopeElement) scopeElement.disabled = false;
+            if (baselineElement) baselineElement.disabled = false;
+            if (stateElement) stateElement.disabled = false;
+            if (loadElement) loadElement.disabled = false;
+            setStatus(error.message, 'failed');
+        }
+    }
+
+    startButton.addEventListener('click', async () => {
+        startButton.disabled = true;
+        if (scopeElement) scopeElement.disabled = true;
+        if (baselineElement) baselineElement.disabled = true;
+        if (stateElement) stateElement.disabled = true;
+        if (loadElement) loadElement.disabled = true;
+        cancelButton.hidden = false;
+        setStatus('Starting…', 'running');
+        try {
+            const days = encodeURIComponent(startButton.dataset.days);
+            const scope = scopeElement ? scopeElement.value : 'first_plan';
+            const baselineSource = baselineElement
+                ? baselineElement.value
+                : 'first_plan';
+            const stateSource = stateElement
+                ? stateElement.value
+                : 'simulated';
+            const loadSource = loadElement
+                ? loadElement.value
+                : 'recorded';
+            const response = await fetch(
+                '/reports/backtest/jobs?days=' + days,
+                {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({
+                        scope: scope,
+                        baseline_source: baselineSource,
+                        state_source: stateSource,
+                        load_source: loadSource
+                    })
+                }
+            );
+            const job = await response.json();
+            if (!response.ok) throw new Error(job.error || 'Could not start');
+            activeJobId = job.job_id;
+            setStatus('queued · 0/' + job.days_total + ' days', 'running');
+            pollTimer = setInterval(pollJob, 2000);
+        } catch (error) {
+            startButton.disabled = false;
+            if (scopeElement) scopeElement.disabled = false;
+            if (baselineElement) baselineElement.disabled = false;
+            if (stateElement) stateElement.disabled = false;
+            if (loadElement) loadElement.disabled = false;
+            cancelButton.hidden = true;
+            setStatus(error.message, 'failed');
+        }
+    });
+
+    cancelButton.addEventListener('click', async () => {
+        if (!activeJobId) return;
+        cancelButton.disabled = true;
+        try {
+            await fetch(
+                '/api/reports/backtest/jobs/' +
+                encodeURIComponent(activeJobId) + '/cancel',
+                {method: 'POST'}
+            );
+        } finally {
+            cancelButton.disabled = false;
+        }
+    });
+})();
+</script>
+{% endblock %}

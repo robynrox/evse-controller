@@ -1063,3 +1063,150 @@ class TestWallboxThread(TestCase):
             thread.stop()
             thread.join(timeout=1)
             self.mock_client.simulate_communication_failure(False)
+
+
+class TestWallboxRestartStatus(TestCase):
+    """A reboot is reported with elapsed time until Modbus recovers."""
+
+    def setUp(self):
+        WallboxThread._instance = None
+        self.mock_client = MockModbusClient()
+        self.thread = WallboxThread(
+            "dummy_host",
+            modbus_client=self.mock_client,
+            poll_interval=0.1,
+        )
+
+    def tearDown(self):
+        if WallboxThread._instance is not None:
+            WallboxThread._instance.stop()
+            WallboxThread._instance = None
+        if self.thread.is_alive():
+            self.thread.stop()
+            self.thread.join(timeout=1)
+        self.mock_client.simulate_communication_failure(False)
+
+    def _reset_thread(self):
+        self.thread._wallbox_username = "test_user"
+        self.thread._wallbox_password = "test_pass"
+        self.thread._wallbox_serial = "TEST123"
+        self.thread._wallbox_api_client = MockWallboxApi(
+            "test_user", "test_pass"
+        )
+        self.thread._state.consecutive_connection_errors = 10
+        self.thread._last_modbus_error = "timed out"
+
+    def test_successful_reset_starts_a_timed_restart_label(self):
+        self._reset_thread()
+
+        assert self.thread._handle_comms_failure() is True
+        started = self.thread._restart_started_at
+        assert started is not None
+
+        label, elapsed = self.thread.restart_status(now=started + 30)
+
+        assert label == "Restarting"
+        assert elapsed == 30
+
+    def test_restart_label_times_out(self):
+        self._reset_thread()
+        self.thread._handle_comms_failure()
+        started = self.thread._restart_started_at
+
+        assert self.thread.restart_status(now=started + 599) is not None
+        assert self.thread.restart_status(now=started + 601) is None
+        assert self.thread._restart_started_at is None
+
+    def test_failed_reset_does_not_show_restarting(self):
+        class FailingApi(MockWallboxApi):
+            def restartCharger(self, serial):
+                raise RuntimeError("API down")
+
+        self._reset_thread()
+        self.thread._wallbox_api_client = FailingApi("u", "p")
+
+        assert self.thread._handle_comms_failure() is False
+        assert self.thread.restart_status() is None
+
+    def test_first_successful_read_after_the_minimum_clears_the_label(self):
+        self.thread._restart_started_at = time.time() - 100.0
+
+        self.thread._update_state()
+
+        assert self.thread.restart_status() is None
+
+    def test_early_successful_read_does_not_clear_the_label(self):
+        # The charger can still answer immediately after the API call, before
+        # it has actually started rebooting.
+        self.thread._restart_started_at = time.time()
+
+        self.thread._update_state()
+
+        assert self.thread.restart_status() is not None
+
+    def test_last_restart_transition_survives_the_label(self):
+        self.thread._restart_started_at = time.time() - 100.0
+        self.thread._last_restart_started_at = (
+            self.thread._restart_started_at
+        )
+
+        self.thread._update_state()
+
+        status = self.thread.last_transition_status()
+        assert status is not None
+        assert status["label"] == "Restart"
+        assert status["active"] is False
+        assert status["elapsed_seconds"] >= 100.0
+
+    def test_manual_reset_starts_the_restart_label(self):
+        self._reset_thread()
+
+        assert self.thread.request_reset() is True
+        assert self.thread._restart_started_at is not None
+        api = self.thread._wallbox_api_client
+        deadline = time.time() + 2
+        while not api.reset_called and time.time() < deadline:
+            time.sleep(0.01)
+        assert api.reset_called
+
+    def test_manual_reset_requires_credentials(self):
+        self.thread._wallbox_username = ""
+        self.thread._wallbox_password = ""
+        self.thread._wallbox_serial = ""
+
+        assert self.thread.request_reset() is False
+        assert self.thread._restart_started_at is None
+
+    def test_manual_reset_rejects_a_duplicate(self):
+        self._reset_thread()
+        self.thread._restart_started_at = time.time()
+
+        assert self.thread.request_reset() is False
+
+    def test_manual_reset_failure_clears_the_label(self):
+        class FailingApi(MockWallboxApi):
+            def __init__(self, username, password):
+                super().__init__(username, password)
+                self.attempts = 0
+
+            def restartCharger(self, serial):
+                self.attempts += 1
+                raise RuntimeError("API down")
+
+        self._reset_thread()
+        api = FailingApi("u", "p")
+        self.thread._wallbox_api_client = api
+
+        assert self.thread.request_reset() is True
+        deadline = time.time() + 2
+        while not api.attempts and time.time() < deadline:
+            time.sleep(0.01)
+        assert api.attempts
+        assert self.thread.restart_status() is None
+
+    def test_automatic_reset_does_not_stack_on_a_manual_reboot(self):
+        self._reset_thread()
+        self.thread._restart_started_at = time.time()
+
+        assert self.thread._handle_comms_failure() is False
+        assert self.thread._wallbox_api_client.reset_called is False

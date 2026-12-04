@@ -37,10 +37,162 @@
         margin: 10px 0;
         color: #004085;
     }
+
+    .discovery-card {
+        border: 1px solid #d8dde3;
+        border-radius: 6px;
+        padding: 14px;
+        margin: 14px 0;
+        background: #fff;
+    }
+    .discovery-card h2 {
+        margin-top: 0;
+        font-size: 18px;
+    }
+    .discovery-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 10px;
+    }
+    .discovery-status {
+        color: #555;
+        font-size: 13px;
+    }
+    .discovery-results {
+        margin-top: 12px;
+    }
+    .discovery-results table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 13px;
+    }
+    .discovery-results th,
+    .discovery-results td {
+        text-align: left;
+        padding: 6px 8px;
+        border-bottom: 1px solid #e5e8ec;
+    }
+    .discovery-results th {
+        color: #555;
+        font-weight: 600;
+    }
+    .discovery-use {
+        padding: 4px 8px;
+        margin: 0 4px 4px 0;
+        font-size: 12px;
+    }
+    .test-connection {
+        padding: 4px 8px;
+        margin-left: 8px;
+        font-size: 12px;
+    }
+    .connection-result {
+        display: inline-block;
+        margin-left: 8px;
+        font-size: 12px;
+    }
+    .connection-ok {
+        color: #1e5b2a;
+    }
+    .connection-fail {
+        color: #8a1c1c;
+    }
+
+    .config-layout {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 310px;
+        gap: 18px;
+        align-items: start;
+    }
+    .config-main {
+        min-width: 0;
+    }
+    .config-aside {
+        position: sticky;
+        top: 12px;
+    }
+    .setup-checklist {
+        border: 1px solid #e6c36a;
+        background: #fff9e8;
+        border-radius: 6px;
+        padding: 14px 16px;
+    }
+    .setup-checklist h2 {
+        margin: 0 0 4px;
+        font-size: 18px;
+    }
+    .setup-checklist p {
+        margin: 4px 0 8px;
+        color: #5c4a1a;
+        font-size: 13px;
+    }
+    .setup-checklist ul {
+        list-style: none;
+        padding: 0;
+        margin: 8px 0 0;
+    }
+    .setup-checklist li {
+        margin: 7px 0;
+        font-size: 13px;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 5px;
+        align-items: baseline;
+    }
+    .setup-mark {
+        width: 16px;
+        font-weight: 700;
+    }
+    .setup-item-label {
+        font-weight: 600;
+    }
+    .setup-item-detail {
+        color: #6c5a2a;
+        flex: 1 1 100%;
+        padding-left: 21px;
+    }
+    .setup-checklist a {
+        color: #0b5cad;
+        font-size: 12px;
+    }
+    .setup-ready .setup-mark {
+        color: #2e7d32;
+    }
+    .setup-missing .setup-mark {
+        color: #b26a00;
+    }
+    .setup-missing .setup-item-label {
+        color: #8a4b00;
+    }
+    @media (max-width: 1100px) {
+        .config-layout {
+            display: flex;
+            flex-direction: column;
+        }
+        .config-aside {
+            order: -1;
+            position: static;
+            margin-bottom: 14px;
+        }
+    }
 </style>
 {% endblock %}
 
 {% block content %}
+{% set current_preset = config.tariffs.get('preset') %}
+{% set is_iog = current_preset in ['iog_agile', 'iog_outgoing', 'iog_prime', 'iog_no_export'] %}
+{% set is_cosy = current_preset == 'cosy' %}
+{% set is_agile_import = current_preset == 'agile_import' %}
+{% set preset_definition = price_presets.get(current_preset) %}
+{% set effective_export_source = config.tariffs.get('export_source') or (preset_definition.export_source if preset_definition else 'tiers') %}
+{% macro channel_option_label(device, channel) -%}
+{%- set info = config.shelly.channels[device]['channel' ~ channel] -%}
+{%- set device_label = 'Shelly 1' if device == 'primary' else 'Shelly 2' -%}
+{%- set default_name = 'Channel ' ~ channel -%}
+{%- set name = info.name or default_name -%}
+{{ device_label }} · {{ name }}{% if info.abbreviation and info.abbreviation != name and not (name == default_name and info.abbreviation == 'Ch' ~ channel) %} ({{ info.abbreviation }}){% endif %}
+{%- endmacro %}
 <div class="nav-links">
     <a href="/">← Back to Dashboard</a>
 </div>
@@ -55,12 +207,70 @@
 {% endif %}
 {% endwith %}
 
+<div class="discovery-card">
+    <h2>Find devices on your network</h2>
+    <p>
+        Scan the local network for a Wallbox Quasar and Shelly EM. The scan can
+        take up to a minute. Addresses are only a starting point; use the
+        <strong>Test</strong> buttons next to the fields below before saving.
+    </p>
+    <div class="discovery-actions">
+        <button type="button" id="discovery-start">Scan network</button>
+        <span id="discovery-status" class="discovery-status">Not started.</span>
+    </div>
+    <div class="form-row">
+        <div>
+            <label for="discovery-networks">Extra networks (optional)</label>
+            <input type="text" id="discovery-networks"
+                   placeholder="192.168.1.0/24">
+            <small>
+                Leave blank to scan the local interfaces plus the networks of
+                the configured Wallbox and Shelly addresses. Useful in a
+                container or on a VLAN. A busy Wallbox may need a second scan
+                if it is missing.
+            </small>
+        </div>
+    </div>
+    <div id="discovery-results" class="discovery-results"></div>
+</div>
+
+<div class="config-layout">
+<div class="config-main">
 <form id="configForm" method="POST">
-    <div class="config-section">
+    <div class="config-section" id="wallbox">
         <h2>Wallbox Configuration</h2>
         <div class="form-group">
-            <label for="wallbox_url">Wallbox URL:</label>
+            <label for="wallbox_url">Wallbox address (IP or hostname):</label>
             <input type="text" id="wallbox_url" name="wallbox[url]" value="{{ config.wallbox.url }}" required>
+            <button type="button" class="test-connection" data-kind="wallbox"
+                    data-source="wallbox_url" data-result="wallbox-test-result">Test</button>
+            <span id="wallbox-test-result" class="connection-result"></span>
+        </div>
+        <div class="form-group">
+            <label for="wallbox_hostname">Fallback hostname (optional):</label>
+            <input type="text" id="wallbox_hostname" name="wallbox[address][hostname]"
+                   value="{{ config.wallbox.address.hostname }}"
+                   placeholder="WB123456.local">
+            <small>
+                The stable name to resolve if the IP above stops responding.
+                The IP is preferred while it works; a verified fallback updates
+                the stored address.
+            </small>
+        </div>
+        <div class="form-group">
+            <label>
+                <input type="checkbox" id="wallbox_prefer_ip"
+                       name="wallbox[address][prefer_ip]"
+                       {% if config.wallbox.address.prefer_ip %}checked{% endif %}>
+                Prefer the IP address while it is healthy
+            </label>
+        </div>
+        <div class="form-group">
+            <label for="wallbox_identity">Wallbox serial/identity (optional):</label>
+            <input type="text" id="wallbox_identity" name="wallbox[address][identity]"
+                   value="{{ config.wallbox.address.identity }}"
+                   placeholder="123456">
+            <small>Used to verify a fallback address; derived from the hostname when possible.</small>
         </div>
         <div class="form-group">
             <label for="wallbox_username">Username (for auto-restart and OCPP state read/write functions):</label>
@@ -76,15 +286,52 @@
             <input type="number" id="wallbox_serial" name="wallbox[serial]" value="{{ config.wallbox.serial }}"
                 class="no-spinner">
         </div>
+        {% if hardware_limits is defined %}
+        <div class="form-group">
+            <label>Detected hardware limits:</label>
+            <div class="notification">
+                <div><strong>Source:</strong> {{ hardware_limits.source }}</div>
+                <ul style="margin: 6px 0 0 18px; padding: 0;">
+                    <li>Discharge floor: {{ '%.0f'|format(hardware_limits.min_discharge_soc_percent) }}%</li>
+                    <li>Charge ceiling: {{ '%.0f'|format(hardware_limits.max_charge_soc_percent) }}%</li>
+                    <li>Valid reported SoC at or above: {{ '%.0f'|format(hardware_limits.valid_soc_floor_percent) }}%</li>
+                    <li>Maximum current:
+                        {% if hardware_limits.max_charge_current_a is not none %}
+                        {{ '%.0f'|format(hardware_limits.max_charge_current_a) }} A
+                        {% else %}not detected (using configured value){% endif %}
+                    </li>
+                    <li>Maximum power:
+                        {% if hardware_limits.max_discharge_power_w is not none %}
+                        {{ '%.0f'|format(hardware_limits.max_discharge_power_w / 1000.0) }} kW
+                        {% else %}not detected (using configured value){% endif %}
+                    </li>
+                </ul>
+                <small>
+                    Read from the charger at startup. The configured currents and
+                    SoC limits can only make these stricter. The charger always
+                    applies its own physical protection.
+                </small>
+                <label style="margin-top: 8px; display: block;">
+                    <input type="checkbox" id="wallbox_limit_override"
+                           name="wallbox[limit_override]"
+                           {% if config.wallbox.limit_override %}checked{% endif %}
+                           onchange="if (this.checked) { return confirm('Allow the configured currents and export power to exceed the detected hardware limits? Only do this if the detected register value is known to be wrong. The charger will still apply its own protection.'); }">
+                    Override detected limits with the configured values
+                </label>
+            </div>
+        </div>
+        {% endif %}
         <div class="form-group">
             <label for="max_charge_current">Maximum Charging Current (A):</label>
             <input type="number" id="max_charge_current" name="wallbox[max_charge_current]"
                 value="{{ config.wallbox.max_charge_current }}" min="3" max="32" required>
+            <small>The effective value is the lower of this and the detected maximum current.</small>
         </div>
         <div class="form-group">
             <label for="max_discharge_current">Maximum Discharging Current (A):</label>
             <input type="number" id="max_discharge_current" name="wallbox[max_discharge_current]"
                 value="{{ config.wallbox.max_discharge_current }}" min="3" max="32" required>
+            <small>The effective value is the lower of this and the detected maximum current.</small>
         </div>
         <div class="form-group">
             <label for="min_charge_current">Minimum Charging Current (A):</label>
@@ -98,23 +345,119 @@
                 value="{{ config.wallbox.min_discharge_current }}" min="3" max="32" required>
             <small>Minimum current the Wallbox can operate at when discharging. Default is 3A.</small>
         </div>
+        <div class="form-group">
+            <label for="nominal_voltage">Nominal Grid Voltage (V):</label>
+            <input type="number" id="nominal_voltage" name="wallbox[nominal_voltage]"
+                value="{{ config.wallbox.nominal_voltage }}" min="200" max="260" required>
+            <small>
+                Used by the planner's load-to-current model and when no live
+                voltage sample is available. Default is 240V. Live activation
+                still uses the measured voltage, so a 3A threshold tracks the
+                actual supply. Set 220V or 230V where that is the nominal
+                supply.
+            </small>
+        </div>
     </div>
 
-    <div class="config-section">
+    <div class="config-section" id="ev-consumption">
+        <h2>EV Consumption</h2>
+        <p>
+            Used to estimate how much battery energy an EV Away trip will use.
+            The safety margin covers climate control, wind, terrain and other
+            effects that are not modelled separately.
+        </p>
+        <div class="form-group">
+            <label for="ev_miles_per_kwh">Typical consumption (miles/kWh):</label>
+            <input type="number" id="ev_miles_per_kwh"
+                   name="ev[miles_per_kwh]"
+                   value="{{ config.ev.miles_per_kwh }}"
+                   min="0.1" max="20" step="0.1" required>
+            <small>
+                Your car's trip meter may show mi/kWh; 3.5 is a typical value.
+                If it shows kWh/100 mi, divide 100 by that figure. For example,
+                30 kWh/100 mi is 3.3 mi/kWh.
+            </small>
+        </div>
+        <div class="form-group">
+            <label for="ev_away_margin_percent">EV Away safety margin (%):</label>
+            <input type="number" id="ev_away_margin_percent"
+                   name="ev[away_margin_percent]"
+                   value="{{ config.ev.away_margin_percent }}"
+                   min="0" max="100" step="1" required>
+            <small>
+                Added to the distance-based estimate. 10% is a cautious
+                starting point; raise it for winter trips or if you use
+                climate control heavily.
+            </small>
+        </div>
+    </div>
+
+    <div class="config-section" id="shelly">
         <h2>Shelly Configuration</h2>
         <div class="form-group">
-            <label for="shelly_url">Primary Shelly EM URL:</label>
+            <label for="shelly_url">Shelly 1 address (IP or hostname):</label>
             <input type="text" id="shelly_url" name="shelly[primary_url]" value="{{ config.shelly.primary_url }}"
                 required>
+            <button type="button" class="test-connection" data-kind="shelly"
+                    data-source="shelly_url" data-result="shelly1-test-result">Test</button>
+            <span id="shelly1-test-result" class="connection-result"></span>
         </div>
         <div class="form-group">
-            <label for="shelly_secondary_url">Secondary Shelly EM URL (optional):</label>
+            <label for="shelly_primary_hostname">Shelly 1 fallback hostname (optional):</label>
+            <input type="text" id="shelly_primary_hostname"
+                   name="shelly[primary_address][hostname]"
+                   value="{{ config.shelly.primary_address.hostname }}"
+                   placeholder="shellyem-98cdac123456.local">
+            <small>Preferred IP first; resolve this name after repeated failures.</small>
+        </div>
+        <div class="form-group">
+            <label>
+                <input type="checkbox" id="shelly_primary_prefer_ip"
+                       name="shelly[primary_address][prefer_ip]"
+                       {% if config.shelly.primary_address.prefer_ip %}checked{% endif %}>
+                Prefer Shelly 1's IP while it is healthy
+            </label>
+        </div>
+        <div class="form-group">
+            <label for="shelly_primary_identity">Shelly 1 MAC identity (optional):</label>
+            <input type="text" id="shelly_primary_identity"
+                   name="shelly[primary_address][identity]"
+                   value="{{ config.shelly.primary_address.identity }}"
+                   placeholder="98CDAC123456">
+        </div>
+        <div class="form-group">
+            <label for="shelly_secondary_url">Shelly 2 URL (optional):</label>
             <input type="text" id="shelly_secondary_url" name="shelly[secondary_url]"
                 value="{{ config.shelly.secondary_url }}">
+            <button type="button" class="test-connection" data-kind="shelly"
+                    data-source="shelly_secondary_url" data-result="shelly2-test-result">Test</button>
+            <span id="shelly2-test-result" class="connection-result"></span>
+        </div>
+        <div class="form-group">
+            <label for="shelly_secondary_hostname">Shelly 2 fallback hostname (optional):</label>
+            <input type="text" id="shelly_secondary_hostname"
+                   name="shelly[secondary_address][hostname]"
+                   value="{{ config.shelly.secondary_address.hostname }}"
+                   placeholder="shellyem-aabbccddeeff.local">
+        </div>
+        <div class="form-group">
+            <label>
+                <input type="checkbox" id="shelly_secondary_prefer_ip"
+                       name="shelly[secondary_address][prefer_ip]"
+                       {% if config.shelly.secondary_address.prefer_ip %}checked{% endif %}>
+                Prefer Shelly 2's IP while it is healthy
+            </label>
+        </div>
+        <div class="form-group">
+            <label for="shelly_secondary_identity">Shelly 2 MAC identity (optional):</label>
+            <input type="text" id="shelly_secondary_identity"
+                   name="shelly[secondary_address][identity]"
+                   value="{{ config.shelly.secondary_address.identity }}"
+                   placeholder="AABBCCDDEEFF">
         </div>
 
-        <!-- Primary Shelly Channel Configuration -->
-        <h3>Primary Shelly Channels</h3>
+        <!-- Shelly 1 Channel Configuration -->
+        <h3>Shelly 1 Channels</h3>
         <div class="channel-config">
             <h4>Channel 1</h4>
             <div class="form-group">
@@ -124,8 +467,7 @@
                     Channel in use
                 </label>
             </div>
-            <div class="channel-details" id="primary_ch1_details" {% if not
-                config.shelly.channels.primary.channel1.in_use %}style="display: none" {% endif %}>
+            <div class="channel-details" id="primary_ch1_details">
                 <div class="form-group">
                     <label for="primary_ch1_name">Name:</label>
                     <input type="text" id="primary_ch1_name" name="shelly[channels][primary][channel1][name]"
@@ -146,8 +488,7 @@
                     Channel in use
                 </label>
             </div>
-            <div class="channel-details" id="primary_ch2_details" {% if not
-                config.shelly.channels.primary.channel2.in_use %}style="display: none" {% endif %}>
+            <div class="channel-details" id="primary_ch2_details">
                 <div class="form-group">
                     <label for="primary_ch2_name">Name:</label>
                     <input type="text" id="primary_ch2_name" name="shelly[channels][primary][channel2][name]"
@@ -161,9 +502,9 @@
             </div>
         </div>
 
-        <!-- Secondary Shelly Channel Configuration (if configured) -->
+        <!-- Shelly 2 Channel Configuration (if configured) -->
         {% if config.shelly.secondary_url %}
-        <h3>Secondary Shelly Channels</h3>
+        <h3>Shelly 2 Channels</h3>
         <div class="channel-config">
             <h4>Channel 1</h4>
             <div class="form-group">
@@ -174,8 +515,7 @@
                     Channel in use
                 </label>
             </div>
-            <div class="channel-details" id="secondary_ch1_details" {% if not
-                config.shelly.channels.secondary.channel1.in_use %}style="display: none" {% endif %}>
+            <div class="channel-details" id="secondary_ch1_details">
                 <div class="form-group">
                     <label for="secondary_ch1_name">Name:</label>
                     <input type="text" id="secondary_ch1_name" name="shelly[channels][secondary][channel1][name]"
@@ -198,8 +538,7 @@
                     Channel in use
                 </label>
             </div>
-            <div class="channel-details" id="secondary_ch2_details" {% if not
-                config.shelly.channels.secondary.channel2.in_use %}style="display: none" {% endif %}>
+            <div class="channel-details" id="secondary_ch2_details">
                 <div class="form-group">
                     <label for="secondary_ch2_name">Name:</label>
                     <input type="text" id="secondary_ch2_name" name="shelly[channels][secondary][channel2][name]"
@@ -215,55 +554,76 @@
         </div>
         {% endif %}
 
-        <!-- Grid Monitoring Configuration -->
-        <h3>Device Assignment</h3>
+        <!-- Device Assignment -->
+        <h3 id="device-assignment">Device Assignment</h3>
+        <p>
+            Each monitored channel can be assigned once. Shelly 1 and Shelly 2
+            refer to the two configured Shelly EM URLs above.
+        </p>
+        {% set grid_monitor = (config.shelly.grid.device or '') ~ ':' ~ (config.shelly.grid.channel or '') %}
+        {% set evse_monitor = (config.shelly.evse.device or '') ~ ':' ~ (config.shelly.evse.channel or '') %}
+        {% set solar = config.shelly.get('solar', {}) %}
+        {% set heatpump = config.shelly.get('heatpump', {}) %}
+        {% set solar_monitor = (solar.get('device') or '') ~ ':' ~ (solar.get('channel') or '') %}
+        {% set heatpump_monitor = (heatpump.get('device') or '') ~ ':' ~ (heatpump.get('channel') or '') %}
+
         <div class="form-group">
-            <label for="grid_device">Grid Monitoring Device:</label>
-            <select id="grid_device" name="shelly[grid][device]" required>
-                <option value="primary" {% if config.shelly.grid.device=="primary" %}selected{% endif %}>Primary
-                    Shelly</option>
-                {% if config.shelly.secondary_url %}
-                <option value="secondary" {% if config.shelly.grid.device=="secondary" %}selected{% endif %}>
-                    Secondary Shelly</option>
-                {% endif %}
-            </select>
-        </div>
-        <div class="form-group">
-            <label for="grid_channel">Grid Monitoring Channel:</label>
-            <select id="grid_channel" name="shelly[grid][channel]" required>
-                <option value="1" {% if config.shelly.grid.channel==1 %}selected{% endif %}>Channel 1</option>
-                <option value="2" {%- if config.shelly.grid.channel==2 -%}selected{%- endif -%}>Channel 2</option>
+            <label for="grid_monitor">Grid monitoring:</label>
+            <select id="grid_monitor" name="shelly[grid][monitor]" required>
+                <option value="primary:1" {% if grid_monitor == 'primary:1' %}selected{% endif %}>{{ channel_option_label('primary', 1) }}</option>
+                <option value="primary:2" {% if grid_monitor == 'primary:2' %}selected{% endif %}>{{ channel_option_label('primary', 2) }}</option>
+                <option value="secondary:1" {% if grid_monitor == 'secondary:1' %}selected{% endif %}>{{ channel_option_label('secondary', 1) }}</option>
+                <option value="secondary:2" {% if grid_monitor == 'secondary:2' %}selected{% endif %}>{{ channel_option_label('secondary', 2) }}</option>
             </select>
         </div>
 
-        <!-- EVSE Monitoring Configuration -->
+        <div class="form-group">
+            <label for="evse_monitor">EVSE monitoring:</label>
+            <select id="evse_monitor" name="shelly[evse][monitor]">
+                <option value="" {% if not config.shelly.evse.device %}selected{% endif %}>None</option>
+                <option value="primary:1" {% if evse_monitor == 'primary:1' %}selected{% endif %}>{{ channel_option_label('primary', 1) }}</option>
+                <option value="primary:2" {% if evse_monitor == 'primary:2' %}selected{% endif %}>{{ channel_option_label('primary', 2) }}</option>
+                <option value="secondary:1" {% if evse_monitor == 'secondary:1' %}selected{% endif %}>{{ channel_option_label('secondary', 1) }}</option>
+                <option value="secondary:2" {% if evse_monitor == 'secondary:2' %}selected{% endif %}>{{ channel_option_label('secondary', 2) }}</option>
+            </select>
+        </div>
+
         <div class="form-group">
             <label>
-                <input type="checkbox" id="evse_enabled" {% if config.shelly.evse.device %}checked{% endif %}>
-                Enable EVSE Monitoring
+                <input type="checkbox" id="solar_available"
+                       name="shelly[solar][available]"
+                       {% if solar.get('available') %}checked{% endif %}>
+                Solar generation at this property
             </label>
         </div>
-        <div id="evse_settings" style="display: {% if config.shelly.evse.device %}block{% else %}none{% endif %}">
-            <div class="form-group">
-                <label for="evse_device">EVSE Monitoring Device:</label>
-                <select id="evse_device" name="shelly[evse][device]">
-                    <option value="" {% if not config.shelly.evse.device %}selected{% endif %}>None</option>
-                    <option value="primary" {% if config.shelly.evse.device=="primary" %}selected{% endif %}>Primary
-                        Shelly</option>
-                    {% if config.shelly.secondary_url %}
-                    <option value="secondary" {% if config.shelly.evse.device=="secondary" %}selected{% endif %}>
-                        Secondary Shelly</option>
-                    {% endif %}
-                </select>
-            </div>
-            <div class="form-group">
-                <label for="evse_channel">EVSE Monitoring Channel:</label>
-                <select id="evse_channel" name="shelly[evse][channel]">
-                    <option value="" {% if not config.shelly.evse.channel %}selected{% endif %}>None</option>
-                    <option value="1" {% if config.shelly.evse.channel==1 %}selected{% endif %}>Channel 1</option>
-                    <option value="2" {% if config.shelly.evse.channel==2 %}selected{% endif %}>Channel 2</option>
-                </select>
-            </div>
+        <div class="form-group">
+            <label for="solar_monitor">Solar monitoring:</label>
+            <select id="solar_monitor" name="shelly[solar][monitor]">
+                <option value="" {% if not solar.get('device') %}selected{% endif %}>None</option>
+                <option value="primary:1" {% if solar_monitor == 'primary:1' %}selected{% endif %}>{{ channel_option_label('primary', 1) }}</option>
+                <option value="primary:2" {% if solar_monitor == 'primary:2' %}selected{% endif %}>{{ channel_option_label('primary', 2) }}</option>
+                <option value="secondary:1" {% if solar_monitor == 'secondary:1' %}selected{% endif %}>{{ channel_option_label('secondary', 1) }}</option>
+                <option value="secondary:2" {% if solar_monitor == 'secondary:2' %}selected{% endif %}>{{ channel_option_label('secondary', 2) }}</option>
+            </select>
+        </div>
+
+        <div class="form-group">
+            <label>
+                <input type="checkbox" id="heatpump_available"
+                       name="shelly[heatpump][available]"
+                       {% if heatpump.get('available') %}checked{% endif %}>
+                Heat pump at this property
+            </label>
+        </div>
+        <div class="form-group">
+            <label for="heatpump_monitor">Heat pump monitoring:</label>
+            <select id="heatpump_monitor" name="shelly[heatpump][monitor]">
+                <option value="" {% if not heatpump.get('device') %}selected{% endif %}>None</option>
+                <option value="primary:1" {% if heatpump_monitor == 'primary:1' %}selected{% endif %}>{{ channel_option_label('primary', 1) }}</option>
+                <option value="primary:2" {% if heatpump_monitor == 'primary:2' %}selected{% endif %}>{{ channel_option_label('primary', 2) }}</option>
+                <option value="secondary:1" {% if heatpump_monitor == 'secondary:1' %}selected{% endif %}>{{ channel_option_label('secondary', 1) }}</option>
+                <option value="secondary:2" {% if heatpump_monitor == 'secondary:2' %}selected{% endif %}>{{ channel_option_label('secondary', 2) }}</option>
+            </select>
         </div>
     </div>
 
@@ -327,27 +687,25 @@
     </div>
 
     <div class="config-section">
-        <h2>Charging Configuration</h2>
+        <h2>Charging behaviour</h2>
+        {% if is_cosy %}
         <div class="form-group">
-            <label for="max_charge_percent">Maximum Charge Percentage:</label>
-            <input type="number" id="max_charge_percent" name="charging[max_charge_percent]"
-                value="{{ config.charging.max_charge_percent }}" min="0" max="100" step="1" required>
-        </div>
-        <div class="form-group">
-            <label for="solar_period_max_charge">Solar Period Maximum Charge:</label>
+            <label for="solar_period_max_charge">Cosy afternoon solar charge cap:</label>
             <input type="number" id="solar_period_max_charge" name="charging[solar_period_max_charge]"
                 value="{{ config.charging.solar_period_max_charge }}" min="0" max="100" step="1" required>
+            <small>Cosy Octopus only: the charge ceiling during the 13:00–16:00 cheap window, so the afternoon grid charge leaves room for solar. Other tariffs use the normal maximum charge percentage.</small>
         </div>
+        {% endif %}
         <div class="form-group">
-            <label for="startup_state">Smart Tariff In Use:</label>
-            <select id="startup_state" name="charging[startup_state]" required>
-                <option value="FREERUN" {% if config.charging.startup_state=='FREERUN' %}selected{% endif %}>FREE RUN</option>
-                <option value="COSY" {% if config.charging.startup_state=='COSY' %}selected{% endif %}>COSY</option>
-                <option value="OCTGO" {% if config.charging.startup_state=='OCTGO' %}selected{% endif %}>OCTGO</option>
-                <option value="IOCTGO" {% if config.charging.startup_state=='IOCTGO' %}selected{% endif %}>IOCTGO</option>
-                <option value="IOCTGO_AGILEOUT" {% if config.charging.startup_state=='IOCTGO_AGILEOUT' %}selected{% endif %}>IOCTGO with Agile Outgoing</option>
-                <option value="FLUX" {% if config.charging.startup_state=='FLUX' %}selected{% endif %}>FLUX</option>
+            <label for="startup_mode">Startup mode:</label>
+            <select id="startup_mode" name="charging[startup_mode]" required>
+                <option value="SMART" {% if config.charging.startup_mode=='SMART' %}selected{% endif %}>SMART — use the tariff selected under Tariff prices</option>
+                <option value="FREERUN" {% if config.charging.startup_mode=='FREERUN' %}selected{% endif %}>FREE RUN</option>
             </select>
+            <small>
+                The tariff itself is selected in the Tariff prices section.
+                Startup mode only chooses whether to begin in SMART or FREE RUN.
+            </small>
         </div>
     </div>
 
@@ -381,9 +739,10 @@
         </div>
     </div>
 
+    {% if is_agile_import or effective_export_source == 'agile' %}
     <div class="config-section">
-        <h2>Octopus Agile Outgoing Configuration</h2>
-        <p>Configure your region for Agile Outgoing export rate display.</p>
+        <h2>Octopus Agile (optional)</h2>
+        <p>Used only when Agile import or Agile Outgoing is selected.</p>
         <div class="form-group">
             <label for="octopus_region">Region:</label>
             <select id="octopus_region" name="octopus[region]" required>
@@ -402,32 +761,89 @@
                 <option value="N" {% if config.get('octopus', {}).get('region', 'K')=='N' %}selected{% endif %}>North Wales (part) (N)</option>
                 <option value="P" {% if config.get('octopus', {}).get('region', 'K')=='P' %}selected{% endif %}>Northern Ireland (P)</option>
             </select>
-            <small>Select your UK region for accurate Agile Outgoing export rates</small>
+            <small>Select your UK region for accurate Agile import and Agile Outgoing export rates</small>
+        </div>
+        {% if is_agile_import %}
+        <div class="form-group">
+            <label for="octopus_agile_import_product">Agile import product code:</label>
+            <input type="text" id="octopus_agile_import_product" name="octopus[agile_import_product]"
+                   value="{{ config.octopus.agile_import_product }}">
+            <small>Octopus versions its Agile import product. The default is the current product; update this if Octopus publishes a newer one.</small>
+        </div>
+        {% endif %}
+    </div>
+
+    {% endif %}
+
+    <div class="config-section" id="soc-floors">
+        <h2>Battery and SoC limits</h2>
+        <p>
+            The absolute limits apply to all charging and discharging. The
+            buffer and bulk bands are the operational envelopes inside them;
+            the absolute limits always win.
+        </p>
+        <div class="form-group">
+            <label for="ioctgo_battery_capacity_kwh">Vehicle Battery Capacity (kWh):</label>
+            <input type="number" id="ioctgo_battery_capacity_kwh" name="tariffs.ioctgo[battery_capacity_kwh]"
+                   value="{{ config.tariffs.ioctgo.battery_capacity_kwh }}" min="10" max="200" step="0.1">
+            <small>Set to 30, 40 or 59 for Nissan's Leaf and e-NV200 vehicles.</small>
+        </div>
+
+        <h3>Absolute limits</h3>
+        <div class="form-group">
+            <label for="min_discharge_percent">Absolute discharge floor — all discharge and export (%):</label>
+            <input type="number" id="min_discharge_percent" name="charging[min_discharge_percent]"
+                   value="{{ config.charging.min_discharge_percent }}" min="25" max="100" step="1">
+            <small>
+                The absolute floor for all discharge and export. It can only
+                raise the hardware floor, never lower it. Surplus solar may
+                still charge the pack below this level.
+            </small>
         </div>
         <div class="form-group">
-            <label for="aggressive_soc_lower_limit">Aggressive discharge SoC lower limit (%):</label>
-            <input type="number" id="aggressive_soc_lower_limit" name="tariffs.ioctgo[aggressive_soc_lower_limit]"
-                   value="{{ config.AGGRESSIVE_SOC_LOWER_LIMIT }}" min="0" max="100" step="1">
-            <small>Aggressive house discharge stops here, and this is the 23:30 target. Default 50%. Raise it to keep more reserve; lower it to allow more aggressive discharge.</small>
+            <label for="max_charge_percent">Absolute charge cap — all charging (%):</label>
+            <input type="number" id="max_charge_percent" name="charging[max_charge_percent]"
+                   value="{{ config.charging.max_charge_percent }}" min="0" max="100" step="1">
+            <small>
+                The absolute cap for all charging, including readiness targets
+                and free-energy sessions. It can only lower the hardware
+                ceiling. Routine charging normally stops earlier at the buffer
+                or bulk ceiling.
+            </small>
+        </div>
+
+        <h3>Buffer band</h3>
+        <div class="form-group">
+            <label for="buffer_floor_soc">Buffer floor (%):</label>
+            <input type="number" id="buffer_floor_soc" name="tariffs.ioctgo[buffer_floor_soc]"
+                   value="{{ config.tariffs.ioctgo.buffer_floor_soc }}" min="25" max="100" step="1">
+            <small>Lower discretionary floor. House and grid-load coverage may spend down to here. Must be at or above the absolute floor.</small>
         </div>
         <div class="form-group">
-            <label for="conservative_soc_lower_limit">Conservative discharge SoC lower limit (%):</label>
-            <input type="number" id="conservative_soc_lower_limit" name="tariffs.ioctgo[conservative_soc_lower_limit]"
-                   value="{{ config.CONSERVATIVE_SOC_LOWER_LIMIT }}" min="0" max="100" step="1">
-            <small>Conservative house coverage stops here. Between this and the aggressive lower limit the controller covers most of the house load; below it the house imports. It cannot be below the bulk discharge lower limit.</small>
+            <label for="buffer_ceiling_soc">Buffer ceiling (%):</label>
+            <input type="number" id="buffer_ceiling_soc" name="tariffs.ioctgo[buffer_ceiling_soc]"
+                   value="{{ config.tariffs.ioctgo.buffer_ceiling_soc }}" min="0" max="100" step="1">
+            <small>Routine charging ceiling for ordinary solar, off-peak and house operation. Must be at or below the absolute charge cap.</small>
+        </div>
+
+        <h3>Bulk band</h3>
+        <div class="form-group">
+            <label for="bulk_floor_soc">Bulk floor (%):</label>
+            <input type="number" id="bulk_floor_soc" name="tariffs.ioctgo[bulk_floor_soc]"
+                   value="{{ config.tariffs.ioctgo.bulk_floor_soc }}" min="25" max="100" step="1">
+            <small>Higher discretionary floor for planned bulk and priority exports. Must be at or above the buffer floor.</small>
         </div>
         <div class="form-group">
-            <label for="bulk_discharge_soc_lower_limit">Bulk/priority export SoC lower limit (%):</label>
-            <input type="number" id="bulk_discharge_soc_lower_limit" name="tariffs.ioctgo[bulk_discharge_soc_lower_limit]"
-                   value="{{ config.BULK_DISCHARGE_SOC_LOWER_LIMIT }}" min="25" max="100" step="1">
-            <small>High-value priority exports may spend down to this limit. It must be at or above the hard protection floor, and at or below the conservative lower limit. Defaults to the hard floor.</small>
+            <label for="bulk_ceiling_soc">Bulk ceiling (%):</label>
+            <input type="number" id="bulk_ceiling_soc" name="tariffs.ioctgo[bulk_ceiling_soc]"
+                   value="{{ config.tariffs.ioctgo.bulk_ceiling_soc }}" min="0" max="100" step="1">
+            <small>Narrower ceiling for planned bulk/priority charging. Must be at or below the buffer ceiling.</small>
         </div>
-        <div class="form-group">
-            <label for="absolute_min_soc_percent">Hard protection floor for discharge and export (%):</label>
-            <input type="number" id="absolute_min_soc_percent" name="tariffs.ioctgo[absolute_min_soc_percent]"
-                   value="{{ config.IOCTGO_ABSOLUTE_MIN_SOC_PERCENT }}" min="25" max="100" step="1">
-            <small>Hard floor for discharge and export, including scheduled Save Energy sessions. Defaults to 25%, the physical protection reserve. Raise it (for example to 40%) to avoid draining the pack on winter days. Scheduled events can override the three economic limits above, but never this one. Surplus solar can still charge the pack below this level.</small>
-        </div>
+    </div>
+
+    <div class="config-section">
+        <h2>Smart tariff tuning</h2>
+        <p>These settings tune the shared heuristic and DP. The defaults are sensible for most installations.</p>
         <div class="form-group">
             <label for="max_export_power_kw">Maximum Export Power (kW):</label>
             <input type="number" id="max_export_power_kw" name="tariffs.ioctgo[max_export_power_kw]"
@@ -456,150 +872,574 @@
             <label for="min_profit_margin_p_per_kwh">Minimum Profit Margin (p/kWh):</label>
             <input type="number" id="min_profit_margin_p_per_kwh" name="tariffs.ioctgo[min_profit_margin_p_per_kwh]"
                    value="{{ config.get('tariffs', {}).get('ioctgo', {}).get('min_profit_margin_p_per_kwh', 0.3) }}" min="0" max="10" step="0.1">
-            <small>Minimum margin required before cycling the battery or exporting. Covers marginal wear and unmodelled overheads; set 0 to optimise purely on measured efficiency.</small>
+            <small>Minimum margin required before cycling the battery or exporting. Covers marginal wear and unmodelled overheads; set 0 to optimise purely on measured efficiency. Start-up uses this margin; once discharging, the controller holds until the trade falls to zero margin, giving start/stop hysteresis without changing current levels.</small>
         </div>
     </div>
 
+    {% if is_iog %}
     <div class="config-section">
-        <h2>Octopus Go Tariff Configuration (Shared)</h2>
-        <p>These settings apply to both the standard Octopus Go (OCTGO) and Intelligent Octopus Go (IOCTGO) tariffs.</p>
-        <div class="form-group">
-            <label for="ioctgo_battery_capacity_kwh">Vehicle Battery Capacity (kWh):</label>
-            <input type="number" id="ioctgo_battery_capacity_kwh" name="tariffs.ioctgo[battery_capacity_kwh]" 
-                   value="{{ config.tariffs.ioctgo.battery_capacity_kwh }}" min="10" max="200" step="0.1">
-            <small>Set to 30, 40 or 59 for Nissan's Leaf and e-NV200 vehicles</small>
-        </div>
+        <h2>Idle OCPP handoff</h2>
+        <p>
+            When the plan has a run of idle slots, hand the Wallbox to the
+            supplier's OCPP schedule for that run. The switch happens at a
+            random point 0–120 seconds after the run starts and 60–180 seconds
+            before it ends, so a fleet of controllers does not switch in
+            lockstep. Contiguous idle slots stay in OCPP through the middle.
+        </p>
         <div class="form-group">
             <label class="checkbox-label">
-                <input type="checkbox" id="ioctgo_enable_bulk_discharge" name="tariffs.ioctgo[enable_bulk_discharge]"
-                    {% if config.tariffs.ioctgo.enable_bulk_discharge %}checked{% endif %}>
-                Enable Bulk Discharge Operation
+                <input type="checkbox" id="ocpp_idle_enabled"
+                       name="ocpp[idle_enabled]"
+                       {% if config.ocpp.get('idle_enabled') %}checked{% endif %}>
+                Enable OCPP in idle slots
             </label>
-            <small>Enable or disable bulk discharge operation</small>
-        </div>
-        <div class="form-group">
-            <label for="ioctgo_bulk_discharge_start_time">Bulk Discharge Start Time (HH:MM):</label>
-            <input type="text" id="ioctgo_bulk_discharge_start_time" name="tariffs.ioctgo[bulk_discharge_start_time]" 
-                   value="{{ config.tariffs.ioctgo.bulk_discharge_start_time }}" pattern="[0-2][0-9]:[0-5][0-9]" placeholder="HH:MM">
-            <small>Time to start bulk discharge. Default 16:00. Adjust to start earlier or later</small>
-        </div>
-        <div class="form-group">
-            <label for="ioctgo_bulk_discharge_end_time">Bulk Discharge End Time (HH:MM):</label>
-            <input type="text" id="ioctgo_bulk_discharge_end_time" name="tariffs.ioctgo[bulk_discharge_end_time]" 
-                   value="{{ config.tariffs.ioctgo.bulk_discharge_end_time }}" pattern="[0-2][0-9]:[0-5][0-9]" placeholder="HH:MM">
-            <small>Time to end bulk discharge. Default 19:00. Adjust to end earlier or later. Can wrap around midnight (e.g. 16:00 to 00:30)</small>
-        </div>
-        <div class="form-group">
-            <label for="ioctgo_target_soc_at_bulk_discharge_end">Target SoC at Bulk Discharge End Time (%):</label>
-            <input type="number" id="ioctgo_target_soc_at_bulk_discharge_end" name="tariffs.ioctgo[target_soc_at_bulk_discharge_end]" 
-                   value="{{ config.tariffs.ioctgo.target_soc_at_bulk_discharge_end }}" min="0" max="100" step="1">
-            <small>Target state of charge at end of bulk discharge period.</small>
-        </div>
-
-        <div class="form-group">
-            <label for="ioctgo_soc_threshold_strategy">SoC Threshold for Strategy (%):</label>
-            <input type="number" id="ioctgo_soc_threshold_strategy" name="tariffs.ioctgo[soc_threshold_for_strategy]" 
-                   value="{{ config.tariffs.ioctgo.soc_threshold_for_strategy }}" min="0" max="100" step="1">
-            <small>Battery state of charge threshold for switching between discharge strategies</small>
-        </div>
-        <div class="form-group">
-            <label for="ioctgo_grid_import_threshold_high_soc">Grid Import Threshold - High SoC (W):</label>
-            <input type="number" id="ioctgo_grid_import_threshold_high_soc" name="tariffs.ioctgo[grid_import_threshold_high_soc]" 
-                   value="{{ config.tariffs.ioctgo.grid_import_threshold_high_soc }}" min="0" max="5000" step="1">
-            <small>When SoC >= threshold, grid import level greater than this amount starts load following. The system aims to cover the house load completely.</small>
-        </div>
-        <div class="form-group">
-            <label for="ioctgo_grid_import_threshold_low_soc">Grid Import Threshold - Low SoC (W):</label>
-            <input type="number" id="ioctgo_grid_import_threshold_low_soc" name="tariffs.ioctgo[grid_import_threshold_low_soc]" 
-                   value="{{ config.tariffs.ioctgo.grid_import_threshold_low_soc }}" min="0" max="5000" step="1">
-            <small>When SoC < threshold, grid import level greater than this amount starts load following. The system aims to cover most of the house load with a small amount coming from the grid.</small>
+            <small>
+                This replaces the old SoC/time Smart OCPP trigger. It only
+                applies to Intelligent Octopus Go. A manual command or a
+                scheduled control session still outranks it.
+            </small>
         </div>
         <div class="form-group">
             <div class="notification">
-                <strong>Note:</strong> After changing any of these parameters, you must switch away from the tariff and back to it (e.g., go to PAUSE mode and then back to IOCTGO/OCTGO) for changes to take effect.
+                The idle switch uses the current planner/export plan. A slot
+                with a planned charge, export, free-import, grid-support or
+                EV-away action is not idle.
             </div>
         </div>
     </div>
+    {% endif %}
 
-    <div class="config-section">
-        <h2>Intelligent Octopus Go Tariff Configuration (IOCTGO-specific)</h2>
-        <p>These settings apply only to the Intelligent Octopus Go (IOCTGO) tariff and are not used in standard Octopus Go (OCTGO).</p>
+    <div class="config-section" id="tariff-prices">
+        <h2>Tariff prices</h2>
+        <p>
+            Choose the preset that matches your supplier product. The preset
+            supplies the time windows; edit the price fields that apply to the
+            selected import and outgoing tariff. Prices are in p/kWh.
+        </p>
         <div class="form-group">
-            <label class="checkbox-label">
-                <input type="checkbox" id="ioctgo_smart_ocpp_operation" name="tariffs.ioctgo[smart_ocpp_operation]" 
-                    {% if config.tariffs.ioctgo.smart_ocpp_operation %}checked{% endif %}>
-                Enable Smart OCPP Operation
-            </label>
-            <small>Flag to enable intelligent OCPP management based on SoC and time</small>
+            <label for="tariff_preset">Tariff preset</label>
+            <select id="tariff_preset" name="tariffs[preset]">
+                {% for key, preset in price_presets.items() %}
+                <option value="{{ key }}"
+                    {% if key == current_preset %}selected{% endif %}>
+                    {{ preset.label }}
+                </option>
+                {% endfor %}
+            </select>
+            <small>
+                The preset selects the import tariff and controller. Agile
+                import uses the fetched Agile import series; Agile Outgoing
+                uses the fetched export series; fixed time-of-use tariffs use
+                the export tiers below. Intelligent Octopus Go, standard
+                Octopus Go, Cosy Octopus and Flux share the same controller;
+                standard Go and Cosy do not auto-trigger OCPP. Flux couples
+                its import and export tariff. Startup mode under Charging
+                chooses whether to begin in SMART or FREE RUN.
+            </small>
+            <small>Selected controller: {{ config.tariffs.smart_tariff }}</small>
         </div>
-        <div class="form-group">
-            <label for="ioctgo_ocpp_enable_soc_threshold">OCPP Enable SoC Threshold (%):</label>
-            <input type="number" id="ioctgo_ocpp_enable_soc_threshold" name="tariffs.ioctgo[ocpp_enable_soc_threshold]" 
-                   value="{{ config.tariffs.ioctgo.ocpp_enable_soc_threshold }}" min="0" max="100" step="1">
-            <small>Enable OCPP when SoC drops below this level</small>
-        </div>
-        <div class="form-group">
-            <label for="ioctgo_ocpp_disable_soc_threshold">OCPP Disable SoC Threshold (%):</label>
-            <input type="number" id="ioctgo_ocpp_disable_soc_threshold" name="tariffs.ioctgo[ocpp_disable_soc_threshold]" 
-                   value="{{ config.tariffs.ioctgo.ocpp_disable_soc_threshold }}" min="0" max="100" step="1">
-            <small>Disable OCPP in the next half hour slot when SoC rises to this level</small>
-        </div>
-        <div class="form-group">
-            <label for="ioctgo_ocpp_enable_time">OCPP Enable Time (HH:MM):</label>
-            <input type="text" id="ioctgo_ocpp_enable_time" name="tariffs.ioctgo[ocpp_enable_time]" 
-                   value="{{ config.tariffs.ioctgo.ocpp_enable_time }}" pattern="[0-2][0-9]:[0-5][0-9]" placeholder="HH:MM">
-            <small>Time to enable OCPP if SoC does not fall to the lower limit. Default is 23:30</small>
-        </div>
-        <div class="form-group">
-            <label for="ioctgo_ocpp_disable_time">OCPP Disable Time (HH:MM):</label>
-            <input type="text" id="ioctgo_ocpp_disable_time" name="tariffs.ioctgo[ocpp_disable_time]" 
-                   value="{{ config.tariffs.ioctgo.ocpp_disable_time }}" pattern="[0-2][0-9]:[0-5][0-9]" placeholder="HH:MM">
-            <small>Time to disable OCPP even if the SoC does not rise to the desired level.</small>
-        </div>
+        {% if current_preset == 'flux' %}
         <div class="form-group">
             <div class="notification">
-                <strong>Note:</strong> After changing any of these parameters, you must switch away from the IOCTGO tariff and back to it (e.g., go to PAUSE mode and then back to IOCTGO) for changes to take effect.
+                <strong>Octopus Flux</strong> includes both the import and
+                export tariff. Its export prices and windows come from the
+                Flux preset and the export price fields below; the outgoing
+                tariff selector does not apply.
             </div>
         </div>
-    </div>
-
-    <div class="config-section">
-        <h2>Tariff prices for smart tariff drivers - ONLY IN USE WITH INTELLIGENT GO WITH AGILE EXPORT AT THIS TIME</h2>
+        {% else %}
         <div class="form-group">
-            <label for="import_high">Import highest price in p/kWh</label>
-            <input type="number" step="0.01" name="import[high]" value="{{ config.import.high }}">
-            <small>Day unit rate, peak unit rate, etc. The highest rate being used by your tariff. Not used if only one unit rate exists.</small>
+            <label for="export_source">Outgoing tariff</label>
+            <select id="export_source" name="tariffs[export_source]">
+                <option value=""
+                    {% if not config.tariffs.get('export_source') %}selected{% endif %}>
+                    Use the preset
+                </option>
+                <option value="agile"
+                    {% if config.tariffs.get('export_source') == 'agile' %}selected{% endif %}>
+                    Agile Outgoing (dynamic half-hour prices)
+                </option>
+                <option value="tiers"
+                    {% if config.tariffs.get('export_source') == 'tiers' %}selected{% endif %}>
+                    Fixed rate — Outgoing Octopus, Prime Outgoing or Flat Rate
+                </option>
+                <option value="zero"
+                    {% if config.tariffs.get('export_source') == 'zero' %}selected{% endif %}>
+                    Zero Rate — 0p export
+                </option>
+                <option value="none"
+                    {% if config.tariffs.get('export_source') == 'none' %}selected{% endif %}>
+                    No export tariff — price unknown
+                </option>
+            </select>
+            <small>
+                Applies to every import tariff except Flux. Agile uses the
+                fetched series; fixed, flat and zero rates use the export
+                price fields below. Prime Outgoing uses the export peak
+                window; Outgoing Octopus and Flat Rate use the standard export
+                price. Set a low standard price for Flat Rate, or choose Zero
+                Rate for no export payment.
+            </small>
+        </div>
+        {% endif %}
+        {% if is_agile_import %}
+        <div class="notification">
+            <strong>Agile import</strong> prices are fetched for every
+            half-hour. The fixed import prices below are only a fallback if the
+            fetch fails; they are not used for normal planning.
+        </div>
+        {% else %}
+        <div class="form-group">
+            <label for="import_standard">Import standard price in p/kWh</label>
+            <input type="number" step="0.01" name="prices[import][standard]"
+                   value="{{ config.prices.import.standard }}">
+            <small>The fallback when no cheap or peak window matches.</small>
         </div>
         <div class="form-group">
-            <label for="import_mid">Import middle price in p/kWh</label>
-            <input type="number" step="0.01" name="import[mid]" value="{{ config.import.mid }}">
-            <small>Usually called day rate for tariffs with three different prices. Not used if two unit rates exist.</small>
+            <label for="import_cheap">Import cheap price in p/kWh</label>
+            <input type="number" step="0.01" name="prices[import][cheap]"
+                   value="{{ config.prices.import.cheap }}">
+            <small>Night or off-peak unit rate.</small>
         </div>
         <div class="form-group">
-            <label for="import_low">Import lowest price in p/kWh</label>
-            <input type="number" step="0.01" name="import[low]" value="{{ config.import.low }}">
-            <small>Night unit rate, off peak unit rate, cosy rate, etc. The lowest rate being used by your tariff. Not used if only one unit rate exists</small>
+            <label for="import_peak">Import peak price in p/kWh</label>
+            <input type="number" step="0.01" name="prices[import][peak]"
+                   value="{{ config.prices.import.peak }}">
+            <small>Peak or day unit rate, depending on the preset.</small>
         </div>
+        {% endif %}
         <hr>
+        {% if effective_export_source == 'tiers' %}
         <div class="form-group">
-            <label for="export_high">Export highest price in p/kWh</label>
-            <input type="number" step="0.01" name="export[high]" value="{{ config.export.high }}">
-            <small>Peak rate (e.g. Octopus Flux). Not used if only one unit rate exists</small>
+            <label for="export_standard">Export standard price in p/kWh</label>
+            <input type="number" step="0.01" name="prices[export][standard]"
+                   value="{{ config.prices.export.standard }}">
+            <small>Flat export rate, or the fallback outside peak windows.</small>
         </div>
         <div class="form-group">
-            <label for="import_mid">Export middle price in p/kWh</label>
-            <input type="number" step="0.01" name="export[mid]" value="{{ config.export.mid }}">
-            <small>Flat rate (e.g. Outgoing Octopus flat rate export); Day rate (e.g. Octopus Flux). Not used if two unit rates exist.</small>
+            <label for="export_cheap">Export cheap price in p/kWh</label>
+            <input type="number" step="0.01" name="prices[export][cheap]"
+                   value="{{ config.prices.export.cheap }}">
+            <small>Lower export rate for a cheap window, if your product has one.</small>
         </div>
         <div class="form-group">
-            <label for="import_low">Export lowest price in p/kWh</label>
-            <input type="number" step="0.01" name="export[low]" value="{{ config.export.low }}">
-            <small>Flux rate (e.g. Octopus Flux). Not used if only one unit rate exists</small>
+            <label for="export_peak">Export peak price in p/kWh</label>
+            <input type="number" step="0.01" name="prices[export][peak]"
+                   value="{{ config.prices.export.peak }}">
+            <small>Prime Outgoing peak rate, for example.</small>
+        </div>
+        {% elif effective_export_source == 'agile' %}
+        <div class="notification">
+            Export prices come from the fetched Agile Outgoing series; the
+            fixed export prices are not used.
+        </div>
+        {% elif effective_export_source == 'zero' %}
+        <div class="notification">
+            Zero Rate is selected: export is possible but worth 0p.
+        </div>
+        {% else %}
+        <div class="notification">
+            No export tariff is selected: the export price is unknown rather
+            than 0p.
+        </div>
+        {% endif %}
+        {% if (not is_agile_import) or (effective_export_source == 'tiers') %}
+        <details>
+            <summary>Advanced: custom time windows</summary>
+            <p>
+                Leave blank to use the preset. Use comma-separated
+                <code>HH:MM-HH:MM</code> windows; an end earlier than the start
+                wraps past midnight. Cheap and peak windows may not overlap.
+                These windows drive both prices and the cheap/peak decision
+                windows. Controller-specific behaviour such as Flux's 16:00
+                discharge ramp still uses its built-in timing.
+            </p>
+            {% if not is_agile_import %}
+            <div class="form-group">
+                <label for="import_cheap_windows">Import cheap windows</label>
+                <input type="text" id="import_cheap_windows"
+                       name="prices[import][cheap_windows]"
+                       value="{{ (config.prices.import.cheap_windows or [])|join(', ') }}">
+            </div>
+            <div class="form-group">
+                <label for="import_peak_windows">Import peak windows</label>
+                <input type="text" id="import_peak_windows"
+                       name="prices[import][peak_windows]"
+                       value="{{ (config.prices.import.peak_windows or [])|join(', ') }}">
+            </div>
+            {% endif %}
+            {% if effective_export_source == 'tiers' %}
+            <div class="form-group">
+                <label for="export_cheap_windows">Export cheap windows</label>
+                <input type="text" id="export_cheap_windows"
+                       name="prices[export][cheap_windows]"
+                       value="{{ (config.prices.export.cheap_windows or [])|join(', ') }}">
+            </div>
+            <div class="form-group">
+                <label for="export_peak_windows">Export peak windows</label>
+                <input type="text" id="export_peak_windows"
+                       name="prices[export][peak_windows]"
+                       value="{{ (config.prices.export.peak_windows or [])|join(', ') }}">
+            </div>
+            {% endif %}
+        </details>
+        {% endif %}
+    </div>
+
+    {% if is_iog %}
+    <div class="config-section">
+        <h2>Automatic OCPP handoff</h2>
+        <p>
+            Periodically hand the Wallbox to the supplier's OCPP schedule.
+            The scheduler picks the cheapest contiguous block inside the
+            preferred window, avoids overlapping sessions, and enforces a
+            maximum 30-day gap even if a longer interval is entered.
+        </p>
+        <div class="form-group">
+            <label>
+                <input type="checkbox" name="ocpp[auto_enabled]"
+                    {% if config.ocpp.get('auto_enabled') %}checked{% endif %}>
+                Enable automatic OCPP handoff
+            </label>
+            <small>Only Intelligent Octopus Go uses OCPP. Standard Go, Cosy and Flux do not auto-trigger it.</small>
+        </div>
+        <div class="form-group">
+            <label>
+                <input type="checkbox" name="ocpp[auto_randomise]"
+                    {% if config.ocpp.get('auto_randomise') %}checked{% endif %}>
+                Randomise automatic handoff switch times
+            </label>
+            <small>
+                Separate from the idle-slot setting. Applies the same
+                0–120 s start and 60–180 s end delays to automatic OCPP
+                sessions.
+            </small>
+        </div>
+        <div class="form-group">
+            <label for="ocpp_frequency_days">Interval in days (1 = daily, 7 = weekly, maximum 30):</label>
+            <input type="number" id="ocpp_frequency_days" name="ocpp[frequency_days]"
+                   value="{{ config.ocpp.get('frequency_days', 7) }}" min="1" max="30" step="1">
+        </div>
+        <div class="form-group">
+            <label for="ocpp_duration_slots">Handoff length in half-hour slots:</label>
+            <input type="number" id="ocpp_duration_slots" name="ocpp[duration_slots]"
+                   value="{{ config.ocpp.get('duration_slots', 2) }}" min="1" max="12" step="1">
+            <small>Two slots is one hour.</small>
+        </div>
+        <div class="form-group">
+            <label for="ocpp_window_start">Preferred window start (HH:MM):</label>
+            <input type="text" id="ocpp_window_start" name="ocpp[window_start]"
+                   value="{{ config.ocpp.get('window_start', '23:30') }}"
+                   pattern="[0-2][0-9]:[0-5][0-9]" placeholder="23:30">
+        </div>
+        <div class="form-group">
+            <label for="ocpp_window_end">Preferred window end (HH:MM):</label>
+            <input type="text" id="ocpp_window_end" name="ocpp[window_end]"
+                   value="{{ config.ocpp.get('window_end', '05:30') }}"
+                   pattern="[0-2][0-9]:[0-5][0-9]" placeholder="05:30">
+            <small>May cross midnight. The cheapest block in this window is chosen.</small>
+        </div>
+    </div>
+    {% endif %}
+
+    <div class="config-section" id="learning-mode">
+        <h2>Learning mode</h2>
+        <p>
+            Learning mode uses dynamic programming (DP) to plan from measured
+            grid load and prices. <strong>Heuristic</strong> leaves the
+            rule-based controller in control and lets Learning mode observe.
+            <strong>Learn history</strong> is DP (recorded), using the
+            recorded grid-load profile. <strong>Learn forecast</strong> is DP
+            (using forecast), using the weather-driven component forecast.
+            <strong>Off</strong> is heuristic-only and stops the observer
+            history.
+        </p>
+        <div class="form-group">
+            <label for="learning_mode">Mode</label>
+            <select id="learning_mode" name="learning[mode]">
+                <option value="off"
+                    {% if config.learning.get('mode', 'preview') == 'off' %}selected{% endif %}>
+                    Off — heuristic only, no plan or SoC history
+                </option>
+                <option value="preview"
+                    {% if config.learning.get('mode', 'preview') == 'preview' %}selected{% endif %}>
+                    Heuristic — heuristic controls, Learning mode observes
+                </option>
+                <option value="control_hist"
+                    {% if config.learning.get('mode', 'preview') == 'control_hist' %}selected{% endif %}>
+                    Learn history — DP (recorded)
+                </option>
+                <option value="control_comp"
+                    {% if config.learning.get('mode', 'preview') == 'control_comp' %}selected{% endif %}>
+                    Learn forecast — DP (using forecast)
+                </option>
+            </select>
+            <small>
+                Learn history runs the DP on the recorded grid-load profile.
+                Learn forecast runs the DP on the weather-driven component
+                forecast; if the model or a recent weather snapshot is
+                unavailable, that slot falls back to the heuristic. Solver
+                version {{ solver_version }}. A bump in this version marks a
+                planner change in future runs.
+            </small>
+        </div>
+        <div class="form-group">
+            <label for="hybrid_discharge">Discharge follow arcs</label>
+            <select id="hybrid_discharge" name="learning[hybrid_discharge]">
+                <option value="off"
+                    {% if config.learning.get('hybrid_discharge', 'off') == 'off' %}selected{% endif %}>
+                    Off — normal fixed and pure-follow arcs only
+                </option>
+                <option value="aggressive"
+                    {% if config.learning.get('hybrid_discharge', 'off') == 'aggressive' %}selected{% endif %}>
+                    On — unconditional floor-plus-follow
+                </option>
+            </select>
+            <small>
+                The discharge follow arc always discharges at the selected
+                floor and follows the house load above it, using the +0.5A
+                aggressive bias. It is planned only when the DP's expected
+                cost improves. Default is off.
+            </small>
+        </div>
+        {% if config.learning.get('mode', 'preview') in ('control_hist', 'control_comp') %}
+        <div class="form-group">
+            <label>
+                <input type="checkbox" id="soft_soc_enabled"
+                       name="planner.soft_soc[enabled]"
+                       {% if config.planner.soft_soc.enabled %}checked{% endif %}>
+                Use a soft goldilocks SoC band
+            </label>
+            <small>
+                The band is a preference, not a hard limit. Staying inside is
+                free; moving outside adds a small linear cost per slot, so a
+                long excursion costs more than a brief one. Explicit energy
+                sessions are exempt. While an EV readiness target is active,
+                the high-side penalty is zero.
+            </small>
+        </div>
+        <div class="form-group">
+            <label for="soft_soc_floor_percent">Goldilocks floor (%):</label>
+            <input type="number" id="soft_soc_floor_percent"
+                   name="planner.soft_soc[floor_percent]"
+                   value="{{ config.planner.soft_soc.floor_percent }}"
+                   min="0" max="100" step="1">
+        </div>
+        <div class="form-group">
+            <label for="soft_soc_ceiling_percent">Goldilocks ceiling (%):</label>
+            <input type="number" id="soft_soc_ceiling_percent"
+                   name="planner.soft_soc[ceiling_percent]"
+                   value="{{ config.planner.soft_soc.ceiling_percent }}"
+                   min="0" max="100" step="1">
+        </div>
+        <div class="form-group">
+            <label for="soft_soc_low_penalty">Low-side penalty (p per % per slot):</label>
+            <input type="number" id="soft_soc_low_penalty"
+                   name="planner.soft_soc[low_penalty_p_per_percent_per_slot]"
+                   value="{{ config.planner.soft_soc.low_penalty_p_per_percent_per_slot }}"
+                   min="0" max="10" step="0.01">
+        </div>
+        <div class="form-group">
+            <label for="soft_soc_high_penalty">High-side penalty (p per % per slot):</label>
+            <input type="number" id="soft_soc_high_penalty"
+                   name="planner.soft_soc[high_penalty_p_per_percent_per_slot]"
+                   value="{{ config.planner.soft_soc.high_penalty_p_per_percent_per_slot }}"
+                   min="0" max="10" step="0.01">
+        </div>
+        <div class="form-group">
+            <label for="soft_soc_max_penalty">Maximum comfort cost per slot (p):</label>
+            <input type="number" id="soft_soc_max_penalty"
+                   name="planner.soft_soc[max_penalty_p_per_slot]"
+                   value="{{ config.planner.soft_soc.max_penalty_p_per_slot }}"
+                   min="0" max="50" step="0.1">
+        </div>
+        {% endif %}
+    </div>
+
+    <div class="config-section">
+        <h2>Dashboard</h2>
+        <div class="form-group">
+            <label for="ui_button_style">Command button style</label>
+            <select id="ui_button_style" name="ui[use_icon_buttons]">
+                <option value="icons"
+                    {% if config.ui.get('use_icon_buttons', True) %}selected{% endif %}>
+                    Illustrated icons (default)
+                </option>
+                <option value="text"
+                    {% if not config.ui.get('use_icon_buttons', True) %}selected{% endif %}>
+                    Text abbreviations
+                </option>
+            </select>
+            <small>
+                Text mode uses UNPLUG, SOLAR CHG, MAX CHG, MAX DIS,
+                HOME DIS, BAL GRID, PAUSE, SMART, FREE RUN, OCPP ON and
+                RESET.
+            </small>
+        </div>
+    </div>
+
+    <div class="config-section">
+        <h2>Weather (optional)</h2>
+        {% set weather = config.get('weather', {}) %}
+        <p>
+            Used for reports, the live component forecast and forecast
+            research. Leave the location and panel fields blank to disable
+            weather entirely. There are no defaults: the controller will not
+            guess a location or panel geometry.
+        </p>
+        <div class="form-group">
+            <label for="weather_latitude">Latitude (°N):</label>
+            <input type="number" id="weather_latitude" name="weather[latitude]"
+                   value="{{ weather.get('latitude') if weather.get('latitude') is not none else '' }}"
+                   min="-90" max="90" step="0.000001">
+        </div>
+        <div class="form-group">
+            <label for="weather_longitude">Longitude (°E):</label>
+            <input type="number" id="weather_longitude" name="weather[longitude]"
+                   value="{{ weather.get('longitude') if weather.get('longitude') is not none else '' }}"
+                   min="-180" max="180" step="0.000001">
+        </div>
+        <div class="form-group">
+            <label for="weather_panel_azimuth">Panel azimuth (compass bearing):</label>
+            <input type="number" id="weather_panel_azimuth" name="weather[panel_azimuth]"
+                   value="{{ weather.get('panel_azimuth') if weather.get('panel_azimuth') is not none else '' }}"
+                   min="0" max="360" step="1">
+            <small>0° = north, 90° = east, 180° = south, 270° = west.</small>
+        </div>
+        <div class="form-group">
+            <label for="weather_panel_tilt">Panel tilt (° from horizontal):</label>
+            <input type="number" id="weather_panel_tilt" name="weather[panel_tilt]"
+                   value="{{ weather.get('panel_tilt') if weather.get('panel_tilt') is not none else '' }}"
+                   min="0" max="90" step="1">
+            <small>0° = horizontal, 90° = vertical.</small>
+        </div>
+        <div class="form-group">
+            <label for="weather_array_kwp">Array size (kWp):</label>
+            <input type="number" id="weather_array_kwp" name="weather[array_kwp]"
+                   value="{{ weather.get('array_kwp') if weather.get('array_kwp') is not none else '' }}"
+                   min="0.01" max="1000" step="0.01">
+            <small>Used by the component solar forecast, not by the live weather fetch.</small>
+        </div>
+        <div class="form-group">
+            <label for="weather_inverter_limit_kw">Inverter AC limit (kW, optional):</label>
+            <input type="number" id="weather_inverter_limit_kw" name="weather[inverter_limit_kw]"
+                   value="{{ weather.get('inverter_limit_kw') if weather.get('inverter_limit_kw') is not none else '' }}"
+                   min="0.01" max="1000" step="0.01">
+            <small>Leave blank if the array is never clipped.</small>
+        </div>
+    </div>
+
+    <div class="config-section">
+        <h2>Automatic live model fit (optional)</h2>
+        {% set live_model = config.get('live_model', {}) %}
+        <p>
+            Fits the live component forecast once a day from InfluxDB when
+            enabled, or from the daily energy reports when it is not, plus
+            the historical forecast weather. It needs the array size and
+            weather geometry above. If there are not enough measured days
+            yet, the fit is skipped and retried the next day.
+        </p>
+        {% if live_model_job %}
+        <p>
+            <small>
+                Last automatic fit: <strong>{{ live_model_job.status }}</strong>
+                {% if live_model_job.source %} · {{ live_model_job.source }}{% endif %}
+                · {{ live_model_job.finished_at or live_model_job.started_at or live_model_job.created_at }}
+                {% if live_model_job.error %} — {{ live_model_job.error }}{% endif %}
+            </small>
+        </p>
+        {% else %}
+        <p><small>No automatic fit has run yet.</small></p>
+        {% endif %}
+        <div class="form-group">
+            <label for="live_model_auto_enabled">Enabled:</label>
+            <input type="checkbox" id="live_model_auto_enabled"
+                   name="live_model[auto_enabled]" value="true"
+                   {% if live_model.get('auto_enabled', true) %}checked{% endif %}>
+        </div>
+        <div class="form-group">
+            <label for="live_model_fit_hour">Earliest local hour (0–23):</label>
+            <input type="number" id="live_model_fit_hour" name="live_model[fit_hour]"
+                   value="{{ live_model.get('fit_hour', 3) }}"
+                   min="0" max="23" step="1">
+        </div>
+        <div class="form-group">
+            <label for="live_model_min_days">Minimum measured days:</label>
+            <input type="number" id="live_model_min_days" name="live_model[min_days]"
+                   value="{{ live_model.get('min_days', 14) }}"
+                   min="1" max="365" step="1">
+            <small>Do not fit until at least this many distinct days have data.</small>
+        </div>
+        <div class="form-group">
+            <label for="live_model_history_days">History window (days):</label>
+            <input type="number" id="live_model_history_days" name="live_model[history_days]"
+                   value="{{ live_model.get('history_days', 400) }}"
+                   min="7" max="2000" step="1">
+            <small>How much measured history to refresh and fit on each day.</small>
+        </div>
+    </div>
+
+    <div class="config-section">
+        <h2>Local weather observations (optional)</h2>
+        {% set local_weather = config.get('local_weather', {}) %}
+        <p>
+            Optional on-site temperature, irradiance or cloud observations for
+            forecast evaluation and model fitting. These are never a control
+            input. A local source such as Home Assistant can POST JSON to
+            <code>/api/local-weather</code> or publish JSON to the MQTT topic
+            <code>{{ config.mqtt.client_id }}/local_weather</code>.
+        </p>
+        <div class="form-group">
+            <label>
+                <input type="checkbox" id="local_weather_enabled"
+                       name="local_weather[enabled]"
+                       {% if local_weather.get('enabled') %}checked{% endif %}>
+                Enable local weather ingest
+            </label>
+        </div>
+        <div class="form-group">
+            <label for="local_weather_token">Ingest token (optional):</label>
+            <input type="password" id="local_weather_token"
+                   name="local_weather[ingest_token]"
+                   value="{{ local_weather.get('ingest_token', '') }}"
+                   autocomplete="off">
+            <small>
+                If set, send <code>X-Ingest-Token</code> or
+                <code>Authorization: Bearer</code>. If blank, only loopback
+                requests are accepted.
+            </small>
+        </div>
+        <div class="form-group">
+            <label for="local_weather_timezone">Observation timezone:</label>
+            <input type="text" id="local_weather_timezone"
+                   name="local_weather[timezone]"
+                   value="{{ local_weather.get('timezone', 'Europe/London') }}">
+            <small>Used for naive timestamps and the daily JSONL file name.</small>
         </div>
     </div>
 
     <button type="submit">Save Configuration</button>
 </form>
+</div>
+<aside class="config-aside">
+    <div class="setup-checklist" id="config-setup-checklist">
+        <h2>Setup checklist</h2>
+        <p id="setup-summary">{% if setup_checklist %}Checking…{% else %}Setup checklist unavailable.{% endif %}</p>
+        <ul>
+            {% for item in setup_checklist or [] %}
+            <li data-setup-key="{{ item.key }}"
+                class="{% if item.ready %}setup-ready{% else %}setup-missing{% endif %}">
+                <span class="setup-mark">{{ "✓" if item.ready else "○" }}</span>
+                <span class="setup-item-label">{{ item.label }}</span>
+                <a href="{{ item.anchor }}">{{ "Review" if item.ready else "Fix" }}</a>
+                <span class="setup-item-detail">{{ item.detail }}</span>
+            </li>
+            {% endfor %}
+        </ul>
+        <a href="{{ url_for('setup_page') }}">Open setup wizard →</a>
+    </div>
+</aside>
+</div>
 
 <script>
     // Add validation for current inputs
@@ -621,41 +1461,448 @@
         }
     });
 
-    // Function to toggle visibility of channel details based on checkbox state
-    function setupChannelToggle(checkboxId, detailsId) {
-        const checkbox = document.getElementById(checkboxId);
-        const details = document.getElementById(detailsId);
-
-        if (checkbox && details) {
-            checkbox.addEventListener('change', function () {
-                details.style.display = this.checked ? 'block' : 'none';
-            });
-        }
-    }
-
-    // Set up channel toggles
-    setupChannelToggle('primary_ch1_in_use', 'primary_ch1_details');
-    setupChannelToggle('primary_ch2_in_use', 'primary_ch2_details');
-    setupChannelToggle('secondary_ch1_in_use', 'secondary_ch1_details');
-    setupChannelToggle('secondary_ch2_in_use', 'secondary_ch2_details');
-
     // InfluxDB toggle
     document.getElementById('influxdb_enabled').addEventListener('change', function () {
         document.getElementById('influxdb_settings').style.display = this.checked ? 'block' : 'none';
     });
 
-    // EVSE monitoring toggle
-    document.getElementById('evse_enabled').addEventListener('change', function () {
-        const evseSettings = document.getElementById('evse_settings');
-        const evseDevice = document.getElementById('evse_device');
-        const evseChannel = document.getElementById('evse_channel');
+    // Device discovery and connection tests.
+    const discoveryStart = document.getElementById('discovery-start');
+    const discoveryStatus = document.getElementById('discovery-status');
+    const discoveryResults = document.getElementById('discovery-results');
+    const discoveryNetworks = document.getElementById('discovery-networks');
 
-        evseSettings.style.display = this.checked ? 'block' : 'none';
+    function setFieldValue(fieldId, value) {
+        const field = document.getElementById(fieldId);
+        if (!field) return;
+        field.value = value;
+        field.focus();
+    }
 
-        if (!this.checked) {
-            evseDevice.value = '';
-            evseChannel.value = '';
+    function addTextCell(row, value) {
+        const cell = document.createElement('td');
+        cell.textContent = value == null ? '' : String(value);
+        row.appendChild(cell);
+        return cell;
+    }
+
+    function renderDiscovery(state) {
+        if (!discoveryResults) return;
+        discoveryResults.replaceChildren();
+        const devices = state.devices || [];
+        if (!devices.length) {
+            if (state.status === 'running') {
+                discoveryResults.textContent = 'Searching the local network…';
+            } else if (state.status === 'done') {
+                discoveryResults.textContent =
+                    'No devices found. Check that this computer is on the same ' +
+                    'network as the Wallbox and Shelly.';
+            } else if (state.status === 'error') {
+                discoveryResults.textContent =
+                    state.error || 'Discovery failed.';
+            }
+            return;
         }
+        const table = document.createElement('table');
+        const thead = document.createElement('thead');
+        const headRow = document.createElement('tr');
+        ['Type', 'Address', 'Name', 'Details', 'Power', 'Use'].forEach(label => {
+            const th = document.createElement('th');
+            th.textContent = label;
+            headRow.appendChild(th);
+        });
+        thead.appendChild(headRow);
+        table.appendChild(thead);
+        const tbody = document.createElement('tbody');
+        devices.forEach(device => {
+            const row = document.createElement('tr');
+            addTextCell(row, device.type || 'Device');
+            addTextCell(row, device.ip || '');
+            addTextCell(row, device.name || '');
+            const details = device.details || {};
+            let detailText = '';
+            let powerText = '';
+            const deviceType = String(device.type || '');
+            if (deviceType.indexOf('Shelly') === 0) {
+                if (details.emeters != null) {
+                    detailText = `${details.emeters} meter(s)`;
+                }
+                const channels = details.channels || [];
+                if (channels.length) {
+                    powerText = channels.map(channel => {
+                        const value = channel.power_w == null
+                            ? '—'
+                            : `${channel.power_w} W`;
+                        return `Ch ${channel.channel}: ${value}`;
+                    }).join(' · ');
+                }
+                if (details.total_power_w != null) {
+                    powerText += `${powerText ? ' · ' : ''}total ${details.total_power_w} W`;
+                }
+            } else if (deviceType === 'Wallbox') {
+                if (details.register) {
+                    detailText += `register ${details.register}`;
+                }
+                if (details.value != null) {
+                    detailText += ` = ${details.value}`;
+                }
+            }
+            addTextCell(row, detailText);
+            addTextCell(row, powerText || '—');
+            const actionCell = document.createElement('td');
+            if (deviceType.indexOf('Wallbox') !== -1) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'discovery-use';
+                button.textContent = 'Use as Wallbox';
+                button.addEventListener('click', () => {
+                    setFieldValue('wallbox_url', device.ip);
+                    if (device.hostname) {
+                        setFieldValue('wallbox_hostname', device.hostname);
+                    }
+                    if (device.identity) {
+                        setFieldValue('wallbox_identity', device.identity);
+                    }
+                });
+                actionCell.appendChild(button);
+            }
+            if (deviceType.indexOf('Shelly') !== -1) {
+                const primary = document.createElement('button');
+                primary.type = 'button';
+                primary.className = 'discovery-use';
+                primary.textContent = 'Use as Shelly 1';
+                primary.addEventListener('click', () => {
+                    setFieldValue('shelly_url', device.ip);
+                    if (device.hostname) {
+                        setFieldValue('shelly_primary_hostname', device.hostname);
+                    }
+                    if (device.identity) {
+                        setFieldValue('shelly_primary_identity', device.identity);
+                    }
+                });
+                actionCell.appendChild(primary);
+                const secondary = document.createElement('button');
+                secondary.type = 'button';
+                secondary.className = 'discovery-use';
+                secondary.textContent = 'Use as Shelly 2';
+                secondary.addEventListener('click', () => {
+                    setFieldValue('shelly_secondary_url', device.ip);
+                    if (device.hostname) {
+                        setFieldValue('shelly_secondary_hostname', device.hostname);
+                    }
+                    if (device.identity) {
+                        setFieldValue('shelly_secondary_identity', device.identity);
+                    }
+                });
+                actionCell.appendChild(secondary);
+            }
+            row.appendChild(actionCell);
+            tbody.appendChild(row);
+        });
+        table.appendChild(tbody);
+        discoveryResults.appendChild(table);
+    }
+
+    function discoveryStatusText(state) {
+        if (!state) return 'Not started.';
+        const nets = (state.networks || []).join(', ');
+        const suffix = nets ? ` · ${nets}` : '';
+        if (state.status === 'running') {
+            const elapsed = state.elapsed_s == null
+                ? 0
+                : Math.round(state.elapsed_s);
+            return `Scanning… ${elapsed} s${suffix}`;
+        }
+        if (state.status === 'done') {
+            const count = (state.devices || []).length;
+            return `Scan finished: ${count} device${count === 1 ? '' : 's'} found${suffix}.`;
+        }
+        if (state.status === 'error') {
+            return state.error || 'Scan failed.';
+        }
+        return 'Not started.';
+    }
+
+    async function pollDiscovery() {
+        try {
+            const response = await fetch('/api/discovery/status');
+            const state = await response.json();
+            if (discoveryStatus) {
+                discoveryStatus.textContent = discoveryStatusText(state);
+            }
+            renderDiscovery(state);
+            if (state.status === 'running') {
+                window.setTimeout(pollDiscovery, 2000);
+            } else if (discoveryStart) {
+                discoveryStart.disabled = false;
+            }
+        } catch (error) {
+            if (discoveryStatus) {
+                discoveryStatus.textContent =
+                    `Could not check discovery: ${error.message}`;
+            }
+            if (discoveryStart) discoveryStart.disabled = false;
+        }
+    }
+
+    async function startDiscovery() {
+        if (!discoveryStart) return;
+        discoveryStart.disabled = true;
+        if (discoveryStatus) discoveryStatus.textContent = 'Starting…';
+        try {
+            const response = await fetch('/api/discovery/start', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({
+                    networks: discoveryNetworks
+                        ? discoveryNetworks.value.trim()
+                        : ''
+                })
+            });
+            const state = await response.json();
+            if (!response.ok) {
+                throw new Error(state.error || 'Could not start discovery');
+            }
+            if (discoveryStatus) {
+                discoveryStatus.textContent = discoveryStatusText(state);
+            }
+            renderDiscovery(state);
+            window.setTimeout(pollDiscovery, 1000);
+        } catch (error) {
+            if (discoveryStatus) discoveryStatus.textContent = error.message;
+            discoveryStart.disabled = false;
+        }
+    }
+
+    async function testConnection(button) {
+        const kind = button.dataset.kind;
+        const source = document.getElementById(button.dataset.source);
+        const result = document.getElementById(button.dataset.result);
+        if (!source || !result) return;
+        button.disabled = true;
+        result.className = 'connection-result';
+        result.textContent = 'Testing…';
+        try {
+            const response = await fetch('/api/connection-test', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({kind: kind, url: source.value.trim()})
+            });
+            const data = await response.json();
+            result.textContent = data.message || (data.ok ? 'Connected.' : 'Failed.');
+            result.classList.add(data.ok ? 'connection-ok' : 'connection-fail');
+            source.dataset.connection = data.ok ? 'ok' : 'failed';
+            setupUpdate();
+        } catch (error) {
+            result.textContent = `Test failed: ${error.message}`;
+            result.classList.add('connection-fail');
+            source.dataset.connection = 'failed';
+            setupUpdate();
+        } finally {
+            button.disabled = false;
+        }
+    }
+
+    if (discoveryStart) {
+        discoveryStart.addEventListener('click', startDiscovery);
+        pollDiscovery();
+    }
+    document.querySelectorAll('.test-connection').forEach(button => {
+        const source = document.getElementById(button.dataset.source);
+        if (source) {
+            source.addEventListener('input', () => {
+                delete source.dataset.connection;
+            });
+        }
+        button.addEventListener('click', () => testConnection(button));
     });
+
+    // Live setup checklist on the configuration page.
+    const setupNodes = {};
+    document.querySelectorAll(
+        '#config-setup-checklist [data-setup-key]'
+    ).forEach(node => {
+        setupNodes[node.dataset.setupKey] = node;
+    });
+    const setupSummary = document.getElementById('setup-summary');
+
+    function setupValue(id) {
+        const element = document.getElementById(id);
+        return element ? String(element.value || '').trim() : '';
+    }
+
+    function setupOptionText(id) {
+        const element = document.getElementById(id);
+        if (!element || element.selectedIndex < 0) return '';
+        return String(
+            element.options[element.selectedIndex].textContent || ''
+        ).trim().replace(/\s+/g, ' ');
+    }
+
+    function setupSet(key, ready, detail) {
+        const node = setupNodes[key];
+        if (!node) return;
+        node.classList.toggle('setup-ready', ready);
+        node.classList.toggle('setup-missing', !ready);
+        const mark = node.querySelector('.setup-mark');
+        if (mark) mark.textContent = ready ? '✓' : '○';
+        const detailNode = node.querySelector('.setup-item-detail');
+        if (detailNode) detailNode.textContent = detail;
+        const link = node.querySelector('a');
+        if (link) link.textContent = ready ? 'Review' : 'Fix';
+    }
+
+    function setupMonitor(selectId) {
+        const select = document.getElementById(selectId);
+        if (!select || !select.value) {
+            return {ready: false, detail: 'Not assigned'};
+        }
+        const parts = String(select.value).split(':');
+        const device = parts[0];
+        const channel = parts[1];
+        const sourceId = device === 'secondary'
+            ? 'shelly_secondary_url'
+            : 'shelly_url';
+        const source = document.getElementById(sourceId);
+        const url = source ? String(source.value || '').trim() : '';
+        const inUse = document.getElementById(
+            `${device}_ch${channel}_in_use`
+        );
+        const label = device === 'secondary' ? 'Shelly 2' : 'Shelly 1';
+        const connection = source ? source.dataset.connection : '';
+        if (!url) {
+            return {
+                ready: false,
+                detail: `${label} · Ch ${channel} · no address`
+            };
+        }
+        if (inUse && !inUse.checked) {
+            return {
+                ready: false,
+                detail: `${label} · Ch ${channel} · channel not in use`
+            };
+        }
+        if (connection === 'failed') {
+            return {
+                ready: false,
+                detail: `${label} · Ch ${channel} · test failed`
+            };
+        }
+        if (connection === 'ok') {
+            return {
+                ready: true,
+                detail: `${label} · Ch ${channel} · tested`
+            };
+        }
+        return {ready: true, detail: `${label} · Ch ${channel}`};
+    }
+
+    function setupUpdate() {
+        if (!Object.keys(setupNodes).length) return;
+
+        const wallbox = setupValue('wallbox_url');
+        const wallboxNode = document.getElementById('wallbox_url');
+        const wallboxState = wallboxNode
+            ? wallboxNode.dataset.connection
+            : '';
+        const simulator = wallbox.toLowerCase() === 'simulator';
+        if (!wallbox) {
+            setupSet('wallbox', false, 'Enter the Wallbox address');
+        } else if (wallboxState === 'failed') {
+            setupSet(
+                'wallbox',
+                false,
+                'Wallbox test failed — check the address'
+            );
+        } else if (simulator) {
+            setupSet('wallbox', true, 'Simulator (testing)');
+        } else if (wallboxState === 'ok') {
+            setupSet(
+                'wallbox',
+                true,
+                'Wallbox address set — connection tested'
+            );
+        } else {
+            setupSet('wallbox', true, 'Wallbox address set — not tested');
+        }
+
+        const primary = setupValue('shelly_url');
+        const secondary = setupValue('shelly_secondary_url');
+        if (primary && secondary) {
+            setupSet('shelly', true, 'Shelly 1 and Shelly 2 configured');
+        } else if (primary) {
+            setupSet('shelly', true, 'Shelly 1 configured');
+        } else if (secondary) {
+            setupSet('shelly', true, 'Shelly 2 configured');
+        } else {
+            setupSet('shelly', false, 'Enter a Shelly address');
+        }
+
+        const grid = setupMonitor('grid_monitor');
+        setupSet('grid', grid.ready, grid.detail);
+        const evse = setupMonitor('evse_monitor');
+        setupSet('evse', evse.ready, evse.detail);
+
+        const preset = setupOptionText('tariff_preset');
+        setupSet(
+            'tariff',
+            !!preset,
+            preset || 'Choose a tariff preset'
+        );
+
+        const minText = setupValue('min_discharge_percent');
+        const capText = setupValue('max_charge_percent');
+        const bufferFloorText = setupValue('buffer_floor_soc');
+        const bufferCeilingText = setupValue('buffer_ceiling_soc');
+        const bulkFloorText = setupValue('bulk_floor_soc');
+        const bulkCeilingText = setupValue('bulk_ceiling_soc');
+        const min = Number(minText);
+        const cap = Number(capText);
+        const bufferFloor = Number(bufferFloorText);
+        const bufferCeiling = Number(bufferCeilingText);
+        const bulkFloor = Number(bulkFloorText);
+        const bulkCeiling = Number(bulkCeilingText);
+        const floorsReady = (
+            [minText, capText, bufferFloorText, bufferCeilingText,
+             bulkFloorText, bulkCeilingText].every(text => text !== '') &&
+            [min, cap, bufferFloor, bufferCeiling, bulkFloor, bulkCeiling]
+                .every(Number.isFinite) &&
+            min >= 25 &&
+            min <= bufferFloor &&
+            bufferFloor <= bulkFloor &&
+            bulkFloor < bulkCeiling &&
+            bulkCeiling <= bufferCeiling &&
+            bufferCeiling <= cap &&
+            cap <= 100
+        );
+        setupSet(
+            'floors',
+            floorsReady,
+            floorsReady
+                ? `Hard ${hard}% · buffer ${buffer}% · bulk ${bulk}%`
+                : 'Hard ≥ 25%, hard ≤ buffer ≤ bulk ≤ charge cap'
+        );
+
+        const mode = setupOptionText('learning_mode');
+        setupSet('control', !!mode, mode || 'Choose a control mode');
+
+        if (setupSummary) {
+            const missing = Object.values(setupNodes).filter(
+                node => node.classList.contains('setup-missing')
+            ).length;
+            setupSummary.textContent = missing
+                ? `${missing} item${missing === 1 ? '' : 's'} need attention.`
+                : 'All setup items are ready.';
+        }
+    }
+
+    const configForm = document.getElementById('configForm');
+    if (configForm) {
+        configForm.querySelectorAll('input, select').forEach(element => {
+            element.addEventListener('input', setupUpdate);
+            element.addEventListener('change', setupUpdate);
+        });
+    }
+    setupUpdate();
 </script>
 {% endblock %}

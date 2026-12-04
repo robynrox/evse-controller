@@ -2,10 +2,12 @@ import threading
 import queue
 import time
 import traceback
+from dataclasses import replace
 from typing import Optional
 from pyModbusTCP.client import ModbusClient
 from evse_controller.drivers.evse.async_interface import EvseThreadInterface, EvseAsyncState, EvseCommand, EvseCommandData
 from evse_controller.utils.logging_config import debug, info, warning, error, critical
+from evse_controller.utils.config import config
 from .modbus_interface import ModbusClientInterface, ModbusClientWrapper
 from evse_controller.drivers.evse.async_interface import (
     DISCONNECTED_STATES,
@@ -15,6 +17,17 @@ from .wallbox_api_with_ocpp import WallboxAPIWithOCPP as Wallbox
 from evse_controller.event_bus import EventBus, EventType
 from evse_controller.drivers.evse.SimpleEvseModel import SimpleEvseModel
 from evse_controller.drivers.Power import Power
+from evse_controller.device_address import (
+    DeviceAddress,
+    FallbackThrottle,
+    verify_identity,
+)
+from evse_controller.poll_health import PollHealth
+from evse_controller.drivers.evse.hardware_limits import (
+    HardwareLimits,
+    WALLBOX_LIMITS,
+    set_hardware_limits,
+)
 
 class WallboxThread(threading.Thread, EvseThreadInterface):
     _instance = None
@@ -70,7 +83,13 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
         self._state_lock = threading.Lock()
         self._command_queue = queue.Queue()
         self._state = EvseAsyncState()
+        self.poll_health = PollHealth()
         self._client = modbus_client if modbus_client else ModbusClientWrapper(host=host)
+        self._fallback_throttle = FallbackThrottle()
+        self._address_lock = threading.Lock()
+        self._hardware_limits: HardwareLimits = WALLBOX_LIMITS
+        self._limits_loaded = False
+        self._limits_attempts = 0
         
         # Initialize power model
         self._power_model = SimpleEvseModel()
@@ -85,6 +104,18 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
         self._last_reset_attempt = 0
         self._reset_attempt_threshold = 10  # consecutive errors before attempting reset
         self._reset_cooldown_period = 420  # 7 minutes in seconds
+        # A reboot normally takes about six minutes.  Keep a transient label
+        # until Modbus reads succeed again, with a bounded timeout so a stuck
+        # charger eventually shows its real error state.
+        self.RESTART_TIMEOUT_SECONDS = 600.0
+        # An early successful poll after the API call can happen before the
+        # charger actually reboots.  Do not let that clear the label before
+        # the reboot has had time to begin.
+        self.RESTART_MIN_SECONDS = 90.0
+        self.TRANSITION_RETENTION_SECONDS = 600.0
+        self._restart_started_at: Optional[float] = None
+        self._last_restart_started_at: Optional[float] = None
+        self._last_restart_finished_at: Optional[float] = None
         # Diagnostics: keep the most recent Modbus failure so the reset log
         # can say why the charger is being rebooted, and remember an unknown
         # state code so it is logged once rather than every poll.
@@ -122,6 +153,11 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
         self._STOP_CHARGING = 2
         self._READ_STATE_REG = 0x0219
         self._READ_BATTERY_REG = 0x021a
+        # Hardware capability registers, set by an electrician's switch.
+        # Read once at startup and cached; 0x200 is maximum available current
+        # in amps and 0x202 is maximum available power in watts.
+        self._READ_MAX_CURRENT_REG = 0x0200
+        self._READ_MAX_POWER_REG = 0x0202
         # Efficiency monitoring registers
         self._READ_AC_POWER_REG = 0x020E
         self._READ_AC_VOLTAGE_REG = 0x020A
@@ -142,6 +178,10 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
     def get_state(self) -> EvseAsyncState:
         with self._state_lock:
             return self._state
+
+    def get_raw_battery_level(self) -> int:
+        with self._state_lock:
+            return self._state.raw_battery_level
 
     def send_command(self, command: EvseCommandData) -> bool:
         """Queue a command to be executed by the thread"""
@@ -194,7 +234,13 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
 
                 #debug("Starting Wallbox state update cycle")  # New log
                 self._check_and_handle_comms_failures()
-                self._update_state()
+                try:
+                    self._update_state()
+                except Exception:
+                    self.poll_health.record(False)
+                    raise
+                else:
+                    self.poll_health.record(True)
                 self._process_commands()
                 #debug("Completed Wallbox state update cycle")  # New log
 
@@ -272,12 +318,116 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
             time_since_ocpp_change = current_time - self._last_ocpp_change_time
             return time_since_ocpp_change < self._ocpp_delay_duration
 
+    def _start_restart(self) -> None:
+        now = time.time()
+        self._restart_started_at = now
+        self._last_restart_started_at = now
+        self._last_restart_finished_at = None
+
+    def _finish_restart(self) -> None:
+        if self._restart_started_at is None:
+            return
+        self._restart_started_at = None
+        self._last_restart_finished_at = time.time()
+
+    def restart_status(self, now=None):
+        """Return ``("Restarting", elapsed_seconds)`` during a reboot."""
+        started = self._restart_started_at
+        if started is None:
+            return None
+        now = time.time() if now is None else float(now)
+        elapsed = now - started
+        if elapsed >= self.RESTART_TIMEOUT_SECONDS:
+            self._finish_restart()
+            return None
+        return "Restarting", elapsed
+
+    def last_transition_status(self, now=None):
+        """The latest reboot and its age, including after it has settled."""
+        started = self._last_restart_started_at
+        if started is None:
+            return None
+        now = time.time() if now is None else float(now)
+        active = self._restart_started_at is not None
+        finished = self._last_restart_finished_at
+        if (
+            not active
+            and finished is not None
+            and now - finished > self.TRANSITION_RETENTION_SECONDS
+        ):
+            return None
+        return {
+            "label": "Restart",
+            "started_at": started,
+            "elapsed_seconds": max(0.0, now - started),
+            "active": active,
+            "source": "wallbox",
+        }
+
+    def request_reset(self) -> bool:
+        """Request a manual Wallbox reboot.
+
+        The API call runs off the control thread so a slow cloud request does
+        not stall the main loop.  The restart label starts immediately and is
+        cleared if the request fails.
+        """
+        started = self._restart_started_at
+        if (
+            started is not None
+            and time.time() - started < self.RESTART_TIMEOUT_SECONDS
+        ):
+            warning("A Wallbox reset is already in progress")
+            return False
+        if not all(
+            [
+                self._wallbox_username,
+                self._wallbox_password,
+                self._wallbox_serial,
+            ]
+        ):
+            error(
+                "Cannot reset via API - missing credentials or serial number"
+            )
+            return False
+
+        self._start_restart()
+
+        def _run_reset():
+            try:
+                if self._wallbox_api_client is None:
+                    self._wallbox_api_client = Wallbox(
+                        self._wallbox_username,
+                        self._wallbox_password,
+                    )
+                self._wallbox_api_client.authenticate()
+                self._wallbox_api_client.restartCharger(self._wallbox_serial)
+                info("Manual Wallbox reset command sent successfully")
+            except Exception as exc:
+                self._finish_restart()
+                error(f"Failed to reset charger via API: {exc}")
+
+        threading.Thread(
+            target=_run_reset,
+            name="ManualWallboxReset",
+            daemon=True,
+        ).start()
+        return True
+
     def _handle_comms_failure(self):
         """Handle communication failure by attempting to reset via Wallbox API"""
         with self._state_lock:
             # Don't attempt reset if we're in FREERUN state
             if self._state.evse_state == EvseState.FREERUN:
                 warning("Skipping comms failure handling in FREERUN state - not attempting API reset")
+                return False
+            if (
+                self._restart_started_at is not None
+                and time.time() - self._restart_started_at
+                < self.RESTART_TIMEOUT_SECONDS
+            ):
+                debug(
+                    "Wallbox reset already in progress; not resetting again"
+                )
                 return False
             
             consecutive_errors = self._state.consecutive_connection_errors
@@ -300,6 +450,7 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
             
             self._wallbox_api_client.authenticate()
             self._wallbox_api_client.restartCharger(self._wallbox_serial)
+            self._start_restart()
             
             info("Reset command sent successfully")
             return True
@@ -427,6 +578,76 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
             message += f" ({last_error})"
         raise ConnectionError(message)
 
+    def _maybe_fallback_address(self) -> Optional[str]:
+        """Resolve and verify the Wallbox hostname after repeated failures."""
+        hostname = config.WALLBOX_HOSTNAME
+        if not hostname:
+            return None
+        with self._state_lock:
+            failures = self._state.consecutive_connection_errors
+        if not self._fallback_throttle.should_try(failures):
+            return None
+        self._fallback_throttle.mark_attempt()
+
+        address = DeviceAddress(
+            "wallbox",
+            ip=config.WALLBOX_IP,
+            hostname=hostname,
+            identity=config.WALLBOX_IDENTITY,
+            prefer_ip=config.WALLBOX_PREFER_IP,
+        )
+        ok, _identity = verify_identity("wallbox", address, None)
+        if not ok:
+            warning(
+                "WALLBOX address fallback refused: hostname does not match "
+                "the stored serial/identity"
+            )
+            return None
+
+        for candidate in address.fallback_candidates():
+            if candidate == self._host:
+                continue
+            probe = ModbusClientWrapper(host=candidate)
+            try:
+                alive = False
+                for register in (0x51, 0x300):
+                    try:
+                        if probe.read_holding_registers(register) is not None:
+                            alive = True
+                            break
+                    except Exception:
+                        continue
+                if not alive:
+                    continue
+            finally:
+                try:
+                    probe.close()
+                except Exception:
+                    pass
+
+            with self._address_lock:
+                config.WALLBOX_IP = candidate
+                if _identity:
+                    config.WALLBOX_IDENTITY = _identity
+                config.save()
+            set_host = getattr(self._client, "set_host", None)
+            if callable(set_host):
+                set_host(candidate)
+            else:
+                warning(
+                    "WALLBOX address fallback verified, but the Modbus client "
+                    "cannot change host in place; restart required"
+                )
+            self._host = candidate
+            with self._state_lock:
+                self._state.consecutive_connection_errors = 0
+            info(
+                f"WALLBOX address fallback: switched to {candidate} after "
+                "hostname resolution"
+            )
+            return candidate
+        return None
+
     def _log_connection_error(self, exc: ConnectionError) -> None:
         """Log a Modbus read failure at a rate that matches its severity."""
         self._last_modbus_error = str(exc)
@@ -446,7 +667,7 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
             )
 
     def _battery_percentage_valid(self, value: int) -> bool:
-        return 5 <= value <= 100
+        return self._hardware_limits.valid_soc_floor_percent <= value <= 100
 
     def _calculate_efficiency(self, ac_power: float, dc_power: float) -> float:
         """Calculate efficiency based on power flow direction.
@@ -609,6 +830,7 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
                                 f"{new_state.name} (raw {state_reg})"
                             )
 
+                self._state.raw_battery_level = battery_reg
                 if self._battery_percentage_valid(battery_reg):
                     self._state.battery_level = battery_reg
                 if self._state.evse_state == EvseState.PAUSED:
@@ -627,12 +849,24 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
                 
                 self._state.last_update = time.time()
                 self._state.consecutive_connection_errors = 0
+                # A successful Modbus read means the reboot has finished, but
+                # ignore an early read before the charger has actually begun
+                # rebooting.
+                if (
+                    self._restart_started_at is not None
+                    and time.time() - self._restart_started_at
+                    >= self.RESTART_MIN_SECONDS
+                ):
+                    self._finish_restart()
 
             if previous_errors:
                 info(
                     "WALLBOX Modbus communication recovered after "
                     f"{previous_errors} consecutive error(s)"
                 )
+
+            if not self._limits_loaded:
+                self._load_hardware_limits()
 
         except ConnectionError:
             with self._state_lock:
@@ -644,6 +878,10 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
                     # Only set to COMMS_FAILURE if we're not in FREERUN state
                     if self._state.consecutive_connection_errors >= self._reset_attempt_threshold:
                         self._state.evse_state = EvseState.COMMS_FAILURE
+            try:
+                self._maybe_fallback_address()
+            except Exception as exc:
+                debug(f"WALLBOX address fallback failed: {exc}")
             raise  # Re-raise ConnectionError to be caught by the controller
         except Exception as e:
             with self._state_lock:
@@ -653,9 +891,93 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
                     # Only set to COMMS_FAILURE if we're not in FREERUN state
                     if self._state.consecutive_connection_errors >= self._reset_attempt_threshold:
                         self._state.evse_state = EvseState.COMMS_FAILURE
+            try:
+                self._maybe_fallback_address()
+            except Exception as exc:
+                debug(f"WALLBOX address fallback failed: {exc}")
             error(f"Error reading EVSE state: {str(e)}")
             debug(traceback.format_exc())
             raise ConnectionError(f"Communication error: {str(e)}")
+
+    def _load_hardware_limits(self) -> None:
+        """Read and cache the electrician-set current/power caps once.
+
+        0x200 is the maximum available current in amps; 0x202 is the maximum
+        available power in watts.  Both are set by a hardware switch, so they
+        are read at startup and then treated as static.  A missing or
+        implausible value falls back to the configured/nameplate value.
+        """
+        current_a: Optional[int] = None
+        power_w: Optional[int] = None
+        try:
+            registers = self._read_holding_registers(
+                self._READ_MAX_CURRENT_REG
+            )
+            if registers:
+                current_a = int(registers[0])
+        except Exception as exc:
+            debug(f"WALLBOX max-current register read failed: {exc}")
+        try:
+            registers = self._read_holding_registers(
+                self._READ_MAX_POWER_REG
+            )
+            if registers:
+                power_w = int(registers[0])
+        except Exception as exc:
+            debug(f"WALLBOX max-power register read failed: {exc}")
+
+        if current_a is not None and not (1 <= current_a <= 64):
+            debug(
+                "WALLBOX ignoring implausible max-current register value "
+                f"{current_a}"
+            )
+            current_a = None
+        if power_w is not None and not (100 <= power_w <= 30000):
+            debug(
+                "WALLBOX ignoring implausible max-power register value "
+                f"{power_w}"
+            )
+            power_w = None
+
+        self._limits_attempts += 1
+        if (
+            current_a is None
+            and power_w is None
+            and self._limits_attempts < 3
+        ):
+            # A transient link failure should not freeze the fallback for the
+            # whole process; retry on the next successful poll.
+            return
+
+        source = (
+            "Modbus 0x200/0x202"
+            if current_a is not None or power_w is not None
+            else "Wallbox defaults"
+        )
+        limits = replace(
+            WALLBOX_LIMITS,
+            max_charge_current_a=current_a,
+            max_discharge_current_a=current_a,
+            max_charge_power_w=power_w,
+            max_discharge_power_w=power_w,
+            source=source,
+        )
+        self._hardware_limits = limits
+        self._limits_loaded = True
+        set_hardware_limits(limits)
+        info(
+            "WALLBOX hardware limits: "
+            f"{limits.min_discharge_soc_percent:.0f}% discharge floor, "
+            f"{limits.max_charge_soc_percent:.0f}% charge ceiling, "
+            f"valid SoC >= {limits.valid_soc_floor_percent:.0f}%, "
+            f"max current {current_a if current_a is not None else 'configured'} A, "
+            f"max power {power_w if power_w is not None else 'configured'} W "
+            f"({source})"
+        )
+
+    def hardware_limits(self) -> HardwareLimits:
+        """Return the cached hardware capability limits."""
+        return self._hardware_limits
 
     def _get_scaled_delay(self, delay: float) -> float:
         """Convert a standard delay into a scaled delay."""
@@ -830,11 +1152,17 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
         return self._power_model.get_power()
 
     def is_full(self) -> bool:
-        """Check if battery is at Wallbox's maximum charging threshold (97%)"""
+        """Check if the battery is at the hardware charge ceiling."""
         with self._state_lock:
-            return self._state.battery_level >= 97
+            return (
+                self._state.battery_level
+                >= self._hardware_limits.max_charge_soc_percent
+            )
 
     def is_empty(self) -> bool:
-        """Check if battery is at Wallbox's minimum usable threshold (5%)"""
+        """Check if the battery is at the hardware discharge floor."""
         with self._state_lock:
-            return self._state.battery_level <= 5
+            return (
+                self._state.battery_level
+                <= self._hardware_limits.min_discharge_soc_percent
+            )

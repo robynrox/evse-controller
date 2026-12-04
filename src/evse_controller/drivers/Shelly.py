@@ -4,18 +4,23 @@ from typing import Callable
 
 from evse_controller.drivers.Power import Power
 from evse_controller.drivers.PowerMonitorInterface import PowerMonitorInterface
+from evse_controller.device_address import FallbackThrottle
+from evse_controller.poll_health import PollHealth
 from evse_controller.utils.logging_config import debug, info, warning, error, critical
 
 
 class PowerMonitorShelly(PowerMonitorInterface):
-    def __init__(self, url_getter: Callable[[], str]):
+    def __init__(self, url_getter: Callable[[], str], fallback=None):
         """
         Initialize Shelly power monitor
         
         Args:
             url_getter: Callable that returns the current URL
+            fallback: Optional callable that resolves and verifies a new host
         """
         self._url_getter = url_getter
+        self._fallback = fallback
+        self._fallback_throttle = FallbackThrottle()
         self._had_config_error = False
         
         # Initialize all the attributes
@@ -31,9 +36,13 @@ class PowerMonitorShelly(PowerMonitorInterface):
         self.posEnergyJoulesCh1 = 0
         self.negEnergyJoulesCh1 = 0
         self._consecutive_failures = 0
-        self.MAX_RETRIES = 5
+        # One retry is enough inside a one-second sampling cycle.  The next
+        # cycle retries anyway, and a long synchronous retry chain delays the
+        # control loop and the next sample.  Total worst-case budget is 0.3 s.
+        self.MAX_RETRIES = 2
         self.BASE_TIMEOUT = 0.1
         self.MAX_TIMEOUT = 1.0
+        self.poll_health = PollHealth()
 
     @property
     def ENDPOINT(self) -> str:
@@ -50,6 +59,7 @@ class PowerMonitorShelly(PowerMonitorInterface):
 
     def fetch_data(self):
         max_attempts = self.MAX_RETRIES
+        ok = False
         for attempt in range(max_attempts):
             try:
                 # Increase timeout with each retry, but cap at MAX_TIMEOUT
@@ -66,6 +76,8 @@ class PowerMonitorShelly(PowerMonitorInterface):
                 self.unixtime = reqJson["unixtime"]
                 self.lastUpdate = time.time()
                 self._consecutive_failures = 0  # Reset on success
+                self._fallback_throttle.reset()
+                ok = True
                 break  # Exit the loop if the request is successful
             except ValueError as e:
                 if not self._had_config_error:
@@ -79,6 +91,49 @@ class PowerMonitorShelly(PowerMonitorInterface):
                     debug(f"Consecutive failures: {self._consecutive_failures}")
                 else:
                     debug(f"Attempt {attempt + 1} failed (timeout={timeout:.2f}s), retrying immediately")
+        self.poll_health.record(ok)
+        if (
+            not ok
+            and self._fallback is not None
+            and self._fallback_throttle.should_try(self._consecutive_failures)
+        ):
+            self._fallback_throttle.mark_attempt()
+            try:
+                resolved = self._fallback()
+            except Exception as exc:
+                warning(f"Shelly address fallback failed: {exc}")
+                resolved = None
+            if resolved:
+                # The getter now returns the verified address; force the next
+                # poll to fetch immediately rather than waiting for the old
+                # lastUpdate timestamp.
+                self.lastUpdate = 0
+                self._consecutive_failures = 0
+                info(f"Shelly address fallback using {resolved}")
+
+    def last_power(self) -> Power:
+        """The most recent reading without touching the network.
+
+        Use this from another device's update path.  Calling
+        :meth:`getPowerLevels` there can trigger a second synchronous Shelly
+        fetch and double a network stall.
+        """
+        return Power(
+            self.powerCh0,
+            self.pfCh0,
+            self.powerCh1,
+            self.pfCh1,
+            self.voltage,
+            self.unixtime,
+            self.posEnergyJoulesCh0,
+            self.negEnergyJoulesCh0,
+            self.posEnergyJoulesCh1,
+            self.negEnergyJoulesCh1,
+        )
+
+    def is_configured(self) -> bool:
+        """Whether this device has an address to poll."""
+        return bool(str(self._url_getter() or "").strip())
 
     def getPowerLevels(self):
         if (time.time() - self.lastUpdate) > 0.9:
@@ -94,8 +149,7 @@ class PowerMonitorShelly(PowerMonitorInterface):
                 self.negEnergyJoulesCh1 -= self.powerCh1 * (self.unixtime - lastUnixtime)
             else:
                 self.posEnergyJoulesCh1 += self.powerCh1 * (self.unixtime - lastUnixtime)
-        return Power(self.powerCh0, self.pfCh0, self.powerCh1, self.pfCh1, self.voltage, self.unixtime,
-                     self.posEnergyJoulesCh0, self.negEnergyJoulesCh0, self.posEnergyJoulesCh1, self.negEnergyJoulesCh1)
+        return self.last_power()
 
     def getPower(self) -> Power:
         """Get current power readings from the Shelly device.

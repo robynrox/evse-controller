@@ -1,8 +1,19 @@
-from datetime import datetime
+from datetime import date, datetime, time, timedelta
 from evse_controller.drivers.EvseController import ControlState
 from evse_controller.drivers.evse.async_interface import EvseAsyncState
 import queue
 from typing import Optional
+
+
+def _slot_start(day: date, slot: int) -> datetime:
+    """Local wall-clock start of a half-hour slot.
+
+    Tariff days are always 48 local rows, so this deliberately uses naive local
+    datetimes: a fixed 30-minute pair with UTC offsets would run backwards on a
+    spring-forward day.
+    """
+    return datetime.combine(day, time()) + timedelta(minutes=30 * slot)
+
 
 class Tariff:
     """Base class for implementing electricity tariff logic.
@@ -24,6 +35,19 @@ class Tariff:
         command_queue (queue.Queue): Queue for sending control commands to the EVSE controller
     """
 
+    #: True when import prices come from a fetched series rather than fixed
+    #: time-of-use bands.  The source adapter exposes this to the planner.
+    dynamic_import = False
+    #: True when export prices change per slot beyond fixed bands.
+    dynamic_export = False
+    #: Opt in to the three-tier standard/cheap/peak price table.  Tariffs with
+    #: their own hard-coded bands leave this False and keep their old pricing.
+    uses_price_tiers = False
+    #: Presets this tariff understands.  ``None`` accepts any configured
+    #: preset; a set keeps a mismatched selection on the legacy bands so a
+    #: tariff switch never silently applies another product's prices.
+    price_presets = None
+
     def __init__(self, command_queue: Optional[queue.Queue] = None):
         """Initialize base tariff with default time-of-use rates.
         
@@ -36,6 +60,28 @@ class Tariff:
         self.command_queue = command_queue
         self._time_function = lambda: __import__('time').time()  # Default to real time
         self._datetime_function = lambda: __import__('datetime').datetime.now()  # Default to real datetime
+
+    def price_preset_accepted(self) -> bool:
+        """Whether the configured preset belongs to this tariff."""
+        if not self.uses_price_tiers:
+            return False
+        if self.price_presets is None:
+            return True
+        from evse_controller.utils.config import config
+
+        return config.TARIFF_PRESET in self.price_presets
+
+    def resolved_price_table(self):
+        """The configured tier table, or ``None`` for legacy/mismatched."""
+        if not self.price_preset_accepted():
+            return None
+        table = getattr(self, "_resolved_price_table", None)
+        if table is None:
+            from evse_controller.utils.config import config
+
+            table = config.build_price_table()
+            self._resolved_price_table = table
+        return table
 
     def set_time_functions(self, time_func=None, datetime_func=None):
         """Set custom time functions for testing purposes."""
@@ -113,6 +159,11 @@ class Tariff:
         Returns:
             float: Import rate in £/kWh
         """
+        table = self.resolved_price_table()
+        if table is not None:
+            return table.import_price_p(
+                current_time.hour * 60 + current_time.minute
+            ) / 100.0
         for period in self.time_of_use.values():
             if self.is_in_period(current_time, period["start"], period["end"]):
                 return period["import_rate"]
@@ -120,9 +171,55 @@ class Tariff:
 
     def get_export_rate(self, current_time):
         """Get the export rate at the given time in £/kWh"""
+        table = self.resolved_price_table()
+        if table is not None and not table.dynamic_export:
+            price_p = table.export_price_p(
+                current_time.hour * 60 + current_time.minute
+            )
+            return None if price_p is None else price_p / 100.0
         for period in self.time_of_use.values():
             if self.is_in_period(current_time, period["start"], period["end"]):
                 return period["export_rate"]
+        return None
+
+    def import_price_p(self, day: date, slot: int) -> Optional[float]:
+        """Import price for one half-hour slot, in p/kWh.
+
+        This is the normalised form the planner and the daily report will use.
+        ``None`` means the tariff has no price for the slot; it is never
+        treated as zero.
+        """
+        table = self.resolved_price_table()
+        if table is not None:
+            return table.import_price_p(slot * 30)
+        rate = self.get_import_rate(_slot_start(day, slot))
+        return None if rate is None else rate * 100.0
+
+    def export_price_p(self, day: date, slot: int) -> Optional[float]:
+        """Export price for one half-hour slot, in p/kWh, or ``None``.
+
+        Tariffs with a dynamic export series override this.  The default reads
+        the fixed time-of-use bands.
+        """
+        table = self.resolved_price_table()
+        if table is not None:
+            # A dynamic-export preset needs the Agile series, which only the
+            # Agile tariff has.  Report it as unknown here rather than
+            # inventing a fixed price from the tier table.
+            if table.dynamic_export:
+                return None
+            return table.export_price_p(slot * 30)
+        rate = self.get_export_rate(_slot_start(day, slot))
+        return None if rate is None else rate * 100.0
+
+    def ocpp_import_price_p(self, day: date, slot: int) -> Optional[float]:
+        """Import price to book for a slot charged through an OCPP handoff.
+
+        An Octopus smart tariff normally bills supplier-scheduled charging at
+        its off-peak rate even when the clock time is outside the cheap band.
+        Tariffs that know that rule override this; the default is ``None``,
+        meaning "use the ordinary import price".
+        """
         return None
 
     def calculate_import_cost(self, kWh, timestamp):

@@ -5,10 +5,17 @@ from werkzeug.serving import WSGIRequestHandler
 from werkzeug.middleware.proxy_fix import ProxyFix
 from evse_controller.utils.paths import ensure_data_dirs
 from evse_controller.utils.config import config
+from evse_controller.live_model_fit import live_model_fit
 import logging
 import threading
-from datetime import datetime
-from evse_controller.utils.logging_config import info, error, debug
+from datetime import date, datetime, timedelta
+from typing import Any, cast
+from evse_controller.utils.logging_config import info, error, debug, exception
+from evse_controller.web.form_values import (
+    form_float as _form_float,
+    form_int as _form_int,
+    parse_shelly_monitor as _parse_shelly_monitor,
+)
 
 # Ensure data directories exist before anything else
 ensure_data_dirs()
@@ -20,24 +27,87 @@ from evse_controller.smart_evse_controller import (
     scheduler,
     ScheduledEvent,
     get_system_state,
+    idle_ocpp_status,
+    idle_ocpp_active,
+    cancel_idle_ocpp as cancel_idle_ocpp_handoff,
+    control_loop_health,
     tariffManager
 )
+from evse_controller.execution_state import control_mode_change_blocked
 
 from evse_controller.event_bus import EventBus, EventType
 from evse_controller.web.daily_report_routes import (
     register_daily_report_routes,
     slot_label as _slot_label,
 )
+from evse_controller.web.load_profile_routes import (
+    register_load_profile_routes,
+)
+from evse_controller.web.local_weather_routes import (
+    register_local_weather_routes,
+)
+from evse_controller.web.ev_readiness_routes import (
+    register_ev_readiness_routes,
+)
+from evse_controller.web.forecast_skill_routes import (
+    register_forecast_skill_routes,
+)
+from evse_controller.web.plan_report_routes import (
+    register_plan_report_routes,
+)
+from evse_controller.web.value_report_routes import (
+    register_value_report_routes,
+)
+from evse_controller.web.component_report_routes import (
+    register_component_report_routes,
+)
+from evse_controller.web.export_report_routes import (
+    register_export_report_routes,
+)
+from evse_controller.web.data_quality_routes import (
+    register_data_quality_routes,
+)
+from evse_controller.web.backtest_routes import (
+    register_backtest_routes,
+)
+from evse_controller.web.policy_report_routes import (
+    register_policy_report_routes,
+)
+from evse_controller.web.battery_telemetry_routes import (
+    register_battery_telemetry_routes,
+)
+from evse_controller.web.discovery_routes import (
+    register_discovery_routes,
+)
+from evse_controller.web.setup_checklist import (
+    build_setup_checklist,
+    setup_is_incomplete,
+)
+from evse_controller.web.setup_routes import register_setup_routes
 from evse_controller.energy_sessions import (
+    BIDIRECTIONAL,
+    CONTROL_SESSION_KINDS,
     EV_AWAY,
     FREE_IMPORT,
     GRID_SUPPORT,
+    HOME_ONLY,
+    OCPP,
+    PAUSE,
     SLOTS_PER_DAY,
     SESSION_LABELS,
+    SOLAR_ONLY,
     EnergySession,
-    session_from_slots,
+    session_from_payload,
     session_store,
 )
+from evse_controller.ev_readiness import ev_readiness_store
+from evse_controller.price_tiers import PRESETS
+from evse_controller.planner.version import SOLVER_VERSION
+from evse_controller.build_info import current_build_info
+from evse_controller.tariffs.octopus.battery_efficiency import (
+    DASHBOARD_SOC_CAPACITY_KWH,
+)
+from evse_controller.poll_health import poll_health_payload
 
 VALID_COMMANDS = {
     'pause': 'Stop charging/discharging',
@@ -50,6 +120,7 @@ VALID_COMMANDS = {
     'flux': 'Switch to Octopus Flux tariff',
     'cosy': 'Switch to Cosy Octopus tariff',
     'unplug': 'Prepare for cable removal',
+    'reset': 'Manually restart the Wallbox',
     'freerun': 'Turn off OCPP mode if it is on, and enter FREERUN mode',
     'ocpp': 'Turn on OCPP mode in which a third party controls the Wallbox',
     'solar': 'Solar-only charging mode',
@@ -58,8 +129,8 @@ VALID_COMMANDS = {
 }
 
 
-def _today_slot_rates() -> list[dict]:
-    """The 48 half-hour slots with today's export rate, if it is known.
+def _slot_rates_for_day(day: date) -> list[dict]:
+    """The 48 half-hour slots with *day*'s export rate, if it is known.
 
     Rates come from whichever tariff is active.  ``None`` means the rate is
     unknown (no tariff, no fetch yet, or a different user), which the strip
@@ -67,8 +138,7 @@ def _today_slot_rates() -> list[dict]:
     """
     tariff = tariffManager.get_tariff()
     rates = getattr(tariff, "agile_rates", None) if tariff else None
-    today = datetime.now().date()
-    by_slot: dict[int, float] = {}
+    by_slot: dict[int, float | None] = {}
     for entry in rates or []:
         start = entry.get("start")
         if isinstance(start, str):
@@ -76,7 +146,7 @@ def _today_slot_rates() -> list[dict]:
                 start = datetime.fromisoformat(start)
             except ValueError:
                 continue
-        if start is None or start.date() != today:
+        if start is None or start.date() != day:
             continue
         slot = start.hour * 2 + (1 if start.minute >= 30 else 0)
         rate = entry.get("rate")
@@ -114,17 +184,23 @@ def _rate_colour(rate, all_rates) -> str:
 
 
 def _session_from_payload(data: dict, now: datetime | None = None) -> EnergySession:
-    """Validate an API payload into a snapped session.
+    """Compatibility wrapper for the session payload parser."""
+    return session_from_payload(data, now=now)
 
-    Slots are indices into today's 48 half-hours.  ``end_slot`` is exclusive,
-    so selecting the last slot of the day gives 48 and ends at midnight.
+
+def _parse_window_list(value):
+    """Parse the advanced comma-separated window field.
+
+    ``None`` means "not submitted", which leaves the preset in charge.  An
+    empty string means the user cleared the tier, so it has no windows.
     """
-    return session_from_slots(
-        data.get("kind"),
-        data.get("start_slot"),
-        data.get("end_slot"),
-        now=now,
-    )
+    if value is None:
+        return None
+    text = value.strip()
+    if not text:
+        return []
+    parts = text.replace(";", ",").replace("\n", ",").split(",")
+    return [part.strip() for part in parts if part.strip()]
 
 
 # Global variables to cache the latest measurements and OCPP state
@@ -148,7 +224,7 @@ class CustomWSGIRequestHandler(WSGIRequestHandler):
 
     def log_error(self, format, *args):
         """Keep error logging"""
-        error(f"Flask error: {format % args}", exc_info=True)
+        error(f"Flask error: {format % args}")
         
     def log_message(self, format, *args):
         """Catch any other logging"""
@@ -228,12 +304,20 @@ history_entry_model = api.model('HistoryEntry', {
             'channel1': fields.Float(description='Secondary channel 1 power'),
             'channel2': fields.Float(description='Secondary channel 2 power')
         }))
-    }))
+    })),
+    'min': fields.Raw(description='Per-channel minimum in this bucket'),
+    'max': fields.Raw(description='Per-channel maximum in this bucket'),
+    'counts': fields.Raw(description='Samples per channel in this bucket')
 })
 
 history_model = api.model('History', {
     'entries': fields.List(fields.Nested(history_entry_model)),
-    'channel_metadata': fields.Nested(channel_metadata_model)
+    'channel_metadata': fields.Nested(channel_metadata_model),
+    'window_s': fields.Float(description='Requested window in seconds'),
+    'resolution_s': fields.Float(description='Bucket size in seconds'),
+    'from': fields.Float(description='Start of the requested window'),
+    'to': fields.Float(description='End of the requested window'),
+    'last_sample': fields.Float(description='Timestamp of the newest raw sample')
 })
 
 # No legacy model needed
@@ -337,8 +421,16 @@ class StatusResource(Resource):
 class HistoryResource(Resource):
     @status_ns.marshal_with(history_model)
     def get(self):
-        """Retrieve historical data from the EVSE controller"""
-        return evseController.getHistory()
+        """Retrieve historical data from the EVSE controller.
+
+        Optional ``window`` is seconds (default 300 when ``since`` is used)
+        and ``since`` is a Unix timestamp for incremental polling.
+        """
+        window = request.args.get('window', type=int)
+        since = request.args.get('since', type=float)
+        if window is not None:
+            window = max(60, min(86400, window))
+        return evseController.getHistory(window_s=window, since=since)
 
 
 
@@ -395,18 +487,92 @@ def sessions_page():
     """Select supplier energy-session windows on a half-hour strip."""
     now = datetime.now()
     today = now.date()
+    tomorrow = today + timedelta(days=1)
+    requested_day = request.args.get("day")
+    if requested_day == "tomorrow":
+        selected_day = tomorrow
+    elif requested_day and requested_day != "today":
+        try:
+            selected_day = date.fromisoformat(requested_day)
+        except ValueError:
+            selected_day = today
+    else:
+        selected_day = today
+    if selected_day not in (today, tomorrow):
+        selected_day = today
     return render_template(
         'sessions.html',
-        slots=_today_slot_rates(),
+        slots=_slot_rates_for_day(selected_day),
         sessions=session_store.upcoming(now),
         labels=SESSION_LABELS,
+        selected_day=selected_day,
+        today=today,
+        tomorrow=tomorrow,
         free_kind=FREE_IMPORT,
         grid_kind=GRID_SUPPORT,
         away_kind=EV_AWAY,
-        free_slots=session_store.slots_for_kind(today, FREE_IMPORT),
-        grid_slots=session_store.slots_for_kind(today, GRID_SUPPORT),
-        away_slots=session_store.away_slots(today),
-        now_slot=now.hour * 2 + (1 if now.minute >= 30 else 0),
+        ev_miles_per_kwh=config.EV_MILES_PER_KWH,
+        ev_away_margin_percent=config.EV_AWAY_MARGIN_PERCENT,
+        soc_capacity_kwh=DASHBOARD_SOC_CAPACITY_KWH,
+        free_slots=session_store.slots_for_kind(selected_day, FREE_IMPORT),
+        grid_slots=session_store.slots_for_kind(
+            selected_day, GRID_SUPPORT
+        ),
+        away_slots=session_store.away_slots(selected_day),
+        control_slots=set().union(
+            *(
+                session_store.slots_for_kind(selected_day, kind)
+                for kind in CONTROL_SESSION_KINDS
+            )
+        ),
+        control_kinds=[
+            {
+                "kind": HOME_ONLY,
+                "title": "Home only",
+                "detail": (
+                    "Cover the house load from the battery, conservatively, "
+                    "with no planned export."
+                ),
+            },
+            {
+                "kind": BIDIRECTIONAL,
+                "title": "Bidirectional",
+                "detail": (
+                    "Allow load-following charge and discharge in both "
+                    "directions."
+                ),
+            },
+            {
+                "kind": SOLAR_ONLY,
+                "title": "Solar only",
+                "detail": (
+                    "Charge only from solar surplus; never import from the "
+                    "grid."
+                ),
+            },
+            {
+                "kind": PAUSE,
+                "title": "Pause",
+                "detail": (
+                    "Hold the Wallbox dormant for the window.  The tariff "
+                    "keeps observing and collecting data."
+                ),
+            },
+            {
+                "kind": OCPP,
+                "title": "OCPP handoff",
+                "detail": (
+                    "Hand the Wallbox to the supplier's OCPP schedule.  The "
+                    "tariff keeps observing and prices the import at "
+                    "off-peak."
+                ),
+            },
+        ],
+        now_slot=(
+            now.hour * 2 + (1 if now.minute >= 30 else 0)
+            if selected_day == today
+            else None
+        ),
         now=now,
     )
 
@@ -470,9 +636,27 @@ def config_page():
                 config.WALLBOX_USERNAME = request.form.get('wallbox[username]')
             if request.form.get('wallbox[password]'):  # Only update if provided
                 config.WALLBOX_PASSWORD = request.form.get('wallbox[password]')
-            if request.form.get('wallbox[serial]'):
-                config.WALLBOX_SERIAL = int(request.form.get('wallbox[serial]'))
+            serial = request.form.get('wallbox[serial]')
+            if serial:
+                config.WALLBOX_SERIAL = int(serial)
+            if 'wallbox[address][hostname]' in request.form:
+                config.WALLBOX_HOSTNAME = request.form.get(
+                    'wallbox[address][hostname]', ''
+                )
+            if 'wallbox[address][identity]' in request.form:
+                config.WALLBOX_IDENTITY = request.form.get(
+                    'wallbox[address][identity]', ''
+                )
+            if 'wallbox[address][prefer_ip]' in request.form:
+                config.WALLBOX_PREFER_IP = (
+                    request.form.get('wallbox[address][prefer_ip]') == 'on'
+                )
             
+            # Explicit escape hatch for a capability register known to be wrong.
+            config.WALLBOX_LIMIT_OVERRIDE = (
+                request.form.get('wallbox[limit_override]') == 'on'
+            )
+
             # Update Wallbox current limits
             max_charge_current = request.form.get('wallbox[max_charge_current]')
             if max_charge_current:
@@ -507,18 +691,168 @@ def config_page():
                 else:
                     raise ValueError("Minimum discharging current must be between 3 and 32A")
 
+            nominal_voltage = request.form.get('wallbox[nominal_voltage]')
+            if nominal_voltage:
+                voltage = int(nominal_voltage)
+                if 200 <= voltage <= 260:
+                    config.WALLBOX_NOMINAL_VOLTAGE = voltage
+                else:
+                    raise ValueError(
+                        "Nominal grid voltage must be between 200 and 260V"
+                    )
+
+            # EV consumption estimate for EV Away windows.
+            miles_per_kwh = request.form.get('ev[miles_per_kwh]')
+            if miles_per_kwh is not None and miles_per_kwh.strip():
+                value = float(miles_per_kwh)
+                if not 0.1 <= value <= 20:
+                    raise ValueError(
+                        "EV consumption must be between 0.1 and 20 mi/kWh"
+                    )
+                config.EV_MILES_PER_KWH = value
+            away_margin = request.form.get('ev[away_margin_percent]')
+            if away_margin is not None and away_margin.strip():
+                value = float(away_margin)
+                if not 0 <= value <= 100:
+                    raise ValueError(
+                        "EV Away safety margin must be between 0 and 100%"
+                    )
+                config.EV_AWAY_MARGIN_PERCENT = value
+
             # Update Shelly settings
             config.SHELLY_PRIMARY_URL = request.form.get('shelly[primary_url]')
             config.SHELLY_SECONDARY_URL = request.form.get('shelly[secondary_url]')
+            for slot, label in (
+                ("primary", "Shelly 1"),
+                ("secondary", "Shelly 2"),
+            ):
+                hostname_key = f"shelly[{slot}_address][hostname]"
+                identity_key = f"shelly[{slot}_address][identity]"
+                prefer_key = f"shelly[{slot}_address][prefer_ip]"
+                if hostname_key in request.form:
+                    setattr(
+                        config,
+                        f"SHELLY_{slot.upper()}_HOSTNAME",
+                        request.form.get(hostname_key, ""),
+                    )
+                if identity_key in request.form:
+                    setattr(
+                        config,
+                        f"SHELLY_{slot.upper()}_IDENTITY",
+                        request.form.get(identity_key, ""),
+                    )
+                if prefer_key in request.form:
+                    setattr(
+                        config,
+                        f"SHELLY_{slot.upper()}_PREFER_IP",
+                        request.form.get(prefer_key) == "on",
+                    )
 
-            # Update Grid monitoring settings
-            config.SHELLY_GRID_DEVICE = request.form.get('shelly[grid][device]')
-            config.SHELLY_GRID_CHANNEL = int(request.form.get('shelly[grid][channel]'))
+            # Device assignments.  The form uses one combined
+            # "device:channel" value per role; the old separate fields are
+            # accepted for compatibility.
+            grid_monitor = request.form.get('shelly[grid][monitor]')
+            if grid_monitor is not None:
+                (
+                    config.SHELLY_GRID_DEVICE,
+                    config.SHELLY_GRID_CHANNEL,
+                ) = _parse_shelly_monitor(grid_monitor)
+            else:
+                config.SHELLY_GRID_DEVICE = request.form.get(
+                    'shelly[grid][device]'
+                )
+                config.SHELLY_GRID_CHANNEL = _form_int(
+                    request.form.get('shelly[grid][channel]'),
+                    config.SHELLY_GRID_CHANNEL,
+                )
 
-            # Update EVSE monitoring settings
-            config.SHELLY_EVSE_DEVICE = request.form.get('shelly[evse][device]') or ""
-            evse_channel = request.form.get('shelly[evse][channel]')
-            config.SHELLY_EVSE_CHANNEL = int(evse_channel) if evse_channel else None
+            evse_monitor = request.form.get('shelly[evse][monitor]')
+            if evse_monitor is not None:
+                (
+                    config.SHELLY_EVSE_DEVICE,
+                    config.SHELLY_EVSE_CHANNEL,
+                ) = _parse_shelly_monitor(evse_monitor)
+            else:
+                config.SHELLY_EVSE_DEVICE = (
+                    request.form.get('shelly[evse][device]') or ""
+                )
+                evse_channel = request.form.get('shelly[evse][channel]')
+                config.SHELLY_EVSE_CHANNEL = (
+                    int(evse_channel) if evse_channel else None
+                )
+
+            config.SOLAR_AVAILABLE = (
+                request.form.get('shelly[solar][available]') == 'on'
+            )
+            solar_monitor = request.form.get('shelly[solar][monitor]')
+            if solar_monitor is not None:
+                (
+                    config.SOLAR_MONITOR_DEVICE,
+                    config.SOLAR_MONITOR_CHANNEL,
+                ) = _parse_shelly_monitor(solar_monitor)
+            if not config.SOLAR_AVAILABLE:
+                config.SOLAR_MONITOR_DEVICE = ""
+                config.SOLAR_MONITOR_CHANNEL = None
+
+            config.HEATPUMP_AVAILABLE = (
+                request.form.get('shelly[heatpump][available]') == 'on'
+            )
+            heatpump_monitor = request.form.get(
+                'shelly[heatpump][monitor]'
+            )
+            if heatpump_monitor is not None:
+                (
+                    config.HEATPUMP_MONITOR_DEVICE,
+                    config.HEATPUMP_MONITOR_CHANNEL,
+                ) = _parse_shelly_monitor(heatpump_monitor)
+            if not config.HEATPUMP_AVAILABLE:
+                config.HEATPUMP_MONITOR_DEVICE = ""
+                config.HEATPUMP_MONITOR_CHANNEL = None
+
+            # One Shelly channel can only be assigned to one role.
+            assignments = [
+                (
+                    "Grid",
+                    config.SHELLY_GRID_DEVICE,
+                    config.SHELLY_GRID_CHANNEL,
+                ),
+                (
+                    "EVSE",
+                    config.SHELLY_EVSE_DEVICE,
+                    config.SHELLY_EVSE_CHANNEL,
+                ),
+                (
+                    "Solar",
+                    config.SOLAR_MONITOR_DEVICE,
+                    config.SOLAR_MONITOR_CHANNEL,
+                ),
+                (
+                    "Heat pump",
+                    config.HEATPUMP_MONITOR_DEVICE,
+                    config.HEATPUMP_MONITOR_CHANNEL,
+                ),
+            ]
+            used = {}
+            for label, device, channel in assignments:
+                if not device or channel not in (1, 2):
+                    continue
+                key = (device, channel)
+                if key in used:
+                    shelly_name = (
+                        "Shelly 1" if device == "primary" else "Shelly 2"
+                    )
+                    raise ValueError(
+                        f"{label} and {used[key]} both use "
+                        f"{shelly_name} Channel {channel}"
+                    )
+                used[key] = label
+            if any(
+                device == "secondary"
+                for _, device, _ in assignments
+            ) and not config.SHELLY_SECONDARY_URL:
+                raise ValueError(
+                    "Shelly 2 is selected but no Shelly 2 URL is configured"
+                )
 
             # Update InfluxDB settings
             config.INFLUXDB_ENABLED = bool(request.form.get('influxdb[enabled]'))
@@ -530,103 +864,213 @@ def config_page():
 
             # Update MQTT settings
             config.MQTT_BROKER = request.form.get('mqtt[broker]', '')
-            config.MQTT_PORT = int(request.form.get('mqtt[port]', 1883))
+            config.MQTT_PORT = _form_int(
+                request.form.get('mqtt[port]'), config.MQTT_PORT
+            )
             config.MQTT_USER = request.form.get('mqtt[username]', '')
             config.MQTT_PASS = request.form.get('mqtt[password]', '')
             config.MQTT_CLIENT_ID = request.form.get('mqtt[client_id]', 'wbquasar')
             config.MQTT_TLS_ENABLED = request.form.get('mqtt[tls_enabled]') == "true"
 
-            # Update charging settings
-            config.MAX_CHARGE_PERCENT = int(request.form.get('charging[max_charge_percent]', 90))
-            config.SOLAR_PERIOD_MAX_CHARGE = int(request.form.get('charging[solar_period_max_charge]', 80))
-            config.STARTUP_STATE = request.form.get('charging[startup_state]', 'FREERUN')
+            # Update charging settings.  Set the absolute floor before the
+            # ceiling so the operational bands clamp in the right order.
+            config.MIN_DISCHARGE_PERCENT = _form_int(
+                request.form.get('charging[min_discharge_percent]'),
+                config.MIN_DISCHARGE_PERCENT,
+            )
+            config.MAX_CHARGE_PERCENT = _form_int(
+                request.form.get('charging[max_charge_percent]'),
+                config.MAX_CHARGE_PERCENT,
+            )
+            config.SOLAR_PERIOD_MAX_CHARGE = _form_int(
+                request.form.get('charging[solar_period_max_charge]'),
+                config.SOLAR_PERIOD_MAX_CHARGE,
+            )
+            startup_mode = request.form.get('charging[startup_mode]')
+            if startup_mode is None:
+                legacy_state = request.form.get(
+                    'charging[startup_state]', 'FREERUN'
+                )
+                startup_mode = (
+                    'FREERUN'
+                    if str(legacy_state).upper() == 'FREERUN'
+                    else 'SMART'
+                )
+            config.STARTUP_MODE = startup_mode
 
             # Update logging settings
             config.FILE_LOGGING = request.form.get('logging[file_level]', 'INFO')
             config.CONSOLE_LOGGING = request.form.get('logging[console_level]', 'WARNING')
 
             # Update simulator settings
-            config.SIMULATOR_BATTERY_CAPACITY_KWH = float(request.form.get('simulator[battery_capacity]', 50))
-            config.SIMULATOR_SPEED = int(request.form.get('simulator[speed]', 60))
+            config.SIMULATOR_BATTERY_CAPACITY_KWH = _form_float(
+                request.form.get('simulator[battery_capacity]'),
+                config.SIMULATOR_BATTERY_CAPACITY_KWH,
+            )
+            config.SIMULATOR_SPEED = _form_int(
+                request.form.get('simulator[speed]'), config.SIMULATOR_SPEED
+            )
 
             # Update Intelligent Octopus Go tariff parameters
-            config.IOCTGO_BATTERY_CAPACITY_KWH = float(request.form.get('tariffs.ioctgo[battery_capacity_kwh]', 59))
-            config.IOCTGO_TARGET_SOC_AT_CHEAP_START = int(request.form.get('tariffs.ioctgo[target_soc_at_cheap_start]', 54))
-            config.IOCTGO_BULK_DISCHARGE_START_TIME = request.form.get('tariffs.ioctgo[bulk_discharge_start_time]', '16:00')
-            config.IOCTGO_BULK_DISCHARGE_END_TIME = request.form.get('tariffs.ioctgo[bulk_discharge_end_time]', '19:00')
-            config.IOCTGO_TARGET_SOC_AT_BULK_DISCHARGE_END = int(request.form.get('tariffs.ioctgo[target_soc_at_bulk_discharge_end]', 60))
-            config.IOCTGO_MIN_DISCHARGE_CURRENT = float(request.form.get('tariffs.ioctgo[min_discharge_current]', 3))
-            config.IOCTGO_SOC_THRESHOLD_FOR_STRATEGY = int(request.form.get('tariffs.ioctgo[soc_threshold_for_strategy]', 50))
-            config.IOCTGO_GRID_IMPORT_THRESHOLD_HIGH_SOC = int(request.form.get('tariffs.ioctgo[grid_import_threshold_high_soc]', 0))
-            config.IOCTGO_GRID_IMPORT_THRESHOLD_LOW_SOC = int(request.form.get('tariffs.ioctgo[grid_import_threshold_low_soc]', 720))
-            config.IOCTGO_ENABLE_BULK_DISCHARGE = bool(request.form.get('tariffs.ioctgo[enable_bulk_discharge]'))
-            config.IOCTGO_SMART_OCPP_OPERATION = bool(request.form.get('tariffs.ioctgo[smart_ocpp_operation]'))
-            config.IOCTGO_OCPP_ENABLE_SOC_THRESHOLD = int(request.form.get('tariffs.ioctgo[ocpp_enable_soc_threshold]', 30))
-            config.IOCTGO_OCPP_DISABLE_SOC_THRESHOLD = int(request.form.get('tariffs.ioctgo[ocpp_disable_soc_threshold]', 95))
-            config.IOCTGO_OCPP_ENABLE_TIME = request.form.get('tariffs.ioctgo[ocpp_enable_time]', '23:30')
-            config.IOCTGO_OCPP_DISABLE_TIME = request.form.get('tariffs.ioctgo[ocpp_disable_time]', '11:00')
+            config.IOCTGO_BATTERY_CAPACITY_KWH = _form_float(
+                request.form.get('tariffs.ioctgo[battery_capacity_kwh]'),
+                config.IOCTGO_BATTERY_CAPACITY_KWH,
+            )
 
             # Update Octopus Agile Outgoing settings
             max_export_power = request.form.get('tariffs.ioctgo[max_export_power_kw]')
             if max_export_power is not None:
-                config.MAX_EXPORT_POWER_KW = float(max_export_power)
+                config.MAX_EXPORT_POWER_KW = _form_float(
+                    max_export_power, config.MAX_EXPORT_POWER_KW
+                )
                 logging.info(f"DEBUG: Set MAX_EXPORT_POWER_KW to {config.MAX_EXPORT_POWER_KW}")
             config.OCTOPUS_REGION = request.form.get('octopus[region]', 'K')
+            agile_import_product = request.form.get(
+                'octopus[agile_import_product]'
+            )
+            if agile_import_product:
+                config.OCTOPUS_AGILE_IMPORT_PRODUCT = (
+                    agile_import_product.strip()
+                )
 
             # Update Agile Outgoing export planning parameters
             export_slot_loss = request.form.get('tariffs.ioctgo[export_slot_soc_loss_percent]')
             if export_slot_loss is not None:
-                config.IOCTGO_EXPORT_SLOT_SOC_LOSS_PERCENT = float(export_slot_loss)
+                config.IOCTGO_EXPORT_SLOT_SOC_LOSS_PERCENT = _form_float(
+                    export_slot_loss,
+                    config.IOCTGO_EXPORT_SLOT_SOC_LOSS_PERCENT,
+                )
             non_export_slot_loss = request.form.get('tariffs.ioctgo[non_export_slot_soc_loss_percent]')
             if non_export_slot_loss is not None:
-                config.IOCTGO_NON_EXPORT_SLOT_SOC_LOSS_PERCENT = float(non_export_slot_loss)
+                config.IOCTGO_NON_EXPORT_SLOT_SOC_LOSS_PERCENT = _form_float(
+                    non_export_slot_loss,
+                    config.IOCTGO_NON_EXPORT_SLOT_SOC_LOSS_PERCENT,
+                )
             full_charge_gain = request.form.get('tariffs.ioctgo[full_charge_slot_soc_gain_percent]')
             if full_charge_gain is not None:
-                config.IOCTGO_FULL_CHARGE_SLOT_SOC_GAIN_PERCENT = float(full_charge_gain)
+                config.IOCTGO_FULL_CHARGE_SLOT_SOC_GAIN_PERCENT = _form_float(
+                    full_charge_gain,
+                    config.IOCTGO_FULL_CHARGE_SLOT_SOC_GAIN_PERCENT,
+                )
             min_profit_margin = request.form.get('tariffs.ioctgo[min_profit_margin_p_per_kwh]')
             if min_profit_margin is not None:
-                config.IOCTGO_MIN_PROFIT_MARGIN_P_PER_KWH = float(min_profit_margin)
-
-            # Hard protection floor for discharge and export
-            absolute_min_soc = request.form.get(
-                'tariffs.ioctgo[absolute_min_soc_percent]'
-            )
-            if absolute_min_soc is not None:
-                config.IOCTGO_ABSOLUTE_MIN_SOC_PERCENT = int(
-                    absolute_min_soc
+                config.IOCTGO_MIN_PROFIT_MARGIN_P_PER_KWH = _form_float(
+                    min_profit_margin,
+                    config.IOCTGO_MIN_PROFIT_MARGIN_P_PER_KWH,
                 )
 
-            # Three economic SoC limits.  Accept the old form field names too
-            # so a stale browser tab cannot silently discard the setting.
-            bulk_soc = request.form.get(
-                'tariffs.ioctgo[bulk_discharge_soc_lower_limit]'
-            )
-            if bulk_soc is not None:
-                config.BULK_DISCHARGE_SOC_LOWER_LIMIT = int(bulk_soc)
-
-            aggressive_soc = request.form.get(
-                'tariffs.ioctgo[aggressive_soc_lower_limit]'
-            )
-            if aggressive_soc is None:
-                aggressive_soc = request.form.get(
-                    'tariffs.ioctgo[min_agile_discharge_soc]'
+            # Three explicit SoC floors, applied low to high so the setters
+            # clamp the effective order to hard <= buffer <= bulk.  Accept the
+            # old form field names too so a stale browser tab cannot silently
+            # discard the setting.
+            if 'charging[min_discharge_percent]' not in request.form:
+                # Compatibility for an old tab that still submits the
+                # tariffs.ioctgo key.  The new key always wins when present.
+                hard_soc = _form_int(
+                    request.form.get('tariffs.ioctgo[hard_floor_soc]'),
+                    None,
                 )
-            if aggressive_soc is not None:
-                config.AGGRESSIVE_SOC_LOWER_LIMIT = int(aggressive_soc)
-
-            conservative_soc = request.form.get(
-                'tariffs.ioctgo[conservative_soc_lower_limit]'
-            )
-            if conservative_soc is None:
-                margin = request.form.get(
-                    'tariffs.ioctgo[house_load_margin_percent]'
-                )
-                if margin is not None:
-                    conservative_soc = (
-                        config.AGGRESSIVE_SOC_LOWER_LIMIT - int(margin)
+                if hard_soc is None:
+                    hard_soc = _form_int(
+                        request.form.get(
+                            'tariffs.ioctgo[absolute_min_soc_percent]'
+                        ),
+                        None,
                     )
-            if conservative_soc is not None:
-                config.CONSERVATIVE_SOC_LOWER_LIMIT = int(conservative_soc)
+                if hard_soc is not None:
+                    config.MIN_DISCHARGE_PERCENT = hard_soc
+
+            buffer_soc = _form_int(
+                request.form.get('tariffs.ioctgo[buffer_floor_soc]'),
+                None,
+            )
+            if buffer_soc is None:
+                buffer_soc = _form_int(
+                    request.form.get(
+                        'tariffs.ioctgo[conservative_soc_lower_limit]'
+                    ),
+                    None,
+                )
+            if buffer_soc is not None:
+                config.BUFFER_FLOOR_SOC = buffer_soc
+
+            bulk_soc = _form_int(
+                request.form.get('tariffs.ioctgo[bulk_floor_soc]'),
+                None,
+            )
+            if bulk_soc is None:
+                bulk_soc = _form_int(
+                    request.form.get(
+                        'tariffs.ioctgo[aggressive_soc_lower_limit]'
+                    ),
+                    None,
+                )
+            if bulk_soc is None:
+                bulk_soc = _form_int(
+                    request.form.get(
+                        'tariffs.ioctgo[min_agile_discharge_soc]'
+                    ),
+                    None,
+                )
+            if bulk_soc is not None:
+                config.BULK_FLOOR_SOC = bulk_soc
+
+            bulk_ceiling = _form_int(
+                request.form.get('tariffs.ioctgo[bulk_ceiling_soc]'),
+                None,
+            )
+            if bulk_ceiling is not None:
+                config.BULK_CEILING_SOC = bulk_ceiling
+
+            buffer_ceiling = _form_int(
+                request.form.get('tariffs.ioctgo[buffer_ceiling_soc]'),
+                None,
+            )
+            if buffer_ceiling is not None:
+                config.BUFFER_CEILING_SOC = buffer_ceiling
+
+            # Soft goldilocks band (DP-only, off by default).
+            if 'planner.soft_soc[enabled]' in request.form or request.form.get(
+                'planner.soft_soc[floor_percent]'
+            ) is not None:
+                config.SOFT_SOC_ENABLED = (
+                    request.form.get('planner.soft_soc[enabled]') == 'on'
+                )
+                config.SOFT_SOC_FLOOR_PERCENT = _form_int(
+                    request.form.get('planner.soft_soc[floor_percent]'),
+                    config.SOFT_SOC_FLOOR_PERCENT,
+                )
+                config.SOFT_SOC_CEILING_PERCENT = _form_int(
+                    request.form.get('planner.soft_soc[ceiling_percent]'),
+                    config.SOFT_SOC_CEILING_PERCENT,
+                )
+                low = request.form.get(
+                    'planner.soft_soc[low_penalty_p_per_percent_per_slot]'
+                )
+                if low is not None:
+                    config.SOFT_SOC_LOW_PENALTY_P_PER_PERCENT_PER_SLOT = (
+                        _form_float(
+                            low,
+                            config.SOFT_SOC_LOW_PENALTY_P_PER_PERCENT_PER_SLOT,
+                        )
+                    )
+                high = request.form.get(
+                    'planner.soft_soc[high_penalty_p_per_percent_per_slot]'
+                )
+                if high is not None:
+                    config.SOFT_SOC_HIGH_PENALTY_P_PER_PERCENT_PER_SLOT = (
+                        _form_float(
+                            high,
+                            config.SOFT_SOC_HIGH_PENALTY_P_PER_PERCENT_PER_SLOT,
+                        )
+                    )
+                cap = request.form.get(
+                    'planner.soft_soc[max_penalty_p_per_slot]'
+                )
+                if cap is not None:
+                    config.SOFT_SOC_MAX_PENALTY_P_PER_SLOT = _form_float(
+                        cap, config.SOFT_SOC_MAX_PENALTY_P_PER_SLOT
+                    )
 
             # Handle channel configuration for both devices
             devices = ['primary']
@@ -638,36 +1082,341 @@ def config_page():
                 for device in devices:
                     in_use = request.form.get(f'shelly[channels][{device}][{channel_key}][in_use]') == 'on'
                     config.set_channel_in_use(device, channel, in_use)
-                    
-                    if in_use:
-                        name = request.form.get(f'shelly[channels][{device}][{channel_key}][name]')
-                        abbr = request.form.get(f'shelly[channels][{device}][{channel_key}][abbreviation]')
-                        config.set_channel_name(device, channel, name)
-                        config.set_channel_abbreviation(device, channel, abbr)
 
-            # Get tariff prices
-            import_high = request.form.get('import[high]')
-            if import_high is not None:
-                config.IMPORT_HIGH = float(import_high)
-            import_mid = request.form.get('import[mid]')
-            if import_mid is not None:
-                config.IMPORT_MID = float(import_mid)
-            import_low = request.form.get('import[low]')
-            if import_low is not None:
-                config.IMPORT_LOW = float(import_low)
+                    # Names are independent of the in-use flag: a spare
+                    # channel can still be labelled, and an unused channel
+                    # must not lose its label on the next save.
+                    name_key = (
+                        f'shelly[channels][{device}][{channel_key}][name]'
+                    )
+                    abbr_key = (
+                        f'shelly[channels][{device}][{channel_key}]'
+                        '[abbreviation]'
+                    )
+                    if name_key in request.form:
+                        config.set_channel_name(
+                            device,
+                            channel,
+                            request.form.get(name_key) or "",
+                        )
+                    if abbr_key in request.form:
+                        config.set_channel_abbreviation(
+                            device,
+                            channel,
+                            request.form.get(abbr_key) or "",
+                        )
 
-            export_high = request.form.get('export[high]')
-            if export_high is not None:
-                config.EXPORT_HIGH = float(export_high)
-            export_mid = request.form.get('export[mid]')
-            if export_mid is not None:
-                config.EXPORT_MID = float(export_mid)
-            export_low = request.form.get('export[low]')
-            if export_low is not None:
-                config.EXPORT_LOW = float(export_low)
+            # Three-tier prices.  The preset supplies the windows; the form
+            # normally edits only these six prices.  The old import/export
+            # fields are still accepted from a stale tab so a save cannot
+            # silently discard the live rates.
+            preset = request.form.get('tariffs[preset]') or config.TARIFF_PRESET
+            export_source = request.form.get('tariffs[export_source]')
+            if export_source is None:
+                export_source = config.EXPORT_SOURCE
+
+            legacy_import = {
+                'high': request.form.get('import[high]'),
+                'mid': request.form.get('import[mid]'),
+                'low': request.form.get('import[low]'),
+            }
+            legacy_export = {
+                'high': request.form.get('export[high]'),
+                'mid': request.form.get('export[mid]'),
+                'low': request.form.get('export[low]'),
+            }
+            if 'prices[import][standard]' in request.form:
+                import_prices = {
+                    'standard': _form_float(
+                        request.form.get('prices[import][standard]'),
+                        config.IMPORT_STANDARD_P,
+                    ),
+                    'cheap': _form_float(
+                        request.form.get('prices[import][cheap]'),
+                        config.IMPORT_CHEAP_P,
+                    ),
+                    'peak': _form_float(
+                        request.form.get('prices[import][peak]'),
+                        config.IMPORT_PEAK_P,
+                    ),
+                }
+            elif any(value is not None for value in legacy_import.values()):
+                import_prices = {
+                    'standard': _form_float(
+                        legacy_import['mid'], config.IMPORT_STANDARD_P
+                    ),
+                    'cheap': _form_float(
+                        legacy_import['low'], config.IMPORT_CHEAP_P
+                    ),
+                    'peak': _form_float(
+                        legacy_import['high'], config.IMPORT_PEAK_P
+                    ),
+                }
+            else:
+                import_prices = {
+                    'standard': config.IMPORT_STANDARD_P,
+                    'cheap': config.IMPORT_CHEAP_P,
+                    'peak': config.IMPORT_PEAK_P,
+                }
+
+            if 'prices[export][standard]' in request.form:
+                export_prices = {
+                    'standard': _form_float(
+                        request.form.get('prices[export][standard]'),
+                        config.EXPORT_STANDARD_P,
+                    ),
+                    'cheap': _form_float(
+                        request.form.get('prices[export][cheap]'),
+                        config.EXPORT_CHEAP_P,
+                    ),
+                    'peak': _form_float(
+                        request.form.get('prices[export][peak]'),
+                        config.EXPORT_PEAK_P,
+                    ),
+                }
+            elif any(value is not None for value in legacy_export.values()):
+                export_prices = {
+                    'standard': _form_float(
+                        legacy_export['mid'], config.EXPORT_STANDARD_P
+                    ),
+                    'cheap': _form_float(
+                        legacy_export['low'], config.EXPORT_CHEAP_P
+                    ),
+                    'peak': _form_float(
+                        legacy_export['high'], config.EXPORT_PEAK_P
+                    ),
+                }
+            else:
+                export_prices = {
+                    'standard': config.EXPORT_STANDARD_P,
+                    'cheap': config.EXPORT_CHEAP_P,
+                    'peak': config.EXPORT_PEAK_P,
+                }
+
+            import_windows = {
+                'cheap': _parse_window_list(
+                    request.form.get('prices[import][cheap_windows]')
+                )
+                if 'prices[import][cheap_windows]' in request.form
+                else config.IMPORT_CHEAP_WINDOWS,
+                'peak': _parse_window_list(
+                    request.form.get('prices[import][peak_windows]')
+                )
+                if 'prices[import][peak_windows]' in request.form
+                else config.IMPORT_PEAK_WINDOWS,
+            }
+            export_windows = {
+                'cheap': _parse_window_list(
+                    request.form.get('prices[export][cheap_windows]')
+                )
+                if 'prices[export][cheap_windows]' in request.form
+                else config.EXPORT_CHEAP_WINDOWS,
+                'peak': _parse_window_list(
+                    request.form.get('prices[export][peak_windows]')
+                )
+                if 'prices[export][peak_windows]' in request.form
+                else config.EXPORT_PEAK_WINDOWS,
+            }
+
+            # Validate before mutating the running configuration.
+            from evse_controller.price_tiers import build_price_table
+
+            build_price_table(
+                preset,
+                import_prices,
+                export_prices,
+                import_windows=import_windows,
+                export_windows=export_windows,
+                export_source=export_source,
+            )
+
+            config.TARIFF_PRESET = preset
+            config.EXPORT_SOURCE = export_source or None
+            config.IMPORT_STANDARD_P = import_prices['standard']
+            config.IMPORT_CHEAP_P = import_prices['cheap']
+            config.IMPORT_PEAK_P = import_prices['peak']
+            config.EXPORT_STANDARD_P = export_prices['standard']
+            config.EXPORT_CHEAP_P = export_prices['cheap']
+            config.EXPORT_PEAK_P = export_prices['peak']
+            config.set_price_windows('import', 'cheap', import_windows['cheap'])
+            config.set_price_windows('import', 'peak', import_windows['peak'])
+            config.set_price_windows('export', 'cheap', export_windows['cheap'])
+            config.set_price_windows('export', 'peak', export_windows['peak'])
+
+            # Keep the legacy fields in step for anything still reading them.
+            for key, value in legacy_import.items():
+                if value is not None:
+                    setattr(config, f'IMPORT_{key.upper()}', float(value))
+            for key, value in legacy_export.items():
+                if value is not None:
+                    setattr(config, f'EXPORT_{key.upper()}', float(value))
+
+            # Automatic supplier OCPP handoff.
+            config.OCPP_AUTO_ENABLED = (
+                request.form.get('ocpp[auto_enabled]') == 'on'
+            )
+            config.OCPP_IDLE_ENABLED = (
+                request.form.get('ocpp[idle_enabled]') == 'on'
+            )
+            config.OCPP_AUTO_RANDOMISE = (
+                request.form.get('ocpp[auto_randomise]') == 'on'
+            )
+            frequency = request.form.get('ocpp[frequency_days]')
+            if frequency is not None:
+                config.OCPP_AUTO_FREQUENCY_DAYS = _form_int(
+                    frequency, config.OCPP_AUTO_FREQUENCY_DAYS
+                )
+            duration = request.form.get('ocpp[duration_slots]')
+            if duration is not None:
+                config.OCPP_AUTO_DURATION_SLOTS = _form_int(
+                    duration, config.OCPP_AUTO_DURATION_SLOTS
+                )
+            window_start = request.form.get('ocpp[window_start]')
+            if window_start is not None:
+                config.OCPP_AUTO_WINDOW_START = window_start
+            window_end = request.form.get('ocpp[window_end]')
+            if window_end is not None:
+                config.OCPP_AUTO_WINDOW_END = window_end
+
+            from evse_controller.ocpp_auto import (
+                effective_frequency_days,
+            )
+            from evse_controller.price_tiers import parse_clock
+
+            if not (1 <= config.OCPP_AUTO_DURATION_SLOTS <= 12):
+                raise ValueError(
+                    "Automatic OCPP duration must be between 1 and 12 slots"
+                )
+            window_start_min = parse_clock(config.OCPP_AUTO_WINDOW_START)
+            window_end_min = parse_clock(config.OCPP_AUTO_WINDOW_END)
+            if window_start_min == window_end_min:
+                raise ValueError(
+                    "Automatic OCPP window start and end must differ"
+                )
+            window_minutes = (window_end_min - window_start_min) % 1440
+            if window_minutes < 30 * config.OCPP_AUTO_DURATION_SLOTS:
+                raise ValueError(
+                    "Automatic OCPP window is shorter than the selected "
+                    "handoff duration"
+                )
+            # Clamp here as well as in the scheduler so the saved value shows
+            # the real interval rather than a number the scheduler ignores.
+            config.OCPP_AUTO_FREQUENCY_DAYS = effective_frequency_days(
+                config.OCPP_AUTO_FREQUENCY_DAYS
+            )
+
+            # Dashboard command-button style.
+            button_style = request.form.get('ui[use_icon_buttons]')
+            if button_style is not None:
+                config.UI_USE_ICON_BUTTONS = button_style != 'text'
+
+            # Learning mode.  Preview keeps the heuristic in control; the
+            # control_* modes hand the actuator to the DP.
+            learning_mode = request.form.get('learning[mode]')
+            if learning_mode is not None:
+                learning_mode = learning_mode.strip().lower()
+                if learning_mode not in (
+                    'off', 'preview', 'control_hist', 'control_comp'
+                ):
+                    raise ValueError(
+                        "Learning mode must be 'off', 'preview', "
+                        "'control_hist' or 'control_comp'"
+                    )
+                tariff = tariffManager.get_tariff()
+                current_mode = getattr(
+                    tariff, "learning_mode", config.LEARNING_MODE
+                )
+                if control_mode_change_blocked(
+                    learning_mode,
+                    current_mode,
+                    idle_ocpp_active=idle_ocpp_active(),
+                ):
+                    flash(
+                        'Control mode was not changed: cancel the idle '
+                        'OCPP handoff first.',
+                        'error',
+                    )
+                else:
+                    config.LEARNING_MODE = learning_mode
+                    setter = getattr(tariff, 'set_learning_mode', None)
+                    if callable(setter):
+                        setter(learning_mode)
+
+            hybrid_discharge = request.form.get(
+                'learning[hybrid_discharge]'
+            )
+            if hybrid_discharge is not None:
+                hybrid_discharge = hybrid_discharge.strip().lower()
+                if hybrid_discharge not in ('off', 'aggressive'):
+                    raise ValueError(
+                        "Hybrid discharge must be 'off' or 'aggressive'"
+                    )
+                tariff = tariffManager.get_tariff()
+                current_hybrid = getattr(
+                    tariff,
+                    "hybrid_discharge_mode",
+                    config.LEARNING_HYBRID_DISCHARGE,
+                )
+                if control_mode_change_blocked(
+                    hybrid_discharge,
+                    current_hybrid,
+                    idle_ocpp_active=idle_ocpp_active(),
+                ):
+                    flash(
+                        'Hybrid discharge was not changed: cancel the idle '
+                        'OCPP handoff first.',
+                        'error',
+                    )
+                else:
+                    config.LEARNING_HYBRID_DISCHARGE = hybrid_discharge
+                    setter = getattr(
+                        tariff, 'set_hybrid_discharge_mode', None
+                    )
+                    if callable(setter):
+                        setter(hybrid_discharge)
+
+            # Optional weather geometry.  Blank values clear the setting.
+            for field, attribute in (
+                ("latitude", "WEATHER_LATITUDE"),
+                ("longitude", "WEATHER_LONGITUDE"),
+                ("panel_azimuth", "WEATHER_PANEL_AZIMUTH"),
+                ("panel_tilt", "WEATHER_PANEL_TILT"),
+                ("array_kwp", "WEATHER_ARRAY_KWP"),
+                ("inverter_limit_kw", "WEATHER_INVERTER_LIMIT_KW"),
+            ):
+                key = f"weather[{field}]"
+                if key in request.form:
+                    setattr(config, attribute, request.form.get(key))
+
+            # Automatic live component-model fit.
+            config.LIVE_MODEL_AUTO_ENABLED = (
+                request.form.get("live_model[auto_enabled]") == "true"
+            )
+            for field, attribute in (
+                ("fit_hour", "LIVE_MODEL_FIT_HOUR"),
+                ("min_days", "LIVE_MODEL_MIN_DAYS"),
+                ("history_days", "LIVE_MODEL_HISTORY_DAYS"),
+            ):
+                key = f"live_model[{field}]"
+                if key in request.form:
+                    setattr(config, attribute, request.form.get(key))
+
+            # Optional local weather observations for evaluation and fitting.
+            config.LOCAL_WEATHER_ENABLED = (
+                request.form.get('local_weather[enabled]') == 'on'
+            )
+            config.LOCAL_WEATHER_INGEST_TOKEN = request.form.get(
+                'local_weather[ingest_token]', ''
+            )
+            config.LOCAL_WEATHER_TIMEZONE = request.form.get(
+                'local_weather[timezone]', 'Europe/London'
+            ) or 'Europe/London'
 
             # Save the updated configuration
             config.save()
+            # Current/power references and SoC thresholds depend on the
+            # limits plus the override flag, so re-apply them immediately.
+            tariffManager.refresh_hardware_limits()
 
             flash('Configuration saved.', 'success')
             return redirect(url_for('config_page'))
@@ -680,20 +1429,196 @@ def config_page():
     # GET request - display current configuration
     try:
         config_dict = config.as_dict()
-        return render_template('config.html', config=config_dict)
+        try:
+            setup_checklist = build_setup_checklist(config)
+        except Exception as exc:
+            debug(f"Could not build setup checklist: {exc}")
+            setup_checklist = []
+        from evse_controller.drivers.evse.hardware_limits import (
+            get_hardware_limits,
+        )
+        hardware_limits = get_hardware_limits()
+        return render_template('config.html', config=config_dict,
+                               price_presets=PRESETS,
+                               hardware_limits=hardware_limits,
+                               setup_checklist=setup_checklist,
+                               solver_version=SOLVER_VERSION,
+                               live_model_job=live_model_fit.latest_job())
     except Exception as e:
         logging.error(f"Error loading configuration page: {str(e)}")
         flash(f'Error loading configuration: {str(e)}', 'error')
         return redirect(url_for('index'))
+
+def _learning_mode_label(mode: str) -> str:
+    return {
+        "preview": "Heuristic",
+        "control_hist": "Learn history",
+        "control_comp": "Learn forecast",
+        "off": "Off",
+    }.get(
+        str(mode).lower(),
+        str(mode).replace("_", " ").capitalize(),
+    )
+
+
+def _learning_status() -> tuple[str, str]:
+    """Return the effective Learning mode and the current preview action."""
+    tariff = tariffManager.get_tariff()
+    # Learning mode currently lives on the IOctGo controller.  Other tariffs,
+    # or no tariff, show Off rather than borrowing the configured IOctGo mode.
+    mode = getattr(tariff, "learning_mode", "off")
+    preview = ""
+    preview_label = getattr(tariff, "learning_preview_label", None)
+    if callable(preview_label):
+        try:
+            preview = str(preview_label() or "")
+        except Exception:
+            preview = ""
+    return str(mode).lower(), preview
+
+
+def _ev_readiness_status() -> str:
+    target = ev_readiness_store.active()
+    if target is None:
+        return "No target"
+    when = target.ready_by
+    tariff = tariffManager.get_tariff()
+    run = getattr(tariff, "_last_shadow_run", None) or {}
+    readiness = run.get("readiness") or {}
+    at_risk = bool(readiness.get("relaxed"))
+    suffix = " · target at risk" if at_risk else ""
+    if datetime.now() >= when:
+        return (
+            f"{target.target_soc_percent:.0f}% floor "
+            f"(ready {when:%a %d %b %H:%M}){suffix}"
+        )
+    return (
+        f"{target.target_soc_percent:.0f}% by "
+        f"{when:%a %d %b %H:%M}{suffix}"
+    )
+
 
 @app.route('/')
 def index():
     """Render the main dashboard page"""
     scheduled_events = scheduler.get_future_events()
     current_state = get_system_state()
+    wallbox_reset_available = bool(
+        config.WALLBOX_USERNAME
+        and config.WALLBOX_PASSWORD
+        and config.WALLBOX_SERIAL
+        and callable(getattr(evseController.evse, "request_reset", None))
+    )
+    learning_mode, learning_preview = _learning_status()
+    try:
+        setup_checklist = build_setup_checklist(config)
+        setup_incomplete = setup_is_incomplete(setup_checklist)
+    except Exception as exc:
+        debug(f"Could not build setup checklist: {exc}")
+        setup_checklist = []
+        setup_incomplete = False
     return render_template('index.html',
                          scheduled_events=scheduled_events,
-                         current_state=current_state)
+                         current_state=current_state,
+                         wallbox_reset_available=wallbox_reset_available,
+                         learning_mode=learning_mode,
+                         learning_mode_label=_learning_mode_label(
+                             learning_mode
+                         ),
+                         learning_preview=learning_preview,
+                         live_load_spike_override=(
+                             config.LIVE_LOAD_SPIKE_OVERRIDE
+                         ),
+                         setup_checklist=setup_checklist,
+                         setup_incomplete=setup_incomplete,
+                         ev_target=_ev_readiness_status(),
+                         use_icon_buttons=config.UI_USE_ICON_BUTTONS)
+
+@app.route('/api/learning-mode', methods=['POST'])
+def set_learning_mode():
+    """Persist and apply a Learning-mode change from the dashboard."""
+    payload = request.get_json(silent=True) or {}
+    mode = str(payload.get('mode') or '').strip().lower()
+    if mode not in ('off', 'preview', 'control_hist', 'control_comp'):
+        return jsonify({
+            'error': (
+                "Mode must be 'preview', 'control_hist', 'control_comp' "
+                "or 'off'"
+            )
+        }), 400
+    tariff = tariffManager.get_tariff()
+    setter = getattr(tariff, 'set_learning_mode', None)
+    if tariff is None or not callable(setter):
+        return jsonify({
+            'error': (
+                'Learning mode is only available on the IOctGo controller'
+            )
+        }), 409
+    current_mode = getattr(tariff, "learning_mode", config.LEARNING_MODE)
+    if control_mode_change_blocked(
+        mode,
+        current_mode,
+        idle_ocpp_active=idle_ocpp_active(),
+    ):
+        return jsonify({
+            'error': (
+                'Cancel the idle OCPP handoff before changing the control '
+                'mode.'
+            ),
+            'code': 'idle_ocpp_active',
+        }), 409
+    try:
+        effective = str(setter(mode))
+        config.LEARNING_MODE = effective
+        config.save()
+    except Exception as error:
+        logging.error(f"Could not set Learning mode: {error}")
+        return jsonify({'error': str(error)}), 500
+    preview = ""
+    preview_label = getattr(tariff, "learning_preview_label", None)
+    if callable(preview_label):
+        try:
+            preview = str(preview_label() or "")
+        except Exception:
+            preview = ""
+    return jsonify({
+        'mode': effective,
+        'label': _learning_mode_label(effective),
+        'preview': preview,
+    })
+
+
+@app.route('/api/idle-load-override', methods=['POST'])
+def set_idle_load_override():
+    """Persist the dashboard's idle load-spike override toggle."""
+    payload = request.get_json(silent=True) or {}
+    enabled = payload.get('enabled')
+    if not isinstance(enabled, bool):
+        return jsonify({'error': "'enabled' must be true or false"}), 400
+    try:
+        config.LIVE_LOAD_SPIKE_OVERRIDE = enabled
+        config.save()
+    except Exception as error:
+        logging.error(f"Could not set the idle load override: {error}")
+        return jsonify({'error': str(error)}), 500
+    return jsonify({'enabled': enabled})
+
+
+@app.route('/api/ocpp/idle', methods=['GET'])
+def get_idle_ocpp():
+    """Return the current idle-OCPP plan and switch times."""
+    return jsonify(idle_ocpp_status())
+
+
+@app.route('/api/ocpp/idle/cancel', methods=['POST'])
+def cancel_idle_ocpp():
+    """Cancel the planned idle switch, or leave an active one early."""
+    try:
+        return jsonify(cancel_idle_ocpp_handoff())
+    except Exception as error:
+        logging.error(f"Could not cancel the idle OCPP handoff: {error}")
+        return jsonify({'error': str(error)}), 500
+
 
 @app.route('/decision')
 def decision_page():
@@ -703,18 +1628,19 @@ def decision_page():
     There is deliberately no auto-refresh: the reader may need time to study
     the reasoning.
     """
-    explanation = {
+    explanation: dict[str, Any] = {
         "available": False,
         "message": "No tariff is active, so there is no decision to explain.",
     }
     try:
         tariff = tariffManager.get_tariff()
+        explain = getattr(tariff, "get_decision_explanation", None)
         if tariff is None:
             explanation["message"] = (
                 "No tariff is active, so there is no decision to explain."
             )
-        elif hasattr(tariff, "get_decision_explanation"):
-            explanation = tariff.get_decision_explanation()
+        elif callable(explain):
+            explanation = cast(dict[str, Any], explain())
         else:
             explanation["message"] = (
                 f"The {tariff.__class__.__name__} tariff does not record a "
@@ -851,6 +1777,19 @@ class ScheduleEditResource(Resource):
         except Exception as e:
             api.abort(400, str(e))
 
+@app.route('/healthz', methods=['GET'])
+def healthz():
+    """Container liveness probe.
+
+    Deliberately does not touch the Wallbox, Shelly or tariff: the process and
+    its control loop can be unhealthy while a hardware read is slow.  A hung
+    control loop returns 503 so the container runtime can restart it.
+    """
+    health = control_loop_health()
+    health["build"] = current_build_info().as_dict()
+    return jsonify(health), 200 if health.get("ok") else 503
+
+
 @app.route('/api/status', methods=['GET'])
 def get_status():
     """Get current system status and next scheduled event.
@@ -884,6 +1823,7 @@ def get_status():
     return jsonify({
         'current_state': current_state,
         'battery_soc': battery_soc,
+        'build': current_build_info().as_dict(),
         'next_event': {
             'timestamp': next_event.timestamp.isoformat(),
             'state': next_event.state
@@ -917,9 +1857,26 @@ def get_extended_status():
     )
     battery_soc = evseController.getBatteryChargeLevel()
 
+    measurements = latest_measurements
+    if measurements is not None:
+        # Recompute the timed switch/restart label on each status poll so the
+        # elapsed seconds advance even when the last Shelly sample is stale.
+        measurements = dict(measurements)
+        try:
+            measurements["charger_state"] = (
+                evseController.get_wallbox_state_label()
+            )
+        except Exception:
+            pass
+
+    learning_mode, learning_preview = _learning_status()
     return jsonify({
         'current_state': current_state,
         'battery_soc': battery_soc,
+        'learning_mode': learning_mode,
+        'learning_mode_label': _learning_mode_label(learning_mode),
+        'learning_preview': learning_preview,
+        'ev_target': _ev_readiness_status(),
         'next_event': {
             'timestamp': next_event.timestamp.isoformat(),
             'state': next_event.state,
@@ -927,8 +1884,15 @@ def get_extended_status():
             'min_soc': next_event.min_soc,
             'max_soc': next_event.max_soc
         } if next_event else None,
-        'measurements': latest_measurements,
-        'ocpp_state': ocpp_state
+        'measurements': measurements,
+        'ocpp_state': ocpp_state,
+        'idle_ocpp': idle_ocpp_status(),
+        'poll_health': poll_health_payload(
+            evseController,
+            config.SHELLY_PRIMARY_URL,
+            config.SHELLY_SECONDARY_URL,
+        ),
+        'transition': evseController.get_transition_status(),
     })
 
 @app.route('/api/tariff/dashboard_html', methods=['GET'])
@@ -951,6 +1915,20 @@ def get_tariff_dashboard_html():
 
 
 register_daily_report_routes(app)
+register_load_profile_routes(app)
+register_local_weather_routes(app)
+register_ev_readiness_routes(app)
+register_forecast_skill_routes(app)
+register_plan_report_routes(app)
+register_value_report_routes(app)
+register_component_report_routes(app)
+register_export_report_routes(app)
+register_data_quality_routes(app)
+register_backtest_routes(app)
+register_policy_report_routes(app)
+register_battery_telemetry_routes(app)
+register_discovery_routes(app)
+register_setup_routes(app)
 
 
 # Run the Flask app in a separate thread
@@ -986,7 +1964,7 @@ def run_flask(max_restarts=3):
             # If we reach here, the server exited normally
             break
         except Exception as e:
-            error(f"Flask server crashed: {str(e)}", exc_info=True)
+            exception(f"Flask server crashed: {str(e)}")
             restarts += 1
             if restarts <= max_restarts:
                 error(f"Attempting to restart Flask server ({restarts}/{max_restarts})...")

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import copy
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 import io
@@ -23,17 +23,46 @@ import json
 import math
 import os
 import threading
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
-from evse_controller.slot_prices import SLOT_MINUTES, price_book
+from evse_controller.energy_sessions import FREE_IMPORT, OCPP
+from evse_controller.slot_prices import SLOT_MINUTES
 from evse_controller.utils.config import config
 from evse_controller.utils.logging_config import debug, warning
+
+if TYPE_CHECKING:
+    from evse_controller.tariffs.source import TariffSource
 
 
 SLOTS_PER_DAY = 48
 GAP_CAP_SECONDS = 300.0
 WRITE_INTERVAL_SECONDS = 60.0
 STATE_VERSION = 1
+
+
+def _slot_has_ev_charging(slot: dict) -> bool:
+    """True when the slot records meaningful energy into the vehicle.
+
+    The OCPP flag is normally written live.  A report written before that
+    flag existed can still be repaired from the measured energy: the EVSE
+    channel, the DC battery channel or a rising SoC all show that the car
+    actually charged rather than merely being handed to the supplier.
+    """
+    energy = slot.get("energy") or {}
+    evse = energy.get("evse") or {}
+    battery = energy.get("battery_dc") or {}
+    evse_in = evse.get("in") or 0.0
+    battery_in = battery.get("in") or 0.0
+    soc = slot.get("soc") or {}
+    start = soc.get("start")
+    end = soc.get("end")
+    soc_gain = (
+        float(end) - float(start)
+        if start is not None and end is not None
+        else 0.0
+    )
+    return evse_in > 0.05 or battery_in > 0.05 or soc_gain >= 1.0
+
 
 # Power histograms used by the house-load forecast.  The bin width is the
 # resolution of the stored distribution; the range is unbounded, so a large
@@ -56,9 +85,9 @@ class SeriesSpec:
 def configured_series() -> list[SeriesSpec]:
     """The series this installation can measure, from the live config.
 
-    ``grid`` and ``evse`` are the only semantic roles.  Every other in-use
-    Shelly channel is a named meter; nothing here assumes solar, a heat pump
-    or any particular hardware beyond the grid clamp and the Wallbox.
+    ``grid``, ``evse``, ``solar`` and ``heatpump`` are semantic roles when
+    configured.  Every other in-use Shelly channel is a named meter; nothing
+    here assumes any particular hardware beyond the grid clamp and Wallbox.
     """
     grid_source = (config.SHELLY_GRID_DEVICE, config.SHELLY_GRID_CHANNEL)
     evse_device = config.SHELLY_EVSE_DEVICE
@@ -68,17 +97,49 @@ def configured_series() -> list[SeriesSpec]:
         if evse_device and evse_channel in (1, 2)
         else None
     )
+    solar_source = (
+        (config.SOLAR_MONITOR_DEVICE, config.SOLAR_MONITOR_CHANNEL)
+        if config.SOLAR_MONITORED
+        else None
+    )
+    heatpump_source = (
+        (
+            config.HEATPUMP_MONITOR_DEVICE,
+            config.HEATPUMP_MONITOR_CHANNEL,
+        )
+        if config.HEATPUMP_MONITORED
+        else None
+    )
 
     specs = [
         SeriesSpec("grid", "Grid", "Imported", "Exported"),
         SeriesSpec("evse", "EVSE", "Charged", "Discharged"),
         SeriesSpec("battery_dc", "EV battery", "In", "Out"),
     ]
+    if solar_source is not None:
+        specs.append(
+            SeriesSpec(
+                f"shelly.{solar_source[0]}.channel{solar_source[1]}",
+                "Solar",
+            )
+        )
+    if heatpump_source is not None:
+        specs.append(
+            SeriesSpec(
+                f"shelly.{heatpump_source[0]}.channel{heatpump_source[1]}",
+                "Heatpump",
+            )
+        )
     for device in ("primary", "secondary"):
         for channel in (1, 2):
             if not config.is_channel_in_use(device, channel):
                 continue
-            if (device, channel) in (grid_source, evse_source):
+            if (device, channel) in (
+                grid_source,
+                evse_source,
+                solar_source,
+                heatpump_source,
+            ):
                 continue
             specs.append(
                 SeriesSpec(
@@ -140,6 +201,9 @@ class DailyEnergyLog:
         self._dir_override: Optional[Path] = None
         self._specs: dict[str, SeriesSpec] = {}
         self._savings_provider: Optional[Callable[[int], Optional[float]]] = None
+        # The active tariff source, or None to value slots from the price book.
+        self._price_source: Optional["TariffSource"] = None
+        self._fallback_source = None
         self._day: Optional[date] = None
         self._day_data: Optional[dict] = None
         self._slots: list = []
@@ -197,6 +261,8 @@ class DailyEnergyLog:
             self._last_values = {}
             self._last_soc = None
             self._last_write = None
+            self._price_source = None
+            self._fallback_source = None
             self._profile_day = None
             self._profile_day_data = None
             self._profile_slots = []
@@ -214,6 +280,22 @@ class DailyEnergyLog:
         """Provide the controller's saving for a day and slot, or None."""
         with self._lock:
             self._savings_provider = provider
+
+    def set_price_source(self, source: Optional["TariffSource"]) -> None:
+        """Use *source* for new slot prices, or None for the price book.
+
+        Prices already frozen into a closed slot are never rewritten.  The
+        manager sets the active tariff's adapter here and clears it when the
+        tariff stops, so FREERUN and PAUSE keep the report's historical
+        fallback pricing.
+        """
+        with self._lock:
+            self._price_source = source
+
+    @property
+    def price_source(self) -> Optional["TariffSource"]:
+        """The active source, or None when the price book is the fallback."""
+        return self._price_source
 
     # -- paths ----------------------------------------------------------
 
@@ -363,10 +445,12 @@ class DailyEnergyLog:
                 continue
             self._add_profile_bin(slot, key, watts, seconds)
 
-        # The house load that the Wallbox would have to cover: the grid
-        # reading with the Wallbox's own AC activity removed.  Without a
-        # Wallbox reading, the grid reading alone is the best available
-        # proxy and the slot's coverage still records that the sample exists.
+        # The net grid load that the Wallbox would have to cover: the grid
+        # reading with the Wallbox's own AC activity removed.  The stored key
+        # is still "house" for continuity with existing profile files; the
+        # user-facing label is "Grid load (excl. Wallbox)".  Without a Wallbox
+        # reading, the grid reading alone is the best available proxy and the
+        # slot's coverage still records that the sample exists.
         grid_w = values.get("grid")
         if grid_w is None or not math.isfinite(grid_w):
             return
@@ -530,6 +614,14 @@ class DailyEnergyLog:
         if flag not in flags:
             flags.append(flag)
 
+    def flag(self, when: datetime, flag: str) -> None:
+        """Mark a slot with a report flag (for example ``ocpp``).
+
+        Public counterpart to :meth:`_flag` for the controller loop.  It is a
+        no-op before the report has observed its first slot.
+        """
+        self._flag(when, flag)
+
     # -- day and slot lifecycle -----------------------------------------
 
     def _ensure_day(self, day: date) -> None:
@@ -572,14 +664,120 @@ class DailyEnergyLog:
         if write_profile:
             self._write_profile(force=True)
 
+    def _fallback_source_for_day(self):
+        """The price-book adapter, created once on first use."""
+        fallback = self._fallback_source
+        if fallback is None:
+            from evse_controller.tariffs.source import SlotPriceBookSource
+
+            fallback = SlotPriceBookSource()
+            self._fallback_source = fallback
+        return fallback
+
+    def _fallback_rate(self, index: int):
+        """The price book's row for *index*, or None."""
+        if self._day is None:
+            return None
+        rates = self._fallback_source_for_day().rates_for_day(self._day)
+        if 0 <= index < len(rates):
+            return rates[index]
+        return None
+
+    def _rate_for_slot(self, index: int):
+        """Return ``(source, SlotRate)`` for *index*.
+
+        The active tariff source is authoritative for every price it supplies.
+        A price it reports as ``None`` is filled from the price book when the
+        book knows it, because that cache is what keeps a late previous-day
+        slot priced after the Agile tariff has replaced its series for the new
+        day.  When neither source knows the price it stays unknown, never zero.
+        """
+        if self._day is None:
+            return None, None
+
+        source = self._price_source
+        if source is not None:
+            try:
+                rates = source.rates_for_day(self._day)
+            except Exception as exc:  # A report must not break the control loop.
+                warning(f"DAILY_REPORT: price source failed: {exc}")
+                rates = []
+            if 0 <= index < len(rates) and rates[index] is not None:
+                rate = rates[index]
+                if rate.import_p is None or rate.export_p is None:
+                    fallback = self._fallback_rate(index)
+                    if fallback is not None:
+                        rate = replace(
+                            rate,
+                            import_p=(
+                                fallback.import_p
+                                if rate.import_p is None
+                                else rate.import_p
+                            ),
+                            export_p=(
+                                fallback.export_p
+                                if rate.export_p is None
+                                else rate.export_p
+                            ),
+                        )
+                return source, rate
+
+        fallback = self._fallback_rate(index)
+        return self._fallback_source_for_day(), fallback
+
     def _price_slot(self, slot: dict) -> None:
-        import_p, export_p, session = price_book.prices_for(
-            self._day, slot["index"]
-        )
+        source, rate = self._rate_for_slot(slot["index"])
+        import_p = export_p = session_kind = None
+
+        if rate is not None:
+            session = None
+            if source is not None:
+                try:
+                    windows = source.sessions_for_day(self._day)
+                except Exception as exc:  # A report must not break control.
+                    warning(f"DAILY_REPORT: session source failed: {exc}")
+                    windows = []
+                for window in windows:
+                    if window.covers(rate.start):
+                        session = window
+                        break
+            session_kind = session.kind if session is not None else None
+            # Sessions are a separate overlay on the raw supplier price.
+            import_p = 0.0 if session_kind == FREE_IMPORT else rate.import_p
+            export_p = rate.export_p
+
+            # An OCPP handoff can be billed at the tariff's off-peak rate even
+            # when the clock time is outside the cheap band.  A free-import
+            # window is still genuinely 0p and outranks that rule.
+            flags = slot.setdefault("flags", [])
+            ocpp_handoff = "ocpp" in flags
+            if (
+                not ocpp_handoff
+                and session_kind == OCPP
+                and _slot_has_ev_charging(slot)
+            ):
+                # The live flag can be missed when the Wallbox API has not
+                # confirmed the handoff.  An OCPP session with measured
+                # charging is enough to apply the supplier's OCPP price.
+                flags.append("ocpp")
+                ocpp_handoff = True
+            if session_kind != FREE_IMPORT and ocpp_handoff:
+                try:
+                    ocpp_p = (
+                        source.ocpp_import_price_p(self._day, slot["index"])
+                        if source is not None
+                        else None
+                    )
+                except Exception as exc:
+                    warning(f"DAILY_REPORT: OCPP price failed: {exc}")
+                    ocpp_p = None
+                if ocpp_p is not None:
+                    import_p = ocpp_p
+
         slot["prices"] = {
             "import_p": import_p,
             "export_p": export_p,
-            "session": session,
+            "session": session_kind,
         }
 
         grid = slot["energy"].get("grid") or {}
@@ -679,6 +877,66 @@ class DailyEnergyLog:
                 )
                 slot.setdefault("coverage", {}).setdefault(key, 0.0)
 
+    def _repair_ocpp_prices(self, day: date, data: dict) -> bool:
+        """Re-price historical OCPP session slots that missed the live flag.
+
+        A report written before the handoff was recorded can still be
+        corrected from its own measurements: if the slot has an OCPP session,
+        shows actual vehicle charging and has no OCPP flag, the tariff's OCPP
+        import rule is applied and the slot's money is recomputed.
+        """
+        source = self._price_source
+        if source is None:
+            return False
+        slots = data.get("slots") or []
+        changed = False
+        saved = (
+            self._day,
+            self._slots,
+            self._day_data,
+            self._last_write,
+        )
+        self._day = day
+        self._slots = slots
+        self._day_data = data
+        try:
+            for slot in slots:
+                if not slot.get("closed"):
+                    continue
+                prices = slot.get("prices") or {}
+                if prices.get("session") != OCPP:
+                    continue
+                flags = slot.setdefault("flags", [])
+                if "ocpp" in flags:
+                    continue
+                if not _slot_has_ev_charging(slot):
+                    continue
+                try:
+                    ocpp_p = source.ocpp_import_price_p(
+                        day, slot["index"]
+                    )
+                except Exception as exc:
+                    warning(
+                        f"DAILY_REPORT: OCPP repair price failed: {exc}"
+                    )
+                    continue
+                if ocpp_p is None:
+                    continue
+                flags.append("ocpp")
+                self._price_slot(slot)
+                changed = True
+            if changed:
+                self._recompute_totals()
+                self._write(force=True)
+        finally:
+            (
+                self._day,
+                self._slots,
+                self._day_data,
+                self._last_write,
+            ) = saved
+        return changed
+
     def _load_day(self, day: date) -> Optional[dict]:
         path = self._path(day)
         if not path.exists():
@@ -726,6 +984,10 @@ class DailyEnergyLog:
             slot.setdefault("saved_gbp", None)
             slot.setdefault("closed", False)
             slot.setdefault("flags", [])
+        try:
+            self._repair_ocpp_prices(day, data)
+        except Exception as exc:
+            warning(f"DAILY_REPORT: OCPP repair failed: {exc}")
         return data
 
     def _recompute_totals(self) -> None:

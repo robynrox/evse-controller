@@ -3,6 +3,11 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Optional, Type, TypeVar
 
+from evse_controller.drivers.evse.hardware_limits import (
+    DEFAULT_LIMITS,
+    HardwareLimits,
+)
+
 
 class EvseState(Enum):
     NO_COMMS = -1
@@ -53,6 +58,11 @@ class EvseAsyncState:
     evse_state: EvseState = EvseState.UNKNOWN
     current: int = 0
     battery_level: int = -1  # Changed from 0 to -1 to indicate unknown/invalid state
+    #: The unfiltered register/telemetry value.  ``battery_level`` may later
+    #: be validated against the hardware's valid-SoC floor; this keeps the
+    #: raw reading so a rising genuine value can be observed even while it is
+    #: still below that floor.
+    raw_battery_level: int = -1
     last_update: float = 0
     consecutive_connection_errors: int = 0
     power_watts: float = 0.0
@@ -66,6 +76,28 @@ class EvseAsyncState:
     dc_voltage: float = 0.0     # Volts
     dc_current: float = 0.0     # Amps (signed)
     efficiency: float = 0.0     # Percentage (0-100), 0 when idle
+
+    @property
+    def effective_state(self) -> EvseState:
+        """The Modbus state even while OCPP control keeps us in FREERUN.
+
+        ``setFreeRun`` intentionally preserves ``evse_state == FREERUN`` so
+        the controller does not fight OCPP.  The real charger state is kept in
+        ``_actual_modbus_state``; reporting and pricing logic should use that
+        when deciding whether the car is actually charging.
+        """
+        if self.evse_state == EvseState.FREERUN:
+            return self._actual_modbus_state
+        return self.evse_state
+
+    @property
+    def is_charging(self) -> bool:
+        """True when the vehicle is actually taking power."""
+        return self.effective_state == EvseState.CHARGING and (
+            self.current > 0
+            or self.power_watts > 0
+            or self.ac_power > 0
+        )
 
 
 # Define a TypeVar for the EvseThreadInterface
@@ -108,6 +140,19 @@ class EvseThreadInterface(ABC):
     def get_state(self) -> EvseAsyncState:
         """Get current cached state"""
         pass
+
+    def get_raw_battery_level(self) -> int:
+        """Get the unfiltered reported SoC.
+
+        The default assumes the driver keeps the raw value in
+        ``battery_level``.  Drivers that validate or filter it should override
+        this and keep ``raw_battery_level`` in the cached state.
+        """
+        return self.get_state().battery_level
+
+    def hardware_limits(self) -> HardwareLimits:
+        """Physical limits of this EVSE, or a permissive fallback."""
+        return DEFAULT_LIMITS
 
     @abstractmethod
     def send_command(self, command: EvseCommandData) -> bool:
