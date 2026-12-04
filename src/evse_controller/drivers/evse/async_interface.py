@@ -77,6 +77,28 @@ class EvseAsyncState:
     dc_current: float = 0.0     # Amps (signed)
     efficiency: float = 0.0     # Percentage (0-100), 0 when idle
 
+    @property
+    def effective_state(self) -> EvseState:
+        """The Modbus state even while OCPP control keeps us in FREERUN.
+
+        ``setFreeRun`` intentionally preserves ``evse_state == FREERUN`` so
+        the controller does not fight OCPP.  The real charger state is kept in
+        ``_actual_modbus_state``; reporting and pricing logic should use that
+        when deciding whether the car is actually charging.
+        """
+        if self.evse_state == EvseState.FREERUN:
+            return self._actual_modbus_state
+        return self.evse_state
+
+    @property
+    def is_charging(self) -> bool:
+        """True when the vehicle is actually taking power."""
+        return self.effective_state == EvseState.CHARGING and (
+            self.current > 0
+            or self.power_watts > 0
+            or self.ac_power > 0
+        )
+
 
 # Define a TypeVar for the EvseThreadInterface
 T = TypeVar('T', bound='EvseThreadInterface')

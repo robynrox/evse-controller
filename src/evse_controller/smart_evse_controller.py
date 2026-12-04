@@ -1158,16 +1158,14 @@ def _maybe_schedule_auto_ocpp(now: datetime) -> None:
 
 
 def _evse_is_charging() -> bool:
-    """True when the Wallbox is actually delivering power to the vehicle."""
-    state = EvseThreadInterface.get_instance().get_state()
-    return (
-        state.evse_state == EvseState.CHARGING
-        and (
-            state.current > 0
-            or state.power_watts > 0
-            or state.ac_power > 0
-        )
-    )
+    """True when the Wallbox is actually delivering power to the vehicle.
+
+    In OCPP mode the Wallbox is deliberately left in FREERUN, so
+    ``evse_state`` is not necessarily ``CHARGING`` even while the car is
+    taking power.  ``EvseAsyncState.is_charging`` resolves the real Modbus
+    state first.
+    """
+    return EvseThreadInterface.get_instance().get_state().is_charging
 
 
 def _flag_ocpp_slot_if_active(
