@@ -95,11 +95,76 @@ absolute_path() {
     esac
 }
 
+port_in_use() {
+    local port="$1"
+    if command -v lsof >/dev/null 2>&1; then
+        lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1 \
+            && return 0
+    fi
+    if command -v ss >/dev/null 2>&1; then
+        ss -ltn "sport = :$port" 2>/dev/null \
+            | tail -n +2 | grep -q . && return 0
+    fi
+    if command -v netstat >/dev/null 2>&1; then
+        netstat -ltn 2>/dev/null \
+            | awk -v port=":$port" '$4 ~ port"$" { found=1 } END { exit !found }' \
+            && return 0
+    fi
+    # Last resort for minimal hosts.  This only checks IPv4 localhost, but
+    # lsof/ss/netstat are available on the supported platforms.
+    if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+        exec 3>&- 3<&-
+        return 0
+    fi
+    return 1
+}
+
+next_free_port() {
+    local start="$1" exclude="${2:-}" candidate="$1" attempt
+    for attempt in $(seq 1 50); do
+        if [ "$candidate" != "$exclude" ] && ! port_in_use "$candidate"; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+        candidate=$((candidate + 1))
+    done
+    return 1
+}
+
+ensure_ports() {
+    local port fallback auto_port=0 auto_fallback=0
+    port="$(get_env EVSE_HTTP_PORT '')"
+    fallback="$(get_env EVSE_HTTP_FALLBACK_PORT '')"
+
+    if [ -z "$port" ]; then
+        port="$(next_free_port 5000 "")" \
+            || die "could not find a free HTTP port starting at 5000"
+        set_env EVSE_HTTP_PORT "$port"
+        auto_port=1
+    fi
+    if [ -z "$fallback" ]; then
+        fallback="$(next_free_port $((port + 1)) "$port")" \
+            || die "could not find a free fallback HTTP port"
+        set_env EVSE_HTTP_FALLBACK_PORT "$fallback"
+        auto_fallback=1
+    fi
+    if [ "$fallback" = "$port" ]; then
+        die "primary and fallback HTTP ports must differ"
+    fi
+    if [ "$auto_port" = "1" ] || [ "$auto_fallback" = "1" ]; then
+        echo "Using host ports ${port} (primary) and ${fallback} (fallback)."
+    fi
+}
+
 health_ports() {
     local configured_port configured_fallback port seen=""
+    if [ "$(get_env EVSE_NETWORK_MODE bridge)" = "host" ]; then
+        printf '5000\n5001\n'
+        return
+    fi
     configured_port="$(get_env EVSE_HTTP_PORT 5000)"
     configured_fallback="$(get_env EVSE_HTTP_FALLBACK_PORT 5001)"
-    for port in "$configured_port" "$configured_fallback" 5000 5001; do
+    for port in "$configured_port" "$configured_fallback"; do
         case " $seen " in
             *" $port "*) ;;
             *) printf '%s\n' "$port"; seen="$seen $port" ;;
@@ -240,15 +305,15 @@ install_cmd() {
             ''|*[!0-9]*) die "--port must be a number" ;;
         esac
         set_env EVSE_HTTP_PORT "$port"
-        if [ -z "$fallback_port" ]; then
-            fallback_port=$((port + 1))
-        fi
     fi
     if [ -n "$fallback_port" ]; then
         case "$fallback_port" in
             ''|*[!0-9]*) die "--fallback-port must be a number" ;;
         esac
         set_env EVSE_HTTP_FALLBACK_PORT "$fallback_port"
+    fi
+    if [ "$(get_env EVSE_NETWORK_MODE bridge)" != "host" ]; then
+        ensure_ports
     fi
     if [ -n "$tag" ]; then
         set_env EVSE_IMAGE "ghcr.io/robynrox/evse-controller:${tag}"
@@ -288,6 +353,9 @@ EOF
 update_cmd() {
     local old_image="" mode
     set_build_env
+    if [ "$(get_env EVSE_NETWORK_MODE bridge)" != "host" ]; then
+        ensure_ports
+    fi
     old_image="$(compose images -q controller 2>/dev/null | head -n 1 || true)"
     mode="$(get_env EVSE_IMAGE_MODE pull)"
 
@@ -388,8 +456,8 @@ Commands:
 Install options:
   --data-dir PATH      Use a bind-mounted data directory instead of the named volume
   --host-network       Use host networking (recommended on a dedicated Pi or laptop)
-  --port PORT          Publish the web UI on PORT (default 5000)
-  --fallback-port PORT Publish the fallback web port (default PORT+1)
+  --port PORT          Publish the web UI on PORT (default: first free from 5000)
+  --fallback-port PORT Publish the fallback web port (default: next free after PORT)
   --tag TAG            Pull a specific image tag (default latest)
   --timezone TZ        Set the container time zone (default Europe/London)
   --build              Build locally instead of pulling the published image
@@ -416,7 +484,12 @@ main() {
     case "$command" in
         install) install_cmd "$@" ;;
         update) update_cmd ;;
-        up) compose up -d ;;
+        up)
+            if [ "$(get_env EVSE_NETWORK_MODE bridge)" != "host" ]; then
+                ensure_ports
+            fi
+            compose up -d
+            ;;
         down) compose down ;;
         restart) compose restart ;;
         status) compose ps ;;
