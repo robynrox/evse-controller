@@ -334,8 +334,9 @@ provider and SELinux behaviour differ from Ubuntu:
 - On mutable Fedora or Nobara, install the provider with `dnf` if needed:
   `sudo dnf install podman-compose`.
 - On Silverblue/Bazzite or another immutable host, layer it with
-  `rpm-ostree install podman-compose` and reboot, or enable the Podman API
-  socket and use the `podman compose` wrapper:
+  `rpm-ostree install podman-compose` and reboot. If you use the
+  `podman compose` wrapper instead, it still needs an external compose
+  provider; in addition, enable the API socket with
   `systemctl --user enable --now podman.socket`.
 - SELinux is enforced. A host bind mount normally needs `:Z`, or use the
   named Podman volume instead. The named volume is the simplest option for an
