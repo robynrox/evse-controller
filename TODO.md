@@ -6,12 +6,19 @@
 - [ ] Increase unit test coverage (ongoing)
 
 ## Medium Priority
-- [ ] Backtest the soft SoC / goldilocks band before enabling it in live
-      control. The implementation is already present behind
-      `planner.soft_soc.enabled` (off by default): linear penalties, separate
-      low/high scales, forced-session exemption and a zero high-side penalty
-      while a readiness target is active. Design note:
-      [`reports/dp/SOFT_SOC_BAND.md`](reports/dp/SOFT_SOC_BAND.md)
+- [ ] Soft SoC / goldilocks band: the backtest is complete, but keep it
+      disabled by default. Decide whether to run the 35-87%, 0.1p trial and
+      review the comfort-adjusted and rolling results before enabling it.
+      The implementation is present behind `planner.soft_soc.enabled`:
+      linear penalties, separate low/high scales, forced-session exemption
+      and a zero high-side penalty while a readiness target is active. Design
+      note: [`reports/dp/SOFT_SOC_BAND.md`](reports/dp/SOFT_SOC_BAND.md)
+- [ ] Make InfluxDB configuration changes take effect without a restart.
+      The client and `write_api` are created once in `EvseController.__init__`
+      with the URL, token, org and bucket captured at startup, so changing
+      them through the config page appears to do nothing until the process is
+      restarted. Recreate the client when those settings change, or create it
+      lazily per write.
 - [ ] Document the "external controller / backend" setup path (learning mode
       off, MQTT/REST command contract, and what the scheduler may still do)
 

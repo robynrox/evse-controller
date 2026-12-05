@@ -326,6 +326,33 @@ loginctl enable-linger "$USER"
 systemctl --user enable --now podman-restart.service
 ```
 
+### Fedora, Silverblue/Bazzite and SELinux
+
+Fedora-family hosts usually have Podman installed already, but the compose
+provider and SELinux behaviour differ from Ubuntu:
+
+- On mutable Fedora or Nobara, install the provider with `dnf` if needed:
+  `sudo dnf install podman-compose`.
+- On Silverblue/Bazzite or another immutable host, layer it with
+  `rpm-ostree install podman-compose` and reboot. If you use the
+  `podman compose` wrapper instead, it still needs an external compose
+  provider; in addition, enable the API socket with
+  `systemctl --user enable --now podman.socket`.
+- SELinux is enforced. A host bind mount normally needs `:Z`, or use the
+  named Podman volume instead. The named volume is the simplest option for an
+  immutable host:
+  `./install.sh` without `--data-dir`.
+- If you publish a host port for remote `/healthz` checks, firewalld may need
+  that port opened on the LAN. Do not expose the web UI to the internet; it
+  has no authentication.
+- The systemd user unit is the same as above. Point `ExecStart=` at the actual
+  provider path from `command -v podman-compose` and keep the project
+  `WorkingDirectory` on persistent storage.
+
+You do not need to install the controller's Python dependencies on an
+immutable host; they are inside the image. Only Podman, the compose provider
+and the user unit live on the host.
+
 ## Time zone
 
 The image defaults to `Europe/London`. Set it at install time:
