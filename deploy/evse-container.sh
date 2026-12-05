@@ -52,14 +52,18 @@ detect_compose() {
 
     if [ "$requested" != "docker" ] && command -v podman >/dev/null 2>&1; then
         if podman info >/dev/null 2>&1; then
-            if podman compose version >/dev/null 2>&1; then
-                COMPOSE=(podman compose)
-                ENGINE=podman
-                return 0
-            fi
+            # Prefer podman-compose.  The `podman compose` wrapper talks to
+            # the Podman API socket, which is often not enabled on a fresh
+            # rootless install; podman-compose drives the Podman CLI and
+            # works without that socket.
             if command -v podman-compose >/dev/null 2>&1; then
                 COMPOSE=(podman-compose)
                 RUN_TTY=()
+                ENGINE=podman
+                return 0
+            fi
+            if podman compose version >/dev/null 2>&1; then
+                COMPOSE=(podman compose)
                 ENGINE=podman
                 return 0
             fi

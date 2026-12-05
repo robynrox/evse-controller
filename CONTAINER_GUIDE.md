@@ -313,10 +313,13 @@ podman compose pull
 podman compose up -d
 ```
 
-or use the script, which also supports `podman-compose`. Rootless Podman with
-ports below 1024 would need extra configuration, but this service uses 5000 and
-5001. If a rootless bind mount has unexpected ownership, add `:Z` to that mount
-or let the named volume handle SELinux labels.
+or use the script, which also supports `podman-compose`. The script prefers
+`podman-compose` when both providers are installed: `podman compose` goes
+through the Podman API socket, which is often not enabled on a fresh rootless
+install, while `podman-compose` drives the Podman CLI directly. Rootless Podman
+with ports below 1024 would need extra configuration, but this service uses
+5000 and 5001. If a rootless bind mount has unexpected ownership, add `:Z` to
+that mount or let the named volume handle SELinux labels.
 
 The script prefers Docker when its daemon is running. To force Podman even if
 Docker is installed, use:
