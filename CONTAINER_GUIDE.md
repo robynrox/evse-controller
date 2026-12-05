@@ -318,6 +318,17 @@ ports below 1024 would need extra configuration, but this service uses 5000 and
 5001. If a rootless bind mount has unexpected ownership, add `:Z` to that mount
 or let the named volume handle SELinux labels.
 
+The script prefers Docker when its daemon is running. To force Podman even if
+Docker is installed, use:
+
+```bash
+EVSE_CONTAINER_ENGINE=podman ./install.sh
+```
+
+`EVSE_CONTAINER_ENGINE=docker` forces Docker in the same way. A Docker CLI with
+no running daemon is skipped automatically, so a stopped Docker Desktop does
+not block a Podman install.
+
 For a rootless deployment that must survive a reboot, enable lingering and the
 user restart service:
 

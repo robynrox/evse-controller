@@ -140,7 +140,9 @@ Python 3.12 and Poetry are only needed for the development/source path.
    ```
 
    See [CONTAINER_GUIDE.md](CONTAINER_GUIDE.md) for backups, updates,
-   host networking, NAS caveats and the headless checklist.
+   host networking, NAS caveats and the headless checklist. To force Podman
+   when Docker is also installed, prefix the command with
+   `EVSE_CONTAINER_ENGINE=podman`.
 
    **Alternative: development or no-container host**
 

@@ -27,29 +27,42 @@ die() {
 }
 
 detect_compose() {
-    if command -v docker >/dev/null 2>&1; then
-        if docker compose version >/dev/null 2>&1; then
-            COMPOSE=(docker compose)
-            ENGINE=docker
-            return 0
-        fi
-        if command -v docker-compose >/dev/null 2>&1; then
-            COMPOSE=(docker-compose)
-            ENGINE=docker
-            return 0
+    local requested="${EVSE_CONTAINER_ENGINE:-}"
+    case "$requested" in
+        ""|docker|podman) ;;
+        *) die "EVSE_CONTAINER_ENGINE must be docker or podman" ;;
+    esac
+
+    if [ "$requested" != "podman" ] && command -v docker >/dev/null 2>&1; then
+        if docker info >/dev/null 2>&1; then
+            if docker compose version >/dev/null 2>&1; then
+                COMPOSE=(docker compose)
+                ENGINE=docker
+                return 0
+            fi
+            if command -v docker-compose >/dev/null 2>&1; then
+                COMPOSE=(docker-compose)
+                ENGINE=docker
+                return 0
+            fi
+        elif [ -z "$requested" ] && command -v podman >/dev/null 2>&1; then
+            echo "Docker CLI found but its daemon is not running; trying Podman." >&2
         fi
     fi
-    if command -v podman >/dev/null 2>&1; then
-        if podman compose version >/dev/null 2>&1; then
-            COMPOSE=(podman compose)
-            ENGINE=podman
-            return 0
-        fi
-        if command -v podman-compose >/dev/null 2>&1; then
-            COMPOSE=(podman-compose)
-            RUN_TTY=()
-            ENGINE=podman
-            return 0
+
+    if [ "$requested" != "docker" ] && command -v podman >/dev/null 2>&1; then
+        if podman info >/dev/null 2>&1; then
+            if podman compose version >/dev/null 2>&1; then
+                COMPOSE=(podman compose)
+                ENGINE=podman
+                return 0
+            fi
+            if command -v podman-compose >/dev/null 2>&1; then
+                COMPOSE=(podman-compose)
+                RUN_TTY=()
+                ENGINE=podman
+                return 0
+            fi
         fi
     fi
     return 1
@@ -463,6 +476,8 @@ Install options:
   --build              Build locally instead of pulling the published image
 
 Runtime: Docker Compose, docker-compose, podman compose or podman-compose.
+Set EVSE_CONTAINER_ENGINE=docker or podman to force one engine when both
+are installed.
 EOF
 }
 
