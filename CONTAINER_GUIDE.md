@@ -447,7 +447,9 @@ influxdb:
 
 `host.containers.internal` is Podman's route to the host. With Docker use
 `host.docker.internal`; on a Linux Docker installation you may need the host
-gateway or host networking instead.
+gateway or host networking instead. The controller currently captures the
+InfluxDB settings at startup, so restart it after changing the URL, token,
+organisation or bucket.
 
 If you prefer container-to-container networking, attach InfluxDB to the
 controller's Podman network and use `http://influxdb:8086` instead. That is
