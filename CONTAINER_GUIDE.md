@@ -32,6 +32,48 @@ Use a **64-bit OS** on a Pi: Raspberry Pi OS Bookworm 64-bit or Ubuntu Server
 24.04 arm64. Avoid an SD card for the data volume; use a USB SSD. Logs and
 learned history will wear an SD card out.
 
+### Raspberry Pi, SD cards and write wear
+
+A Pi can run the controller, but a micro SD card is the weakest part of the
+system. The controller is not unusually write-heavy for a server, but it does
+write continuously, and cheap cards plus power loss are a worse combination
+than raw endurance alone.
+
+The main write sources are:
+
+| Source | Approximate behaviour | Notes |
+|---|---|---|
+| Application log | Rotates at 10 MB per file; 30 files by default | `DEBUG` produces a lot; `INFO` is much lighter |
+| Daily energy report | Rewrites the whole JSON roughly once a minute | Typically tens of MB/day; the largest avoidable write |
+| Planner history | Two JSON runs per half-hour slot | Several MB/day; needed for backtests and the policy page |
+| Battery telemetry | Periodic settled segments | Comparatively small |
+| Load profile and state | Per slot or on shutdown | Small |
+| InfluxDB | Continuous writes if enabled | Do not run InfluxDB on an SD-card Pi |
+
+For a Pi deployment:
+
+- use a **high-endurance A2 card** or, preferably, a USB SSD for the data
+  volume and logs;
+- set `logging.file_level: INFO` or `WARNING` in
+  `data/config/config.yaml`; `DEBUG` is useful while diagnosing, not for
+  long-term operation;
+- disable InfluxDB unless it is running on another machine;
+- mount the data filesystem with `noatime`;
+- use `zram` rather than SD-card swap, and consider `log2ram` for system and
+  container logs;
+- use a good power supply and, ideally, a UPS; power interruption during a
+  write is a more immediate risk than wearing out a decent card;
+- copy backups off the Pi regularly.
+
+The daily report and planner history are deliberately atomic/append-only
+where practical, but no filesystem can make an unexpected power cut completely
+free. A UPS or graceful shutdown is the best protection.
+
+A future low-write profile should write the daily report less often (for
+example on slot close or every 15 minutes) and allow planner history to be
+compressed or pruned. That is not implemented yet; the current report interval
+is about one minute.
+
 The DP planner is CPU-bound. The default 0.1% SoC grid is comfortable on a
 laptop or Pi 5; a Pi 4 or low-power NAS may take longer. Performance is a
 manual choice through `learning.mode`:
@@ -43,7 +85,11 @@ manual choice through `learning.mode`:
   Pi 5, or a Pi 4 that keeps up with the plan interval.
 
 There is no automatic performance profile, and none is required for a manual
-installation.
+installation. The 0.1% SoC step is currently hard-coded; a lower-resolution
+step (0.5% or 1%) would reduce planner CPU and memory, but would also make the
+policy map and low-current decisions coarser. A 0.5% step is the likely
+compromise if the planner is too slow on the target host. This needs a
+benchmark on the actual Pi before changing the default.
 
 ## Prepare the host
 
@@ -485,6 +531,12 @@ host:
 - [ ] Let it run through at least one cheap/peak boundary and one scheduler or
       EV readiness action.
 - [ ] Confirm logs rotate under `data/logs/` and the disk does not fill.
+- [ ] Measure `data/` growth and host disk writes over 24 hours before relying
+      on an SD card.
+- [ ] Confirm swap is not on the SD card; prefer zram or no swap.
+- [ ] Check the DP plan time on the target host. If it cannot keep up, use
+      `learning.mode: off` or a lower-resolution planner step in a future
+      release.
 - [ ] Take a backup, restore it into a scratch volume or host, and confirm the
       configuration and history are intact.
 - [ ] Confirm the healthcheck turns `unhealthy` if the control loop is stopped
