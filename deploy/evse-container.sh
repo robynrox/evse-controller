@@ -426,9 +426,24 @@ backup_cmd() {
     echo "Backing up the controller data volume to $output"
     # Run tar inside a throwaway container so the volume name and mount are
     # exactly the ones compose uses, without needing the service to be up.
-    if ! run_data_container -c 'tar czf - -C /c/data .' > "$output"; then
-        rm -f "$output"
-        die "backup failed"
+    # The live log is excluded because it is constantly being written; tar
+    # exit status 1 means another file changed while reading, which is safe to
+    # keep for a running-controller backup.
+    local status=0
+    if run_data_container -c '
+        tar czf - --exclude=./logs/evse.log -C /c/data .
+    ' > "$output"; then
+        status=0
+    else
+        status=$?
+    fi
+    if [ "$status" -ne 0 ]; then
+        if [ "$status" -eq 1 ] && [ -s "$output" ]; then
+            echo "Backup completed with warnings; the archive was kept." >&2
+        else
+            rm -f "$output"
+            die "backup failed (tar exit ${status})"
+        fi
     fi
     if [ ! -s "$output" ]; then
         rm -f "$output"

@@ -243,6 +243,9 @@ Back up the whole data volume, including configuration and learned history:
 The default filename is `backups/evse-controller-YYYYMMDD-HHMMSS.tar.gz`. The
 script runs `tar` inside a one-off container, so the archive uses exactly the
 same volume and mount as the service. The service does not need to be running.
+The current `logs/evse.log` is excluded because it is being written live;
+rotated logs are included. A `tar` warning that another file changed during
+the read is treated as non-fatal and the archive is kept.
 
 Restore an archive:
 
