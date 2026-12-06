@@ -406,6 +406,72 @@ it. See the main README if you want to point the controller at an existing
 InfluxDB OSS v2 instance; do not add it to a basic install unless you are
 specifically doing long-term analytics.
 
+### Running InfluxDB in a container
+
+The simplest layout is a separate InfluxDB v2 container publishing port 8086
+on the host. The controller reaches it through Podman's host gateway rather
+than sharing a network with the controller container.
+
+Generate a token and password first; keep them out of shell history if this is
+a shared machine:
+
+```bash
+INFLUX_TOKEN="$(openssl rand -hex 32)"
+INFLUX_PASSWORD="$(openssl rand -hex 16)"
+```
+
+Create persistent volumes and initialise InfluxDB:
+
+```bash
+podman volume create influxdb2-data
+podman volume create influxdb2-config
+
+podman run -d --name influxdb   --restart unless-stopped   -p 8086:8086   -v influxdb2-data:/var/lib/influxdb2   -v influxdb2-config:/etc/influxdb2   -e DOCKER_INFLUXDB_INIT_MODE=setup   -e DOCKER_INFLUXDB_INIT_USERNAME=admin   -e DOCKER_INFLUXDB_INIT_PASSWORD="$INFLUX_PASSWORD"   -e DOCKER_INFLUXDB_INIT_ORG=evse   -e DOCKER_INFLUXDB_INIT_BUCKET=powerlog   -e DOCKER_INFLUXDB_INIT_ADMIN_TOKEN="$INFLUX_TOKEN"   -e DOCKER_INFLUXDB_INIT_RETENTION=0   docker.io/library/influxdb:2.7
+```
+
+The init variables are used only when the data volume is empty. They create
+the organisation, bucket and admin token automatically. Check it:
+
+```bash
+curl -fsS http://localhost:8086/health
+```
+
+Then point the controller at it. In the web UI or
+`data/config/config.yaml`:
+
+```yaml
+influxdb:
+  enabled: true
+  url: "http://host.containers.internal:8086"
+  token: "the-token-generated-above"
+  org: "evse"
+  bucket: "powerlog"
+```
+
+`host.containers.internal` is Podman's route to the host. With Docker use
+`host.docker.internal`; on a Linux Docker installation you may need the host
+gateway or host networking instead. The controller currently captures the
+InfluxDB settings at startup, so restart it after changing the URL, token,
+organisation or bucket.
+
+If you prefer container-to-container networking, attach InfluxDB to the
+controller's Podman network and use `http://influxdb:8086` instead. That is
+tighter, but the network is recreated with the controller compose project, so
+the InfluxDB container may need reconnecting after a compose update.
+
+InfluxDB data is not included in `./deploy/evse-container.sh backup`; that
+command backs up only the controller data. Export the InfluxDB volumes or use
+`influx backup` separately.
+
+The standalone container starts with `--restart unless-stopped`. If the
+controller is managed by a dedicated `evse-controller.service`, give InfluxDB
+its own user unit (for example with `podman generate systemd --new --name
+influxdb`) or add it to the same compose project; the controller unit does not
+manage this separate container.
+
+Do not publish port 8086 beyond the LAN. Keep the token private and back up
+the InfluxDB data separately from the controller data.
+
 ## Headless low-power host checklist
 
 Before moving production off a laptop, validate the deployment on the target

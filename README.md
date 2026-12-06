@@ -60,6 +60,8 @@ InfluxDB OSS v2 logging is **optional** and disabled by default. The dashboard,
 daily reports, planner history and learned state work from the local `data`
 directory without it. If you want long-term analytics, configure an existing
 InfluxDB v2 instance under `influxdb` in `config.yaml` or on the config page.
+For a containerised InfluxDB setup, including automatic token creation and the
+host gateway URL, see [CONTAINER_GUIDE.md](CONTAINER_GUIDE.md#influxdb).
 This project uses the InfluxDB v2 client API, not v1. The official
 documentation is here:
 
