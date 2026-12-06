@@ -131,7 +131,9 @@ Pass options to `install.sh` or `deploy/evse-container.sh install`:
 
 The installer writes the chosen values to `.env` in the project root. Compose
 reads that file on every command. Edit it directly if you prefer, or delete it
-to let the installer choose free host ports again.
+to let the installer choose free host ports again. The automatic choice is
+only made during `install`; `up` and `update` keep the existing mapping rather
+than moving the UI to a different port.
 
 The host ports do not have to match the ports inside the container: the app
 still listens on 5000, or its 5001 fallback, and the published host ports are

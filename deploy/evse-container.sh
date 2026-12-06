@@ -380,9 +380,9 @@ EOF
 update_cmd() {
     local old_image="" mode
     set_build_env
-    if [ "$(get_env EVSE_NETWORK_MODE bridge)" != "host" ]; then
-        ensure_ports
-    fi
+    # Do not choose new host ports here.  The old container may still be
+    # holding 5000/5001, and an update must recreate the existing mapping
+    # rather than quietly moving the UI somewhere else.
     old_image="$(compose images -q controller 2>/dev/null | head -n 1 || true)"
     mode="$(get_env EVSE_IMAGE_MODE pull)"
 
@@ -559,12 +559,7 @@ main() {
     case "$command" in
         install) install_cmd "$@" ;;
         update) update_cmd ;;
-        up)
-            if [ "$(get_env EVSE_NETWORK_MODE bridge)" != "host" ]; then
-                ensure_ports
-            fi
-            compose up -d
-            ;;
+        up) compose up -d ;;
         down) compose down ;;
         restart) compose restart ;;
         status) compose ps ;;
