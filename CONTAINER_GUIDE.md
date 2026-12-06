@@ -254,6 +254,18 @@ Restore stops the controller, validates the archive, replaces the contents of
 `/c/data`, starts the service again and waits for health. Take a fresh backup
 before restoring an old one if you may need the current configuration back.
 
+To test an archive without touching the live controller, restore it into a
+scratch directory instead:
+
+```bash
+mkdir -p /tmp/evse-restore-test
+./deploy/evse-container.sh restore --target /tmp/evse-restore-test   /path/to/evse-backup.tar.gz
+```
+
+That extracts the archive into the target directory and leaves the running
+controller, its volume and its configuration untouched. Inspect the target
+afterwards; delete it when finished.
+
 Put the backup command on a daily cron/systemd timer and copy the archive off
 the host. A backup that only lives on the same failing device is not a backup.
 
