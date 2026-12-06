@@ -78,15 +78,22 @@ compose() {
 # command when constructing that one-off `podman run`, which broke backup and
 # restore.  A direct engine run is simpler and works for a named volume or a
 # bind-mounted path.
-run_data_container() {
-    local image source
+run_data_container_on() {
+    local source="$1" image
+    shift
     image="$(get_env EVSE_IMAGE ghcr.io/robynrox/evse-controller:latest)"
+    "$ENGINE" run --rm -i -v "${source}:/c/data" \
+        --entrypoint sh "$image" "$@"
+}
+
+run_data_container() {
+    local source
     source="$(get_env EVSE_DATA_VOLUME evse-data)"
     if [ "$source" = "evse-data" ]; then
         # The compose file gives the logical volume this explicit name.
         source="evse-controller_data"
     fi
-    "$ENGINE" run --rm -i -v "${source}:/c/data"         --entrypoint sh "$image" "$@"
+    run_data_container_on "$source" "$@"
 }
 
 get_env() {
@@ -432,9 +439,39 @@ backup_cmd() {
 }
 
 restore_cmd() {
-    local input="${1:-}"
-    [ -n "$input" ] || die "usage: $0 restore <backup.tar.gz>"
+    local input="" target=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --target)
+                [ "$#" -ge 2 ] || die "--target needs a directory"
+                target="$2"
+                shift 2
+                ;;
+            *)
+                [ -z "$input" ] || die "usage: $0 restore [--target DIR] <backup.tar.gz>"
+                input="$1"
+                shift
+                ;;
+        esac
+    done
+    [ -n "$input" ] || die "usage: $0 restore [--target DIR] <backup.tar.gz>"
     [ -f "$input" ] || die "backup not found: $input"
+
+    if [ -n "$target" ]; then
+        target="$(absolute_path "$target")"
+        mkdir -p "$target"
+        echo "Restoring $input into $target without touching the live controller"
+        run_data_container_on "$target" -c '
+            set -e
+            cat > /tmp/evse-restore.tar.gz
+            tar tzf /tmp/evse-restore.tar.gz >/dev/null
+            find /c/data -mindepth 1 -delete
+            tar xzf /tmp/evse-restore.tar.gz -C /c/data
+            rm -f /tmp/evse-restore.tar.gz
+        ' < "$input"
+        echo "Scratch restore complete: $target"
+        return
+    fi
 
     echo "Stopping the controller before restoring $input"
     compose stop controller || true
@@ -470,7 +507,9 @@ Commands:
   pull                 Pull the configured image
   build                Build the image from this source tree
   backup [file]        Archive the data volume (default: backups/<timestamp>.tar.gz)
-  restore <file>       Stop, restore the data volume and start the service
+  restore [--target DIR] <file>
+                       Restore to the live volume, or extract into DIR for a
+                       non-destructive scratch test without stopping the service
 
 Install options:
   --data-dir PATH      Use a bind-mounted data directory instead of the named volume
