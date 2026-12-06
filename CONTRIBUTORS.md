@@ -7,5 +7,4 @@
 * Anonymous - Icons and visual design
 
 ## Development Assistance
-* Augment (AI Assistant) - Code review and development assistance in later stages
-* DeepSeek open source LLM deepseek-r1:14b - Local development assistance
+* DeepSeek models via OpenCode - Development assistance
