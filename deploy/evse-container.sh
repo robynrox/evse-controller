@@ -17,8 +17,6 @@ cd "$ROOT"
 
 ENV_FILE="$ROOT/.env"
 COMPOSE=()
-# docker compose and docker-compose support -T.  podman-compose does not.
-RUN_TTY=(-T)
 ENGINE=docker
 
 die() {
@@ -58,7 +56,6 @@ detect_compose() {
             # works without that socket.
             if command -v podman-compose >/dev/null 2>&1; then
                 COMPOSE=(podman-compose)
-                RUN_TTY=()
                 ENGINE=podman
                 return 0
             fi
@@ -76,14 +73,20 @@ compose() {
     "${COMPOSE[@]}" "$@"
 }
 
-# Run a one-off command in the controller image, without a TTY when the
-# provider supports disabling it (so archives are not corrupted).
-compose_run() {
-    if [ "${#RUN_TTY[@]}" -gt 0 ]; then
-        compose run "${RUN_TTY[@]}" "$@"
-    else
-        compose run "$@"
+# Run a one-off command against the controller data mount.  This deliberately
+# avoids `compose run`: podman-compose 1.0.6 mangles the compose healthcheck
+# command when constructing that one-off `podman run`, which broke backup and
+# restore.  A direct engine run is simpler and works for a named volume or a
+# bind-mounted path.
+run_data_container() {
+    local image source
+    image="$(get_env EVSE_IMAGE ghcr.io/robynrox/evse-controller:latest)"
+    source="$(get_env EVSE_DATA_VOLUME evse-data)"
+    if [ "$source" = "evse-data" ]; then
+        # The compose file gives the logical volume this explicit name.
+        source="evse-controller_data"
     fi
+    "$ENGINE" run --rm -i -v "${source}:/c/data"         --entrypoint sh "$image" "$@"
 }
 
 get_env() {
@@ -416,8 +419,7 @@ backup_cmd() {
     echo "Backing up the controller data volume to $output"
     # Run tar inside a throwaway container so the volume name and mount are
     # exactly the ones compose uses, without needing the service to be up.
-    if ! compose_run --rm --no-deps --entrypoint sh controller \
-        -c 'tar czf - -C /c/data .' > "$output"; then
+    if ! run_data_container -c 'tar czf - -C /c/data .' > "$output"; then
         rm -f "$output"
         die "backup failed"
     fi
@@ -439,7 +441,7 @@ restore_cmd() {
     echo "Restoring the data volume"
     # Save the stream, validate it, then replace the old contents.  Overlaying
     # an archive would leave files that did not exist when the backup was made.
-    compose_run --rm --no-deps --entrypoint sh controller -c '
+    run_data_container -c '
         set -e
         cat > /tmp/evse-restore.tar.gz
         tar tzf /tmp/evse-restore.tar.gz >/dev/null
