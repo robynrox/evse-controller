@@ -2,8 +2,8 @@
 
 **Status:** implemented behind `planner.soft_soc.enabled` (off by default).
 Linear penalties only; the configurable exponent and stateful urgency were
-deliberately left out. A backtest is still required before enabling it in live
-control.
+deliberately left out. The backtest is complete and a live trial is in
+progress.
 
 ## Why
 
@@ -156,6 +156,25 @@ days were slightly worse. The stronger penalty changed the dispatch towards
 more discharge and less time above 80%, which happened to earn more on those
 days, but the plan paid more comfort cost. Once comfort is deducted the result
 is monotonic and the case for a large penalty is much weaker.
+
+### Live trial, December 2026
+
+The first live trial uses a 35-87 band at 0.1p per percentage point per slot,
+with the existing 30-92 hard envelope and the 3p per-slot cap.
+
+On 7 December the pack was held at 31%, four points below the soft floor, and
+the plan reported a 0.4p comfort deduction for each slot until charging
+resumed. That is the expected linear low-side result:
+
+```text
+(35 - 31) * 0.1p = 0.4p per slot
+```
+
+This confirms the low-side linear penalty and per-slot accounting in live
+control. Still to observe are the high-side penalty, the readiness-target and
+forced/session exemptions, and whether a short economically justified
+excursion below 35% appears. The 3p cap cannot be reached with the current
+5pp maximum excursion on either side of the band.
 
 
 
