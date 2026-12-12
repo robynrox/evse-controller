@@ -161,7 +161,7 @@ Pass options to `install.sh` or `deploy/evse-container.sh install`:
 ./install.sh --host-network
 ./install.sh --data-dir /srv/evse-controller/data
 ./install.sh --port 5055 --fallback-port 5056
-./install.sh --tag 1.0.0
+./install.sh --tag 1.0.1
 ./install.sh --build
 ```
 
@@ -275,7 +275,7 @@ that instead. The pre-update backup stays in `backups/`.
 For a pinned release:
 
 ```bash
-./install.sh --tag 1.0.0
+./install.sh --tag 1.0.1
 ```
 
 ## Backup and restore
