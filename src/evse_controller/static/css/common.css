@@ -1,4 +1,11 @@
 /* Base layout */
+:root {
+    /* The controller UI is a light theme.  Without this, Safari can render
+       native date/time controls using its dark-mode text colour on the light
+       input background. */
+    color-scheme: light;
+}
+
 body {
     font-family: Arial, sans-serif;
     max-width: 800px;
@@ -95,6 +102,14 @@ input[type="datetime-local"] {
     border: 1px solid #ddd;
     border-radius: 4px;
     box-sizing: border-box;
+}
+
+input[type="date"],
+input[type="time"],
+input[type="datetime-local"] {
+    color: #222;
+    background-color: #fff;
+    -webkit-text-fill-color: #222;
 }
 
 input[type="checkbox"] {
