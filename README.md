@@ -1308,8 +1308,9 @@ from the net cost: the actual import and export already include the
 controller's behaviour, and summing the two would double-count.
 
 One JSON file is written atomically per day to `data/reports/daily/`, with the
-slot in progress flushed about every minute. On restart the partial slot
-resumes without bridging the downtime. A clock-change day still has 48 local
+slot in progress flushed at most every five minutes and immediately when a
+slot closes or a material change occurs. On restart the partial slot resumes
+without bridging the downtime. A clock-change day still has 48 local
 rows and is flagged: spring's missing hour has no coverage, and autumn's
 repeated hour lands in the same two rows. Daily totals remain correct because
 they sum measured energy.
