@@ -113,7 +113,10 @@ class Config:
                                 'low_penalty_p_per_percent_per_slot': 0.1,
                                 'high_penalty_p_per_percent_per_slot': 0.1,
                                 'max_penalty_p_per_slot': 3.0,
-                            }
+                            },
+                            'readiness': {
+                                'guard_slots': 1,
+                            },
                         },
                     }
             else:
@@ -1376,6 +1379,25 @@ class Config:
         ),
     )
 
+    #: Number of half-hour slots before the ready-by time in which the
+    #: readiness discharge floor rises to target + 0.5 pp.  One slot is the
+    #: default; the setting is deliberately tucked away in the advanced
+    #: configuration because most users should never need to change it.
+    READINESS_GUARD_SLOTS = property(
+        lambda self: max(
+            1,
+            self._get_config_int(
+                "planner.readiness", "guard_slots", 1
+            ),
+        ),
+        lambda self, value: self._set_config_int(
+            "planner.readiness",
+            "guard_slots",
+            max(1, self._as_int(value, 1)),
+            1,
+        ),
+    )
+
     # Maximum export power for Agile Outgoing (kW).  Default is the non-derated
     # Wallbox nameplate (7.2 kW).  The export decision is additionally capped by
     # the measured AC power at the configured discharge current, so a derated
@@ -2147,6 +2169,9 @@ class Config:
                     'max_penalty_p_per_slot': (
                         self.SOFT_SOC_MAX_PENALTY_P_PER_SLOT
                     ),
+                },
+                'readiness': {
+                    'guard_slots': self.READINESS_GUARD_SLOTS,
                 },
             },
             'logging': {

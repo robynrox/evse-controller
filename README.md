@@ -1242,21 +1242,28 @@ reason in the decision line.
 
 A one-off readiness target requests a state of charge by a ready-by date and
 time. The page is linked from the dashboard; the dashboard reports the active
-target but does not set it. Before the ready-by time the planner works towards
-the target. After that time the target becomes a discharge floor until the trip
-is marked complete or the car is unplugged, so the car may keep charging or
-discharge but not below the target. **Trip complete / UNPLUG** removes the
-target and pauses the Wallbox until the plug is removed; a physical unplug
-after the ready-by time also completes it. A target above the configured charge
-cap is clamped and a warning is shown. If the target is unreachable, the
-controller charges at maximum in every feasible slot before the deadline,
-prioritising surety over cost, and reports the shortfall. After the ready-by
-time the target becomes a floor: below it the controller charges at maximum
-until the target is reached, at the target it may idle or charge but never
-discharge, and above the target normal optimisation resumes with discharge
-stopping at the target. A full-power slot that would overshoot the charge cap
-is modelled as ending at the cap, because the pack stops there; the plan does
-not pick a weaker current just to land underneath it. Targets persist
+target but does not set it. Before the guard window the planner works towards
+the target but may still discharge below it if there is time to recharge
+cheaply before the guard begins. **Trip complete / UNPLUG** removes the target
+and pauses the Wallbox until the plug is removed; a physical unplug after the
+ready-by time also completes it. A target above the configured charge cap is
+clamped and a warning is shown. If the target is unreachable, the controller
+charges at maximum in every feasible slot before the deadline, prioritising
+surety over cost, and reports the shortfall.
+
+The final part of the approach is a **guard window**. Its default is the last
+half-hour slot before the ready-by time; the length is an integer number of
+half-hour slots, at least one, in the hidden advanced readiness setting. In
+the guard window the terminal target is still the requested SoC, but the
+discharge floor is raised by 0.5 pp. The controller therefore charges to the
+target if it is below it, but stops discharging at 0.5 pp above it; it does not
+aim for the extra 0.5 pp when charging. After the ready-by time the target
+becomes a floor: below it the controller charges at maximum until the target is
+reached, at the target it may idle or charge but never discharge, and above the
+target normal optimisation resumes with discharge stopping at the target plus
+0.5 pp. A full-power slot that would overshoot the charge cap is modelled as
+ending at the cap, because the pack stops there; the plan does not pick a
+weaker current just to land underneath it. Targets persist
 in `data/state/ev_readiness.json`.
 
 The same page also has a **weekly schedule** for a regular departure. Each

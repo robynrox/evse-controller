@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "evse-controller"
-version = "1.0.1"
+version = "1.1.0"
 description = "EVSE Controller with Wallbox Quasar support"
 authors = ["Robyn <robynrox@users.noreply.github.com>"]
 packages = [

@@ -5985,7 +5985,7 @@ class TestShadowPlannerAndEstimator:
             item["follow_hybrid_floors"] for item in run["inputs"]
         )
 
-    def test_shadow_plan_runs_once_per_slot_until_the_soc_moves(
+    def test_shadow_plan_runs_once_per_slot_regardless_of_soc(
         self, tmp_path
     ):
         with patch.object(
@@ -6007,10 +6007,14 @@ class TestShadowPlannerAndEstimator:
         tariff.get_control_state(create_test_state(60), 12 * 60)
         assert len(tariff._history.runs_for_day(today)) == 1
 
-        # A report more than 3% away means the old plan is no longer about
-        # the same battery state, so plan again in the same slot.
+        # A different SoC is a different policy state, not a reason to
+        # re-solve the horizon.  The live policy lookup handles it.
         tariff.get_control_state(create_test_state(64), 12 * 60)
-        assert len(tariff._history.runs_for_day(today)) == 2
+        assert len(tariff._history.runs_for_day(today)) == 1
+        assert tariff._live_policy_cells is not None
+        assert tariff._dp_control_result(
+            create_test_state(64), 12 * 60
+        ) is not None
 
     def test_learning_mode_off_disables_preview(self, monkeypatch):
         monkeypatch.setattr(
@@ -6259,6 +6263,127 @@ class TestShadowPlannerAndEstimator:
         assert result.actions[0].current_a == pytest.approx(
             slots[0].max_charge_current_a
         )
+
+    def test_readiness_guard_floor_applies_only_in_the_last_slot(self):
+        from evse_controller.planner.dp import PlannerSlot
+        from evse_controller.planner.inputs import PlannerInput
+
+        tariff = _build_tariff()
+        now = datetime(2026, 11, 16, 10, 0)
+        slots = tuple(
+            PlannerSlot(
+                start=now + timedelta(minutes=30 * index),
+                slot=20 + index,
+                import_p=20.0,
+                export_p=5.0,
+                load_kw=0.5,
+                load_samples=((0.5, 1.0),),
+                load_source="profile",
+                max_discharge_current_a=16.0,
+            )
+            for index in range(4)
+        )
+        planner_input = PlannerInput(
+            day=now.date(),
+            slots=slots,
+            initial_soc=50.0,
+            target_soc=None,
+            source_name="test",
+        )
+        target = EvReadinessTarget(80, now + timedelta(hours=1))
+
+        planned, result, info = tariff._readiness_plan(
+            planner_input, target
+        )
+
+        assert result is not None
+        assert info["guard_slots"] == 1
+        assert info["guard_start"] == "2026-11-16T10:30:00"
+        assert info["floor"] == pytest.approx(80.5)
+        assert planned.target_soc is None
+        assert tariff._last_plan_policy_cells is not None
+        guard_cells = tariff._last_plan_policy_cells[21]
+        for cell in guard_cells:
+            action = cell.action
+            if action is None or action.kind == "idle":
+                continue
+            if action.kind == "charge":
+                continue
+            assert action.soc_after >= 80.5 - 1e-9
+
+        post_cells = tariff._last_plan_policy_cells[22]
+        assert post_cells[799].action.kind == "charge"
+        assert post_cells[800].action.kind != "charge"
+
+    def test_readiness_floor_blocks_only_in_guard_and_after(
+        self, monkeypatch
+    ):
+        tariff = _build_tariff()
+        target = EvReadinessTarget(
+            80, datetime(2026, 12, 13, 11, 0)
+        )
+        monkeypatch.setattr(
+            ev_readiness_store, "active", lambda: target
+        )
+        discharge = (ControlState.DISCHARGE, 5, 5, "test")
+
+        assert not tariff._readiness_floor_blocks(
+            create_test_state(79),
+            datetime(2026, 12, 13, 10, 15),
+            discharge,
+        )
+        assert tariff._readiness_floor_blocks(
+            create_test_state(80),
+            datetime(2026, 12, 13, 10, 45),
+            discharge,
+        )
+        assert not tariff._readiness_floor_blocks(
+            create_test_state(81),
+            datetime(2026, 12, 13, 10, 45),
+            discharge,
+        )
+        assert tariff._readiness_floor_blocks(
+            create_test_state(80),
+            datetime(2026, 12, 13, 11, 5),
+            discharge,
+        )
+        assert tariff._readiness_floor_blocks(
+            create_test_state(-1),
+            datetime(2026, 12, 13, 10, 45),
+            discharge,
+        )
+
+        from evse_controller.planner.soc_estimator import SocEstimator
+
+        tariff._soc_estimator = SocEstimator(
+            80.0,
+            capacity_kwh=tariff.SOC_CAPACITY_KWH,
+            at=datetime(2026, 12, 13, 10, 0),
+        )
+        assert tariff._readiness_floor_blocks(
+            create_test_state(90),
+            datetime(2026, 12, 13, 10, 45),
+            discharge,
+        )
+
+    def test_readiness_charge_override_uses_fractional_time(
+        self, monkeypatch
+    ):
+        tariff = _build_tariff()
+        target = EvReadinessTarget(
+            80, datetime(2026, 12, 13, 11, 0)
+        )
+        monkeypatch.setattr(
+            ev_readiness_store, "active", lambda: target
+        )
+
+        # At 10:31 there are 29 minutes left, not zero slots.  A 0.1 pp
+        # shortfall is easily reachable at maximum charge, so the override
+        # must not force maximum current for the rest of the slot.
+        assert tariff._readiness_charge_override(
+            create_test_state(79.9),
+            datetime(2026, 12, 13, 10, 31),
+        ) is None
 
     def test_readiness_plan_ignores_a_target_beyond_the_horizon(self):
         from evse_controller.planner.dp import PlannerSlot

@@ -693,10 +693,10 @@ completed fixes.
   guides. Cells within 1p of the next-best mode are hatched as near-ties.
   Policies are replayed from recorded run inputs; old runs without planner
   parameters show a caveat, and a run with no load profile shows a prominent
-  no-load warning. A run with a readiness target is rebuilt in two phases at
-  the ready-by slot: the terminal target before it and the one-way surety
-  threshold/floor after it, so the heatmap matches the recorded plan rather
-  than treating the deadline as the horizon end.
+  no-load warning. A run with a readiness target is rebuilt in the same
+  approach, guard and post-deadline phases as the live plan, so the heatmap
+  matches the recorded plan rather than treating the deadline as the horizon
+  end.
 - **Learning mode** is the user-facing name for the DP planner.
   `learning.mode` accepts `preview` (default), `control_hist`, `control_comp`
   or `off`; `control` is an alias for `control_hist`. Preview is
@@ -806,20 +806,27 @@ completed fixes.
   (`target_soc_percent`, `ready_by`, status) in
   `data/state/ev_readiness.json`. `/ev-readiness` sets, cancels and completes
   them; the dashboard only reports the active target and links to the page.
-  The shadow planner splits at the ready-by slot: the first phase plans to the
-  target, the second keeps it as a discharge floor until the trip is complete.
-  The heuristic fallback forces charge when the target is due or at risk and
-  blocks discharge at the floor. An explicit **Trip complete / UNPLUG** action
-  completes the target and pauses until disconnect; a physical unplug after
-  ready-by also completes it. Targets above the charge cap are clamped;
-  unreachable targets charge at maximum in every feasible slot before the
-  deadline, prioritising surety over cost, and report the shortfall. After
-  the deadline the target becomes a floor with a one-way surety rule: below
-  it only maximum charge is allowed, at it discharge is excluded, and above
-  it normal optimisation resumes with discharge stopping at the target. A
-  full-power slot that would cross the charge cap is clamped to the cap in
-  the model, so the plan keeps the maximum current instead of choosing a
-  weaker one to land just underneath it. The recurring weekly schedule is
+  The shadow planner uses an approach phase, a guard window and a
+  post-deadline phase. The approach may discharge below the target if it can
+  still recharge by the start of the guard. The guard window is one half-hour
+  slot by default (`planner.readiness.guard_slots`, an integer of at least 1,
+  hidden in the advanced configuration); it keeps the target as the terminal
+  target but raises the discharge floor to target + 0.5 pp, so charging stops
+  at the target while discharge stops 0.5 pp above it. The heuristic fallback
+  forces charge when the target is due or at risk and blocks discharge at the
+  floor. An explicit **Trip complete / UNPLUG** action completes the target
+  and pauses until disconnect; a physical unplug after ready-by also completes
+  it. Targets above the charge cap are clamped; unreachable targets charge at
+  maximum in every feasible slot before the deadline, prioritising surety over
+  cost, and report the shortfall. After the deadline the target becomes a
+  floor with a one-way surety rule: below it only maximum charge is allowed,
+  at it discharge is excluded, and above it normal optimisation resumes with
+  discharge stopping at target + 0.5 pp. A full-power slot that would cross
+  the charge cap is clamped to the cap in the model, so the plan keeps the
+  maximum current instead of choosing a weaker one to land just underneath
+  it. The recorded planner path is for reporting; live control looks up the
+  current SoC in the DP policy surface within the slot and only re-solves at
+  slot boundaries or flagged events. The recurring weekly schedule is
   implemented in `ev_readiness_schedule.py`: events select weekdays, a
   target time on the hour/half hour, a target SoC and a hold in 30-minute
   steps. The control loop materialises the next occurrence inside a 24-hour

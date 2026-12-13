@@ -35,6 +35,10 @@ class SocEstimate:
     last_reported_soc: Optional[float] = None
     last_update: Optional[datetime] = None
     last_observation: Optional[datetime] = None
+    #: When a valid BMS report was last *received*.  Unlike
+    #: ``last_observation`` this advances even when the reported integer has
+    #: not changed, so it is the right value for a staleness check.
+    last_report_at: Optional[datetime] = None
     last_innovation: Optional[float] = None
     observations: int = 0
 
@@ -86,6 +90,7 @@ class SocEstimator:
             soc_percent=self._clamp(float(initial_soc_percent)),
             variance=max(0.0, variance),
             last_update=at,
+            last_report_at=at,
         )
 
     # -- state ---------------------------------------------------------
@@ -224,10 +229,21 @@ class SocEstimator:
             prior_variance * (1.0 - max(0.0, min(1.0, effective_gain))),
         )
         self._state.last_reported_soc = reported
-        self._state.last_observation = at or datetime.now()
+        stamp = at or datetime.now()
+        self._state.last_observation = stamp
+        self._state.last_report_at = stamp
         self._state.last_innovation = innovation
         self._state.observations += 1
         return correction
+
+    def note_report(self, *, at: Optional[datetime] = None) -> None:
+        """Record that a valid report was received without changing the SoC.
+
+        The Wallbox reports whole percentages, so the value may be unchanged
+        for many control cycles while the BMS is still reporting normally.
+        This timestamp is what a staleness check should use.
+        """
+        self._state.last_report_at = at or datetime.now()
 
     # -- persistence ---------------------------------------------------
 
@@ -244,6 +260,11 @@ class SocEstimator:
             "last_observation": (
                 self._state.last_observation.isoformat()
                 if self._state.last_observation is not None
+                else None
+            ),
+            "last_report_at": (
+                self._state.last_report_at.isoformat()
+                if self._state.last_report_at is not None
                 else None
             ),
             "last_innovation": self._state.last_innovation,
@@ -275,6 +296,7 @@ class SocEstimator:
         for key, attribute in (
             ("last_update", "last_update"),
             ("last_observation", "last_observation"),
+            ("last_report_at", "last_report_at"),
         ):
             text = payload.get(key)
             if text:

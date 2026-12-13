@@ -1203,6 +1203,20 @@ class TestExplicitSocFloors:
         assert soft["floor_percent"] == 50
         assert soft["ceiling_percent"] == 80
 
+    def test_readiness_guard_defaults_to_one_slot_and_clamps(self):
+        config = self._config()
+
+        assert config.READINESS_GUARD_SLOTS == 1
+        assert (
+            config.as_dict()["planner"]["readiness"]["guard_slots"] == 1
+        )
+
+        config.READINESS_GUARD_SLOTS = 0
+        assert config.READINESS_GUARD_SLOTS == 1
+
+        config.READINESS_GUARD_SLOTS = 2.6
+        assert config.READINESS_GUARD_SLOTS == 3
+
 
 class TestWeatherConfig:
     """Weather geometry is optional and has no hidden defaults."""

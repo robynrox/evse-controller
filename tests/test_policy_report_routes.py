@@ -413,12 +413,39 @@ def test_context_reconstructs_the_readiness_phase_split():
     # At the target discharge is blocked; above it discharge is allowed but
     # cannot cross the target.
     at_target = ctx.policy.cells[2][120]  # 60%
-    above_target = ctx.policy.cells[2][122]  # 61%
+    above_target = ctx.policy.cells[2][130]  # 65%
     assert at_target.action is not None
     assert at_target.action.kind != "discharge"
     assert above_target.action is not None
     assert above_target.action.kind == "discharge"
-    assert above_target.action.soc_after >= 60.0 - 1e-9
+    assert above_target.action.soc_after >= 60.5 - 1e-9
+
+
+def test_context_reconstructs_the_guard_phase():
+    run = _run(with_params=True)
+    run["target_soc"] = 60.0
+    run["planner"]["target_soc_percent"] = 60.0
+    run["readiness"] = {
+        "target_soc": 60.0,
+        "ready_by": "2026-11-08T01:00:00",
+        "guard_start": "2026-11-08T00:30:00",
+        "guard_slots": 1,
+        "floor": 60.5,
+        "status": "active",
+    }
+
+    ctx = _build_context(run)
+
+    assert len(ctx.policy_phases) == 3
+    assert [phase[0] for phase in ctx.policy_phases] == [0, 1, 2]
+    assert ctx.policy_phases[1][1].discharge_floor_percent == pytest.approx(
+        60.5
+    )
+    assert ctx.policy_phases[2][1].discharge_floor_percent == pytest.approx(
+        60.5
+    )
+    assert ctx.deadline_index == 2
+    assert ctx.max_charge_below == pytest.approx(60.0)
 
 
 def test_context_reconstructs_the_post_deadline_surety_mode():
@@ -439,7 +466,7 @@ def test_context_reconstructs_the_post_deadline_surety_mode():
     assert ctx.max_charge_below == pytest.approx(80.0)
     assert ctx.planner.target_soc_percent is None
     assert ctx.planner.max_charge_below_percent == pytest.approx(80.0)
-    assert ctx.planner.discharge_floor_percent == pytest.approx(80.0)
+    assert ctx.planner.discharge_floor_percent == pytest.approx(80.5)
     cell = ctx.policy.cells[0][110]  # 55%
     assert cell.action is not None
     assert cell.action.kind == "charge"
