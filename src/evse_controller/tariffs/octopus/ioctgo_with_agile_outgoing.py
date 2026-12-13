@@ -1122,7 +1122,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             return None
 
         policy = self._selected_policy()
-        cells = policy.get(current_slot) if policy else None
+        cells = (
+            policy.get((now.date(), current_slot))
+            if policy
+            else None
+        )
         if cells:
             soc = None
             if self._soc_estimator is not None:
@@ -2689,8 +2693,14 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             return None
         cells = {}
         for index, slot in enumerate(policy.slots):
-            key = slot.slot if slot.slot >= 0 else index
-            cells[int(key)] = policy.cells[index]
+            # Slot numbers wrap at midnight, so a target/horizon that
+            # crosses into tomorrow can contain the same 0-47 slot number
+            # twice.  Key by day and slot so tomorrow's guard/post cells do
+            # not overwrite today's live cell.
+            slot_number = slot.slot if slot.slot >= 0 else index
+            cells[(slot.start.date(), int(slot_number))] = (
+                policy.cells[index]
+            )
         return cells or None
 
     def _readiness_plan(self, planner_input, target):

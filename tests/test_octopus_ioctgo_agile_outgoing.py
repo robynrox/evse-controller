@@ -6302,7 +6302,7 @@ class TestShadowPlannerAndEstimator:
         assert info["floor"] == pytest.approx(80.5)
         assert planned.target_soc is None
         assert tariff._last_plan_policy_cells is not None
-        guard_cells = tariff._last_plan_policy_cells[21]
+        guard_cells = tariff._last_plan_policy_cells[(now.date(), 21)]
         for cell in guard_cells:
             action = cell.action
             if action is None or action.kind == "idle":
@@ -6311,9 +6311,65 @@ class TestShadowPlannerAndEstimator:
                 continue
             assert action.soc_after >= 80.5 - 1e-9
 
-        post_cells = tariff._last_plan_policy_cells[22]
+        post_cells = tariff._last_plan_policy_cells[(now.date(), 22)]
         assert post_cells[799].action.kind == "charge"
         assert post_cells[800].action.kind != "charge"
+
+    def test_readiness_policy_cells_do_not_collide_across_midnight(self):
+        from evse_controller.planner.dp import PlannerSlot
+        from evse_controller.planner.inputs import PlannerInput
+
+        tariff = _build_tariff()
+        today = datetime(2026, 11, 16, 16, 0)
+        tomorrow = datetime(2026, 11, 17)
+
+        def slot(start, number):
+            return PlannerSlot(
+                start=start,
+                slot=number,
+                import_p=20.0,
+                export_p=5.0,
+                load_kw=0.5,
+                load_samples=((0.5, 1.0),),
+                load_source="profile",
+                max_charge_current_a=16.0,
+                max_discharge_current_a=16.0,
+            )
+
+        slots = (
+            slot(today, 32),
+            slot(today + timedelta(minutes=30), 33),
+            slot(tomorrow.replace(hour=8, minute=30), 17),
+            slot(tomorrow.replace(hour=9, minute=0), 18),
+            slot(tomorrow.replace(hour=9, minute=30), 19),
+            slot(tomorrow.replace(hour=16, minute=0), 32),
+        )
+        planner_input = PlannerInput(
+            day=today.date(),
+            slots=slots,
+            initial_soc=60.0,
+            target_soc=None,
+            source_name="test",
+        )
+        target = EvReadinessTarget(
+            60, tomorrow.replace(hour=9, minute=30)
+        )
+
+        _, result, _ = tariff._readiness_plan(
+            planner_input, target
+        )
+
+        cells = tariff._last_plan_policy_cells
+        today_key = (today.date(), 32)
+        tomorrow_key = (tomorrow.date(), 32)
+        assert today_key in cells
+        assert tomorrow_key in cells
+        assert today_key != tomorrow_key
+        state = int(round(result.actions[0].soc_before / 0.1))
+        assert (
+            cells[today_key][state].action.kind
+            == result.actions[0].kind
+        )
 
     def test_readiness_floor_blocks_only_in_guard_and_after(
         self, monkeypatch
