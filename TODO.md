@@ -21,6 +21,10 @@
       lazily per write.
 - [ ] Document the "external controller / backend" setup path (learning mode
       off, MQTT/REST command contract, and what the scheduler may still do)
+- [ ] Add partial-slot maximum-power charge and discharge arcs so the DP can
+      charge/discharge at maximum until a target, cap or floor and then idle,
+      instead of approximating a partial slot with a lower constant current.
+      Design note: [`reports/dp/PARTIAL_MAX_ARCS.md`](reports/dp/PARTIAL_MAX_ARCS.md)
 
 ## Low Priority
 - [ ] Daily graph/data export at the end of each day (HTML, PNG or CSV;
