@@ -588,7 +588,10 @@ completed fixes.
   versus reported SoC, actual EVSE energy, heuristic mode, prices and sessions,
   SoC MAE/bias/worst error, planned versus actual cost and energy, CSV and JSON.
   It uses the latest plan run that had started by each slot, so the page shows
-  what was believed at the time rather than a hindsight fit.
+  what was believed at the time rather than a hindsight fit. Proposed
+  midnight/latest/slot-start bases, actual-current tracking and visited-cell
+  policy overlays are recorded in
+  [`reports/plan/PLAN_DAY_VIEW.md`](reports/plan/PLAN_DAY_VIEW.md).
 - `web/value_report_routes.py` serves `/reports/value`: measured battery
   throughput, equivalent full cycles, charge/discharge/round-trip efficiency,
   SoC range, money and saving per cycle over 7/30/90 days, with CSV and JSON.

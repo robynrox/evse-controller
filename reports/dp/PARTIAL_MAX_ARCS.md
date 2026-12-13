@@ -50,6 +50,30 @@ The real issue is that the DP cannot express:
 
 A lower constant current is the current workaround.
 
+## Actual charge-current observation
+
+The measured charge history at the time of writing contains only 3 A, 4 A and
+16 A charging.  That matches the two real modes: minimum solar harvest at
+3–4 A and maximum grid charging at 16 A.  It does **not** mean the controller
+has charged at 5–15 A, even though the policy surface contains many such
+cells.
+
+The policy graph is a counterfactual decision surface: it shows the best
+action from every SoC state, including states that are never visited.  The
+plan history does contain lower-current charge paths, but many of those are
+future-slot actions that are replaced before execution, or paths that differ
+from the live policy lookup.
+
+This observation supports two things:
+
+1. the lower constant-current charge arcs are mostly a partial-slot
+   approximation or a near-tie, not a normal operating mode;
+2. the plan report should distinguish **planned**, **slot-start selected**
+   and **actually executed** behaviour.
+
+See [`reports/plan/PLAN_DAY_VIEW.md`](../plan/PLAN_DAY_VIEW.md) for the
+proposed day-view and visited-cell work.
+
 ## Desired behaviour
 
 For a grid-charge slot with no useful solar to follow:
