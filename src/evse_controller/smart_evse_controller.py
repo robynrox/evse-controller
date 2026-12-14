@@ -376,6 +376,22 @@ def _reported_soc() -> Optional[float]:
         return None
 
 
+def _reconnect_anchor_soc() -> Optional[float]:
+    """The freshest usable SoC for anchoring a reconnect estimate.
+
+    The unfiltered register is preferred: the validated ``battery_level`` can
+    still be the last known value from before the car was driven.  A raw value
+    below the hardware-valid floor is not used as a pack anchor.
+    """
+    try:
+        raw = _valid_soc(evseController.getRawBatteryChargeLevel())
+    except Exception:
+        raw = None
+    if raw is not None and raw >= VALID_SOC_FLOOR_PERCENT:
+        return raw
+    return _reported_soc()
+
+
 def _reconnect_soc_pending() -> bool:
     """Whether a reconnect is still waiting to establish a usable SoC."""
     return (
@@ -416,6 +432,7 @@ def _record_vehicle_disconnect() -> None:
     }
     _last_vehicle_disconnect = event
     _record_vehicle_event(event)
+    _note_vehicle_departed()
 
 
 def _start_vehicle_reconnect() -> None:
@@ -534,12 +551,37 @@ def _note_vehicle_returned(when: datetime) -> None:
     note = getattr(tariff, "note_vehicle_returned", None)
     if callable(note):
         try:
-            note()
+            note(_reconnect_anchor_soc())
+        except TypeError:
+            # Other tariff implementations may only have the older no-arg
+            # hook; still rebuild their plan.
+            try:
+                note()
+            except Exception as exc:
+                warning(
+                    "CONTROL: could not rebuild the plan after the EV "
+                    f"returned: {exc}"
+                )
         except Exception as exc:
             warning(
                 "CONTROL: could not rebuild the plan after the EV returned: "
                 f"{exc}"
             )
+
+
+def _note_vehicle_departed() -> None:
+    """Tell the active tariff that the car has left; clear stale estimates."""
+    tariff = tariffManager.get_tariff()
+    note = getattr(tariff, "note_vehicle_departed", None)
+    if not callable(note):
+        return
+    try:
+        note()
+    except Exception as exc:
+        warning(
+            "CONTROL: could not clear the SoC estimate after the EV left: "
+            f"{exc}"
+        )
 
 
 def _begin_soc_probe() -> None:
@@ -682,6 +724,10 @@ def _check_evse_transition() -> None:
     ):
         _reconnect_candidate_since = None
         _start_vehicle_reconnect()
+        # Anchor the observer to the measured return SoC even when OCPP owns
+        # the actuator.  Waiting for the SMART probe here left the DP planning
+        # from the pre-trip estimate for the whole OCPP session.
+        _note_vehicle_returned(datetime.now())
         _awaiting_reconnect = True
 
     if (

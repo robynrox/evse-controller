@@ -8438,3 +8438,69 @@ class TestVehicleReturn:
         assert agile_tariff._last_plan_soc == -1
         assert agile_tariff._prev_battery_level == -1
         assert agile_tariff._last_dp_action is None
+
+    def test_departure_clears_the_soc_estimate(self, agile_tariff):
+        from evse_controller.planner.soc_estimator import SocEstimator
+
+        agile_tariff._shadow_enabled = True
+        agile_tariff._soc_estimator = SocEstimator(
+            94.0,
+            capacity_kwh=agile_tariff.SOC_CAPACITY_KWH,
+            at=agile_tariff.get_current_datetime(),
+        )
+
+        agile_tariff.note_vehicle_departed()
+
+        assert agile_tariff._soc_estimator is None
+        assert agile_tariff._last_reported_soc is None
+        assert agile_tariff._last_shadow_run is None
+        assert agile_tariff._shadow_force_replan is True
+
+    def test_return_anchors_the_estimator_to_the_measured_soc(
+        self, agile_tariff
+    ):
+        agile_tariff.note_vehicle_returned(22.0)
+
+        assert agile_tariff._soc_estimator is not None
+        assert agile_tariff._soc_estimator.soc_percent == pytest.approx(
+            22.0
+        )
+        assert agile_tariff._last_reported_soc == pytest.approx(22.0)
+
+    def test_large_soc_jump_reanchors_while_connected(self, agile_tariff):
+        from evse_controller.planner.soc_estimator import SocEstimator
+
+        agile_tariff._shadow_enabled = True
+        agile_tariff._record_soc_history = lambda now: None
+        now = agile_tariff.get_current_datetime()
+        agile_tariff._soc_estimator = SocEstimator(
+            94.0,
+            capacity_kwh=agile_tariff.SOC_CAPACITY_KWH,
+            at=now,
+        )
+        state = create_test_state(22)
+        state.evse_state = EvseState.CHARGING
+        state._actual_modbus_state = EvseState.CHARGING
+
+        agile_tariff._update_soc_estimator(state, now)
+
+        assert agile_tariff._soc_estimator.soc_percent == pytest.approx(
+            22.0
+        )
+
+    def test_disconnected_state_clears_the_estimate(self, agile_tariff):
+        from evse_controller.planner.soc_estimator import SocEstimator
+
+        agile_tariff._shadow_enabled = True
+        now = agile_tariff.get_current_datetime()
+        agile_tariff._soc_estimator = SocEstimator(
+            94.0,
+            capacity_kwh=agile_tariff.SOC_CAPACITY_KWH,
+            at=now,
+        )
+        state = create_test_state(94)
+        state.evse_state = EvseState.DISCONNECTED
+
+        agile_tariff._update_soc_estimator(state, now)
+
+        assert agile_tariff._soc_estimator is None

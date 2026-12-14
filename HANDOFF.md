@@ -565,14 +565,18 @@ completed fixes.
 - The DP is implemented in `planner/dp.py` (pure Python, integer currents,
   measured current-dependent efficiency) with the input builder in
   `planner/inputs.py`. It is running in **shadow mode** from
-  `IOctGoWithAgileOutgoingTariff.get_control_state`: it runs at most once per
-  slot, or again if the reported SoC moves by more than 3%, and it never
-  changes the heuristic's control decision. `ENABLE_SHADOW_PLANNER` turns it
-  off globally; tests disable it and enable it per instance.
+  `IOctGoWithAgileOutgoingTariff.get_control_state`: it re-solves at slot
+  boundaries and on flagged events, then looks up the policy surface for the
+  current estimated SoC within the slot. It never changes the heuristic's
+  control decision. `ENABLE_SHADOW_PLANNER` turns it off globally; tests
+  disable it and enable it per instance.
 - The continuous SoC estimator (`planner/soc_estimator.py`) integrates the
   measured Wallbox AC power through the efficiency model and anchors to the
   coarse Wallbox report with a capped Kalman correction. It is persisted in
-  the tariff state so a restart resumes from the same estimate.
+  the tariff state for diagnostics but deliberately not restored across a
+  restart; the first valid report seeds it. An unplug clears it, a confirmed
+  reconnect anchors to the freshest raw/valid report, and a 10 pp or larger
+  report jump while connected re-anchors it and forces a replan.
 - `planner/history.py` appends what the planner saw and chose, one SoC sample
   per slot, and the heuristic mode in force, to
   `data/state/planner_history/YYYY-MM-DD.{runs,soc,decisions}.jsonl`. JSONL was
@@ -1135,9 +1139,11 @@ prices need no special case; maximum charge simply becomes optimal.
   integer.  Wallbox reports often step by 2–3%, so the estimator integrates AC
   power through the measured efficiency and applies a capped scalar Kalman
   correction when a report changes.  It carries a variance and exposes
-  lower/upper bounds for discharge/charge decisions; the state is persisted so
-  a restart continues from the same estimate.  The DP starts from the
-  estimate, while the reported value remains the anchor.
+  lower/upper bounds for discharge/charge decisions.  The state is persisted
+  for diagnostics but not restored across a restart.  An unplug clears it; a
+  reconnect anchors to the freshest raw/valid report; a 10 pp or larger jump
+  while connected re-anchors it.  The DP starts from the estimate, while the
+  reported value remains the anchor.
 - Minimum sustained AC current is about 3 A (~0.7 kW). Model allowed power as
   `0 ∪ [P_min, P_max]`, or allow fractional average power and cost the
   efficiency penalty.

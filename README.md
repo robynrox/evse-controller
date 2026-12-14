@@ -1375,8 +1375,17 @@ grid cost. The value is recorded as
 The SoC estimate is continuous: the estimator integrates measured Wallbox AC
 power through the current-dependent efficiency model, then applies a capped
 Kalman correction when the Wallbox reports a new integer percentage. The
-2–3% steps in those reports therefore do not cause the estimate to jump. The
-estimate is saved in the tariff state and restored after a restart.
+2–3% steps in those reports therefore do not cause the estimate to jump.
+
+An unplug clears the estimate: the car may be driven while away, so the
+pre-trip value cannot seed the next plan. A confirmed reconnect re-anchors to
+the freshest raw/valid report instead of waiting for the Kalman correction to
+walk down from the old value. A reported jump of 10 percentage points or more
+while connected is treated the same way, because that is a real pack state
+change rather than filter noise. Repeated unchanged reports still feed the
+filter while it is catching up, then revert to freshness tracking only. The
+estimate is saved for diagnostics but deliberately not restored across a
+process restart; the first valid report seeds it.
 
 ##### Learning mode
 
@@ -1473,8 +1482,9 @@ The heuristic's own dashboard line shows the **armed policy** — the solar
 charge floor and the house gate — rather than the live “waiting for surplus”
 state. That keeps it stable within a half-hour slot; the detailed answer still
 says whether the live surplus has reached the floor. The line changes when the
-plan is recomputed: a new slot, a significant SoC change, an unplug/replug, or
-a new price/plan result. Heuristic is safe to leave on, but it does not
+plan is recomputed: a new slot, an unplug/replug, or a new price/plan result.
+Within a slot the DP policy surface is looked up for the current estimated
+SoC instead of re-solving the whole horizon. Heuristic is safe to leave on, but it does not
 actuate. In a control mode the heuristic still runs as the observer, so the
 Explanation page describes its decision; the dashboard line and the actuator
 follow the DP action.

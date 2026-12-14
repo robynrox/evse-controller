@@ -308,6 +308,16 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
     #: but without a report it is not safe to keep exporting near the target.
     READINESS_STALE_SOC_SECONDS = 15 * 60.0
 
+    #: A reported SoC jump larger than this is a real state change (for
+    #: example the car was driven while unplugged), not filter noise.  Re-anchor
+    #: instead of applying the small per-report correction cap repeatedly.
+    LARGE_SOC_JUMP_PERCENT = 10.0
+
+    #: While the estimate is within this distance of a repeated report, do not
+    #: feed the same value into the filter on every control tick.  If it is
+    #: further away, keep observing until it converges.
+    REPEAT_REPORT_CONVERGE_PERCENT = 0.5
+
     #: Allow peak-rate grid charging to meet later high-value exports.  The
     #: off-peak/session charging paths are unaffected; this only gates the
     #: extra pre-export top-up.
@@ -880,7 +890,40 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         info(f"IOCTGO_AGILEOUT: Learning mode set to {value}")
         return value
 
-    def note_vehicle_returned(self) -> None:
+    def note_vehicle_departed(self) -> None:
+        """Forget the pack estimate when the car leaves the charger.
+
+        The car may be driven for many miles while unplugged, so the
+        pre-departure Kalman estimate is not a valid starting SoC when it
+        returns.  Clear it and force the next plan from the measured reconnect
+        report.
+        """
+        had_estimate = self._soc_estimator is not None
+        self._shadow_force_replan = True
+        self._last_shadow_slot = -1
+        self._last_shadow_soc = None
+        self._last_plan_slot = -1
+        self._last_plan_soc = -1
+        self._prev_battery_level = -1
+        self._last_dp_action = None
+        self._last_dp_mode = None
+        self._last_dp_mode_at = None
+        self._last_dp_mode_slot = None
+        self._last_dp_blocked = False
+        self._soc_estimator = None
+        self._last_reported_soc = None
+        self._last_estimator_at = None
+        self._last_soc_history_slot = -1
+        self._last_shadow_run = None
+        self._last_component_shadow_run = None
+        self._live_policy_cells = None
+        self._component_live_policy_cells = None
+        if had_estimate:
+            info("IOCTGO_AGILEOUT: EV departed; cleared the SoC estimate")
+
+    def note_vehicle_returned(
+        self, soc: Optional[float] = None
+    ) -> None:
         """Rebuild the plan for a car that has come back before its window ends.
 
         The measured reconnect SoC is the new anchor, so the next control pass
@@ -909,6 +952,20 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._last_component_shadow_run = None
         self._live_policy_cells = None
         self._component_live_policy_cells = None
+        if soc is not None:
+            try:
+                value = float(soc)
+            except (TypeError, ValueError):
+                value = None
+            if value is not None and 0.0 <= value <= 100.0:
+                now = self.get_current_datetime()
+                self._soc_estimator = SocEstimator(
+                    initial_soc_percent=value,
+                    capacity_kwh=self.SOC_CAPACITY_KWH,
+                    at=now,
+                )
+                self._last_reported_soc = value
+                self._last_estimator_at = now
         info("IOCTGO_AGILEOUT: EV returned; rebuilding the plan")
 
     def _selected_dp_run(self) -> Optional[dict]:
@@ -2069,6 +2126,16 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         """Integrate the pack estimate and anchor it to the latest report."""
         if not self._shadow_enabled:
             return self._soc_estimator
+        evse_state = getattr(
+            state,
+            "effective_state",
+            getattr(state, "evse_state", None),
+        )
+        if evse_state in DISCONNECTED_STATES:
+            # The car is away and may have been driven.  A pre-departure
+            # estimate must not be used for planning or shown as current.
+            self.note_vehicle_departed()
+            return self._soc_estimator
         battery = getattr(state, "battery_level", -1)
         try:
             battery = float(battery)
@@ -2091,12 +2158,45 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             self._last_reported_soc = float(battery)
             self._last_estimator_at = now
         else:
-            self._integrate_estimator_power(state, now)
-            if battery != self._last_reported_soc:
-                self._soc_estimator.observe(float(battery), at=now)
+            previous_estimate = self._soc_estimator.soc_percent
+            if (
+                abs(float(battery) - previous_estimate)
+                >= self.LARGE_SOC_JUMP_PERCENT
+            ):
+                # A jump this large is a real pack state change, not filter
+                # noise (reconnect after a drive, or a BMS re-read).  Start a
+                # fresh filter at the report instead of converging 2.5 pp at a
+                # time and planning from a stale SoC for ten minutes.
+                self._soc_estimator = SocEstimator(
+                    initial_soc_percent=float(battery),
+                    capacity_kwh=self.SOC_CAPACITY_KWH,
+                    at=now,
+                )
                 self._last_reported_soc = float(battery)
+                # The current policy/run was built from the pre-jump state.
+                # Re-plan at the next control pass from the measured anchor.
+                self._shadow_force_replan = True
+                info(
+                    "IOCTGO_AGILEOUT: SoC jump "
+                    f"{previous_estimate:.1f}% -> {battery:.1f}%; "
+                    "re-anchored the estimator"
+                )
             else:
-                self._soc_estimator.note_report(at=now)
+                self._integrate_estimator_power(state, now)
+                if (
+                    battery != self._last_reported_soc
+                    or abs(
+                        battery - self._soc_estimator.soc_percent
+                    )
+                    > self.REPEAT_REPORT_CONVERGE_PERCENT
+                ):
+                    # Repeated identical reports still carry information.
+                    # Observe again while the filter is catching up; stop
+                    # once it is close enough and use note_report instead.
+                    self._soc_estimator.observe(float(battery), at=now)
+                    self._last_reported_soc = float(battery)
+                else:
+                    self._soc_estimator.note_report(at=now)
             self._last_estimator_at = now
 
         self._record_soc_history(now)
@@ -3090,6 +3190,15 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
     def _shadow_plan(self, state, current_slot: int, now) -> None:
         """Run the DP as an observer and record its plan.  Never actuate it."""
         if not self._shadow_enabled:
+            return
+        evse_state = getattr(
+            state,
+            "effective_state",
+            getattr(state, "evse_state", None),
+        )
+        if evse_state in DISCONNECTED_STATES:
+            # There is no EV to plan for.  The pre-trip estimate has been
+            # cleared and the next connected report will seed a new plan.
             return
         battery = getattr(state, "battery_level", -1)
         if battery is None or battery < 0 or current_slot > 47:
