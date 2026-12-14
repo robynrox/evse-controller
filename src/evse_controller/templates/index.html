@@ -332,7 +332,7 @@
             <div class="status-item">
                 <span class="status-info">
                     <strong>Battery:</strong> <span id="battery-soc" style="color: red;">Loading...</span>
-                    <span id="battery-soc-model" style="color: #666; font-size: 0.9em;"></span>
+                    <span id="battery-soc-model" style="color: #666; font-size: 0.9em; white-space: nowrap;"></span>
                 </span>
                 <span class="separator">|</span>
                 <span class="status-info">
@@ -1611,12 +1611,13 @@
                             ? ` ±${Number(data.soc_sigma).toFixed(1)}`
                             : '';
                         const age = data.soc_report_age_s !== undefined && data.soc_report_age_s !== null
-                            ? ` · report ${Math.round(Number(data.soc_report_age_s))}s ago`
+                            ? `, last report ${Math.round(Number(data.soc_report_age_s))}s ago`
                             : '';
-                        socModelElement.textContent = ` · model ${estimate}%${sigma}${age}`;
-                        socModelElement.title = 'Kalman filter SoC used by the planner, with its uncertainty and the age of the last BMS report';
+                        socModelElement.textContent = ` · model ${estimate}%`;
+                        socModelElement.title = `Kalman filter SoC used by the planner: ${estimate}%${sigma}${age}`;
                     } else {
                         socModelElement.textContent = '';
+                        socModelElement.title = '';
                     }
                 }
 
