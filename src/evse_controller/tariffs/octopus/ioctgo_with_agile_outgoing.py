@@ -48,6 +48,7 @@ from evse_controller.weather import weather_refresher
 import threading
 import queue
 import math
+import time as time_module
 import copy
 from collections import deque
 from typing import Any, Iterable, Mapping, Optional
@@ -679,6 +680,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._component_live_policy_cells = None
         self._live_policy_at = None
         self._last_plan_policy_cells = None
+        self._plan_policy_seconds = 0.0
         self._last_target_signature = None
         self._last_dp_action = None
         self._last_dp_mode = None
@@ -2772,8 +2774,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             float(target_soc) - float(max_gain_percent) * missing_slots,
         )
 
-    @staticmethod
     def _policy_cells_by_slot(
+        self,
         planner,
         slots,
         initial_soc: float,
@@ -2787,10 +2789,15 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         """
         if not slots:
             return None
+        policy_started = time_module.perf_counter()
         try:
             policy = planner.policy(slots, initial_soc)
         except Exception:
             return None
+        finally:
+            self._plan_policy_seconds += (
+                time_module.perf_counter() - policy_started
+            )
         cells = {}
         for index, slot in enumerate(policy.slots):
             # Slot numbers wrap at midnight, so a target/horizon that
@@ -3236,6 +3243,15 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         # heuristic and cause an OCPP off/on at a slot boundary.
 
         try:
+            plan_started = time_module.perf_counter()
+            slot_start = now.replace(
+                minute=0 if current_slot % 2 == 0 else 30,
+                second=0,
+                microsecond=0,
+            )
+            slot_lag_seconds = max(
+                0.0, (now - slot_start).total_seconds()
+            )
             source = TariffSourceAdapter(self)
             initial_soc = (
                 self._soc_estimator.soc_percent
@@ -3304,6 +3320,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     planner_input = self._with_follow_gates(
                         planner_input, hybrid_floors=hybrid_floors
                     )
+            prep_seconds = time_module.perf_counter() - plan_started
             dp_charge_cap = (
                 self.charge_cap_percent()
                 if any(
@@ -3312,15 +3329,27 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 )
                 else None
             )
+            self._plan_policy_seconds = 0.0
+            baseline_started = time_module.perf_counter()
             planner_input, result, readiness_info = self._plan_input(
                 planner_input, target, charge_cap_percent=dp_charge_cap
             )
+            baseline_seconds = (
+                time_module.perf_counter() - baseline_started
+            )
+            baseline_policy_seconds = self._plan_policy_seconds
             self._live_policy_cells = self._last_plan_policy_cells
             self._live_policy_at = now
             recorded_cap = self._planned_charge_cap(
                 target, planner_input.slots
             )
+            component_input_started = time_module.perf_counter()
             component_input = self._component_planner_input(planner_input)
+            component_input_seconds = (
+                time_module.perf_counter() - component_input_started
+            )
+            component_seconds = 0.0
+            component_policy_seconds = 0.0
             run = self._shadow_run_dict(
                 now,
                 current_slot,
@@ -3350,6 +3379,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             self._last_target_signature = target_signature
             if component_input is not None:
                 try:
+                    self._plan_policy_seconds = 0.0
+                    component_started = time_module.perf_counter()
                     (
                         component_input,
                         component_result,
@@ -3358,6 +3389,12 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                         component_input,
                         target,
                         charge_cap_percent=dp_charge_cap,
+                    )
+                    component_seconds = (
+                        time_module.perf_counter() - component_started
+                    )
+                    component_policy_seconds = (
+                        self._plan_policy_seconds
                     )
                     self._component_live_policy_cells = (
                         self._last_plan_policy_cells
@@ -3396,6 +3433,27 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                         "IOCTGO_AGILEOUT: Component preview plan failed: "
                         f"{exc}"
                     )
+            baseline_plan_seconds = max(
+                0.0, baseline_seconds - baseline_policy_seconds
+            )
+            component_plan_seconds = max(
+                0.0, component_seconds - component_policy_seconds
+            )
+            debug(
+                "IOCTGO_AGILEOUT: DP TIMING "
+                f"slot={current_slot} trigger={trigger} "
+                f"mode={self._learning_mode} "
+                f"lag={slot_lag_seconds:.2f}s "
+                f"total={time_module.perf_counter() - plan_started:.2f}s "
+                f"prep={prep_seconds:.2f}s "
+                f"baseline={baseline_seconds:.2f}s "
+                f"(plan={baseline_plan_seconds:.2f}s "
+                f"policy={baseline_policy_seconds:.2f}s) "
+                f"component_input={component_input_seconds:.2f}s "
+                f"component={component_seconds:.2f}s "
+                f"(plan={component_plan_seconds:.2f}s "
+                f"policy={component_policy_seconds:.2f}s)"
+            )
             debug(
                 f"IOCTGO_AGILEOUT: Shadow DP plan for slot {current_slot}: "
                 f"SoC {result.final_soc:.1f}%, cost {result.total_cost_p:.1f}p, "
