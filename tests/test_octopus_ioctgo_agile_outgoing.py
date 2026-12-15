@@ -5874,6 +5874,19 @@ class TestShadowPlannerAndEstimator:
             )
         )
 
+    @classmethod
+    def _prepare_shadow_tariff(cls, tariff, tmp_path):
+        tariff._shadow_enabled = True
+        tariff._history.set_directory(tmp_path / "history")
+        today = _fixed_test_now().date()
+        profile_dir = tmp_path / "profiles"
+        for offset in range(14):
+            cls._write_profile_day(
+                profile_dir, today - timedelta(days=offset)
+            )
+        tariff._load_profile.set_directory(profile_dir)
+        return today, profile_dir
+
     def test_soc_estimator_seeds_and_tracks_reports(self, tmp_path):
         tariff = _build_tariff()
         tariff._shadow_enabled = True
@@ -5985,36 +5998,294 @@ class TestShadowPlannerAndEstimator:
             item["follow_hybrid_floors"] for item in run["inputs"]
         )
 
-    def test_shadow_plan_runs_once_per_slot_regardless_of_soc(
+    def test_shadow_plan_does_not_rerun_at_next_slot_or_soc_change(
         self, tmp_path
     ):
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        clock = [fixed]
         with patch.object(
             IOctGoWithAgileOutgoingTariff, "_fetch_rates_async"
         ):
             tariff = _build_tariff()
-        tariff._shadow_enabled = True
-        tariff._history.set_directory(tmp_path / "history")
-        today = _fixed_test_now().date()
-        profile_dir = tmp_path / "profiles"
-        for offset in range(14):
-            self._write_profile_day(
-                profile_dir, today - timedelta(days=offset)
-            )
-        tariff._load_profile.set_directory(profile_dir)
-        TestDecisionSnapshot._set_time(tariff, 12, 0)
+        today, _ = self._prepare_shadow_tariff(tariff, tmp_path)
+        tariff.set_time_functions(datetime_func=lambda: clock[0])
 
         tariff.get_control_state(create_test_state(60), 12 * 60)
         tariff.get_control_state(create_test_state(60), 12 * 60)
         assert len(tariff._history.runs_for_day(today)) == 1
 
-        # A different SoC is a different policy state, not a reason to
-        # re-solve the horizon.  The live policy lookup handles it.
-        tariff.get_control_state(create_test_state(64), 12 * 60)
+        # A new half-hour slot is a policy lookup on the same horizon, not a
+        # reason to solve the same problem again.
+        clock[0] = fixed + timedelta(minutes=30)
+        tariff.get_control_state(
+            create_test_state(60), 12 * 60 + 30
+        )
+        assert len(tariff._history.runs_for_day(today)) == 1
+
+        # A different SoC is another policy state on the same plan.  The live
+        # policy lookup handles it.
+        tariff.get_control_state(
+            create_test_state(64), 12 * 60 + 30
+        )
         assert len(tariff._history.runs_for_day(today)) == 1
         assert tariff._live_policy_cells is not None
         assert tariff._dp_control_result(
-            create_test_state(64), 12 * 60
+            create_test_state(64), 12 * 60 + 30
         ) is not None
+
+    def test_shadow_plan_reruns_when_plan_no_longer_covers_slot(
+        self, tmp_path
+    ):
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        clock = [fixed]
+        with patch.object(
+            IOctGoWithAgileOutgoingTariff, "_fetch_rates_async"
+        ):
+            tariff = _build_tariff()
+        today, _ = self._prepare_shadow_tariff(tariff, tmp_path)
+        tariff.set_time_functions(datetime_func=lambda: clock[0])
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+        assert len(tariff._history.runs_for_day(today)) == 1
+
+        # Simulate a plan horizon that stopped at the slot it was solved in.
+        tariff._last_shadow_run["actions"] = [
+            action
+            for action in tariff._last_shadow_run["actions"]
+            if action.get("slot") == 24
+        ]
+        clock[0] = fixed + timedelta(minutes=30)
+        tariff.get_control_state(
+            create_test_state(60), 12 * 60 + 30
+        )
+
+        runs = tariff._history.runs_for_day(today)
+        assert len(runs) == 2
+        assert runs[-1]["trigger"] == "horizon"
+
+    def test_shadow_plan_reruns_when_energy_session_declared(
+        self, tmp_path
+    ):
+        from evse_controller.energy_sessions import session_store
+
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        with patch.object(
+            IOctGoWithAgileOutgoingTariff, "_fetch_rates_async"
+        ):
+            tariff = _build_tariff()
+        today, _ = self._prepare_shadow_tariff(tariff, tmp_path)
+        tariff.set_time_functions(datetime_func=lambda: fixed)
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+        assert len(tariff._history.runs_for_day(today)) == 1
+
+        session = EnergySession(
+            GRID_SUPPORT,
+            fixed.replace(hour=14, minute=0),
+            fixed.replace(hour=15, minute=0),
+        )
+        session_store.add(session)
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        runs = tariff._history.runs_for_day(today)
+        assert len(runs) == 2
+        assert runs[-1]["trigger"] == "session"
+        assert any(
+            row.get("forced") == "discharge_max"
+            for row in runs[-1]["inputs"]
+        )
+
+    def test_control_session_does_not_trigger_dp_replan(self, tmp_path):
+        from evse_controller.energy_sessions import (
+            HOME_ONLY,
+            session_store,
+        )
+
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        with patch.object(
+            IOctGoWithAgileOutgoingTariff, "_fetch_rates_async"
+        ):
+            tariff = _build_tariff()
+        today, _ = self._prepare_shadow_tariff(tariff, tmp_path)
+        tariff.set_time_functions(datetime_func=lambda: fixed)
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+        assert len(tariff._history.runs_for_day(today)) == 1
+
+        session_store.add(
+            EnergySession(
+                HOME_ONLY,
+                fixed.replace(hour=14, minute=0),
+                fixed.replace(hour=15, minute=0),
+            )
+        )
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        assert len(tariff._history.runs_for_day(today)) == 1
+
+    def test_shadow_plan_reruns_when_readiness_target_declared(
+        self, tmp_path, monkeypatch
+    ):
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        with patch.object(
+            IOctGoWithAgileOutgoingTariff, "_fetch_rates_async"
+        ):
+            tariff = _build_tariff()
+        today, _ = self._prepare_shadow_tariff(tariff, tmp_path)
+        tariff.set_time_functions(datetime_func=lambda: fixed)
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+        assert len(tariff._history.runs_for_day(today)) == 1
+
+        target = EvReadinessTarget(80, fixed + timedelta(hours=4))
+        monkeypatch.setattr(ev_readiness_store, "active", lambda: target)
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        runs = tariff._history.runs_for_day(today)
+        assert len(runs) == 2
+        assert runs[-1]["trigger"] == "target"
+        assert runs[-1]["readiness"]["target_soc"] == pytest.approx(80.0)
+
+    def test_shadow_plan_reruns_when_component_forecast_changes(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        clock = [fixed]
+        with patch.object(
+            IOctGoWithAgileOutgoingTariff, "_fetch_rates_async"
+        ):
+            tariff = _build_tariff()
+        today, _ = self._prepare_shadow_tariff(tariff, tmp_path)
+        tariff.set_time_functions(datetime_func=lambda: clock[0])
+        tariff.set_learning_mode("control_comp")
+
+        signature = [("model-a", (("12:00", 8.0, 200.0),))]
+        monkeypatch.setattr(
+            tariff,
+            "_component_forecast_signature",
+            lambda: signature[0],
+        )
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+        assert len(tariff._history.runs_for_day(today)) == 1
+
+        clock[0] = fixed + timedelta(minutes=30)
+        tariff.get_control_state(
+            create_test_state(60), 12 * 60 + 30
+        )
+        assert len(tariff._history.runs_for_day(today)) == 1
+
+        signature[0] = ("model-a", (("12:00", 7.0, 150.0),))
+        tariff.get_control_state(
+            create_test_state(60), 12 * 60 + 30
+        )
+
+        runs = tariff._history.runs_for_day(today)
+        assert len(runs) == 2
+        assert runs[-1]["trigger"] == "forecast"
+
+    def test_learn_history_ignores_component_forecast_changes(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        clock = [fixed]
+        with patch.object(
+            IOctGoWithAgileOutgoingTariff, "_fetch_rates_async"
+        ):
+            tariff = _build_tariff()
+        today, _ = self._prepare_shadow_tariff(tariff, tmp_path)
+        tariff.set_time_functions(datetime_func=lambda: clock[0])
+        tariff.set_learning_mode("control_hist")
+
+        signature = [("model-a", (("12:00", 8.0, 200.0),))]
+        monkeypatch.setattr(
+            tariff,
+            "_component_forecast_signature",
+            lambda: signature[0],
+        )
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+        assert len(tariff._history.runs_for_day(today)) == 1
+
+        signature[0] = ("model-a", (("12:00", 7.0, 150.0),))
+        clock[0] = fixed + timedelta(minutes=30)
+        tariff.get_control_state(
+            create_test_state(60), 12 * 60 + 30
+        )
+
+        assert len(tariff._history.runs_for_day(today)) == 1
+
+    def test_component_forecast_signature_uses_values_not_fetch_time(
+        self, monkeypatch
+    ):
+        from types import SimpleNamespace
+
+        from evse_controller.tariffs.octopus import (
+            ioctgo_with_agile_outgoing as module,
+        )
+
+        tariff = _build_tariff()
+        monkeypatch.setattr(
+            tariff,
+            "_component_model_source_signature",
+            lambda: ("/model.json", 123),
+        )
+        when = datetime(2026, 12, 15, 12, 0)
+
+        def snapshot(fetched_at, temperature, gti):
+            return SimpleNamespace(
+                fetched_at=fetched_at,
+                hours=(
+                    SimpleNamespace(
+                        time=when,
+                        temperature_c=temperature,
+                        tilted_irradiance_wm2=gti,
+                    ),
+                ),
+            )
+
+        first = snapshot(when, 8.0, 200.0)
+        same_values = snapshot(when + timedelta(hours=3), 8.0, 200.0)
+        changed = snapshot(when + timedelta(hours=3), 7.0, 150.0)
+        latest = [first]
+        monkeypatch.setattr(
+            module.weather_refresher.client,
+            "latest",
+            lambda **kwargs: latest[0],
+        )
+
+        signature = tariff._component_forecast_signature()
+        latest[0] = same_values
+        assert tariff._component_forecast_signature() == signature
+
+        latest[0] = changed
+        assert tariff._component_forecast_signature() != signature
 
     def test_learning_mode_off_disables_preview(self, monkeypatch):
         monkeypatch.setattr(
@@ -7019,7 +7290,7 @@ class TestShadowPlannerAndEstimator:
         assert result[1] == 7
         assert result[3] == "DP: Charge 7A"
 
-    def test_control_mode_rejects_an_expired_retained_plan(
+    def test_control_mode_uses_an_old_plan_that_still_covers_the_slot(
         self, tmp_path, monkeypatch
     ):
         monkeypatch.setattr(
@@ -7045,6 +7316,39 @@ class TestShadowPlannerAndEstimator:
                 }
             ],
             "inputs": [{"slot": 24}],
+        }
+        monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
+
+        result = tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        assert result[0] == ControlState.CHARGE
+        assert result[3] == "DP: Charge 7A"
+
+    def test_control_mode_rejects_a_plan_without_the_current_slot(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_hist")
+        now = tariff.get_current_datetime()
+        tariff._last_shadow_run = {
+            "day": now.date().isoformat(),
+            "slot": 23,
+            "ts": now.isoformat(),
+            "actions": [
+                {
+                    "slot": 23,
+                    "kind": "charge",
+                    "current_a": 7.0,
+                    "commanded_current_a": 7,
+                }
+            ],
+            "inputs": [{"slot": 23}],
         }
         monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
 
@@ -8311,7 +8615,7 @@ class TestIdleOcppWindow:
         assert window[0].strftime("%H:%M") == "12:00"
         assert window[1].strftime("%H:%M") == "13:00"
 
-    def test_dp_mode_does_not_use_an_expired_retained_plan(
+    def test_dp_mode_uses_an_old_plan_that_covers_the_slot(
         self, agile_tariff, monkeypatch
     ):
         monkeypatch.setattr(config, "OCPP_IDLE_ENABLED", True)
@@ -8325,6 +8629,32 @@ class TestIdleOcppWindow:
             hour=12, minute=5, second=0, microsecond=0
         )
         run["ts"] = (now - timedelta(hours=3)).isoformat()
+        agile_tariff._last_shadow_run = run
+
+        window = agile_tariff.idle_ocpp_window(now)
+
+        assert window is not None
+        assert window[0].strftime("%H:%M") == "11:30"
+        assert window[1].strftime("%H:%M") == "13:00"
+
+    def test_dp_mode_does_not_use_a_plan_without_the_current_slot(
+        self, agile_tariff, monkeypatch
+    ):
+        monkeypatch.setattr(config, "OCPP_IDLE_ENABLED", True)
+        agile_tariff._learning_mode = "control_hist"
+        agile_tariff._planned_slot_actions = {24: "idle"}
+        agile_tariff._last_shadow_slot = 23
+        run = self._dp_run(
+            agile_tariff, 23, idle_slots={23, 24, 25}
+        )
+        run["actions"] = [
+            action
+            for action in run["actions"]
+            if action.get("slot") != 24
+        ]
+        now = agile_tariff.get_current_datetime().replace(
+            hour=12, minute=5, second=0, microsecond=0
+        )
         agile_tariff._last_shadow_run = run
 
         assert agile_tariff.idle_ocpp_window(now) is None

@@ -1410,12 +1410,21 @@ learning:
 
 The dashboard has a three-button selector — **HEURISTIC**, **LEARN HISTORY**
 and **LEARN FORECAST** — and persists the choice in `learning.mode`.
-`control` is accepted as an alias for `control_hist`. While a new DP plan is
-being computed, the previous plan is retained for the current slot, so the
-controller does not briefly drop to the heuristic or release and re-arm OCPP
-at a slot boundary. If there is no action for the current slot, or the
-retained plan is more than two hours old, that slot falls back to the
-heuristic and the dashboard says `heuristic fallback`.
+`control` is accepted as an alias for `control_hist`. A DP plan is re-solved
+only when its inputs change or the recorded plan no longer covers the current
+slot; a new half-hour slot or a different SoC is served by the policy surface
+lookup instead of solving the same horizon again. Triggers are: the first
+plan; a learning or hybrid-mode change; fetched import or export rates that
+actually changed; a changed component model or weather forecast when the
+component forecast is in use (Learn forecast or its preview); an enabled
+free-import, grid-support or EV-away session added, removed, toggled or
+changed; an EV readiness target declared, replaced, completed or cancelled;
+vehicle departure/return; and a large SoC re-anchor. Control sessions remain
+overrides and do not cause a DP solve. While a new DP plan is being computed,
+the previous plan is retained for the current slot, so the controller does
+not briefly drop to the heuristic or release and re-arm OCPP at a slot
+boundary. If the plan has no action for the current slot, that slot falls
+back to the heuristic and the dashboard says `heuristic fallback`.
 
 A control plan is based on the load distribution it was given, so a one-off
 shower or solar burst can be missing from it. When the plan says `idle` but the
@@ -1482,12 +1491,14 @@ The heuristic's own dashboard line shows the **armed policy** — the solar
 charge floor and the house gate — rather than the live “waiting for surplus”
 state. That keeps it stable within a half-hour slot; the detailed answer still
 says whether the live surplus has reached the floor. The line changes when the
-plan is recomputed: a new slot, an unplug/replug, or a new price/plan result.
-Within a slot the DP policy surface is looked up for the current estimated
-SoC instead of re-solving the whole horizon. Heuristic is safe to leave on, but it does not
-actuate. In a control mode the heuristic still runs as the observer, so the
-Explanation page describes its decision; the dashboard line and the actuator
-follow the DP action.
+plan is recomputed because an input changed — prices, forecast, energy session,
+readiness target or an unplug/replug — or when the lookup for the new slot
+selects a different action. It does not re-solve the horizon merely because a
+new half-hour slot started. The DP policy surface is looked up for the current
+estimated SoC. Heuristic is safe to leave on, but it does not actuate. In a
+control mode the heuristic still runs as the observer, so the Explanation page
+describes its decision; the dashboard line and the actuator follow the DP
+action.
 
 When the component model and a recent live weather snapshot are available,
 the dashboard also shows a second preview action, for example:

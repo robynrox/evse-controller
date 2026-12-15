@@ -308,10 +308,6 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
     #: hybrid-mode change, so the new plan can settle before a handoff arms.
     IDLE_OCPP_SETTLE_SECONDS = 5 * 60.0
 
-    #: Retain the previous DP plan while the next one is being computed.  A
-    #: plan older than this is not trusted if repeated replans fail.
-    DP_PLAN_MAX_AGE_SECONDS = 2 * 60 * 60.0
-
     #: Minimum time between a change of DP action mode (charge, discharge,
     #: idle, follow) inside the same slot.  The policy lookup can change its
     #: recommendation as the SoC estimate crosses a state boundary; this keeps
@@ -697,6 +693,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._last_plan_policy_cells = None
         self._plan_policy_seconds = 0.0
         self._last_target_signature = None
+        self._last_plan_signature = None
+        self._last_session_signature = None
+        self._last_forecast_signature = None
         self._last_dp_action = None
         self._last_dp_mode = None
         self._last_dp_mode_at = None
@@ -839,10 +838,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             raise ValueError(f"Unknown hybrid discharge mode: {mode!r}")
         changed = value != self._hybrid_discharge_mode
         self._hybrid_discharge_mode = value
-        self._last_shadow_slot = -1
-        self._last_shadow_soc = None
-        self._shadow_force_replan = True
         if changed:
+            self._last_shadow_slot = -1
+            self._last_shadow_soc = None
+            self._shadow_force_replan = True
             self._last_shadow_run = None
             self._last_component_shadow_run = None
             self._live_policy_cells = None
@@ -861,6 +860,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
     @property
     def _dp_control_enabled(self) -> bool:
         return self._learning_mode in ("control_hist", "control_comp")
+
+    @property
+    def _uses_component_forecast(self) -> bool:
+        """Whether the component forecast is displayed or used for control."""
+        return self._learning_mode in ("preview", "control_comp")
 
     @property
     def learning_mode(self) -> str:
@@ -890,10 +894,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             self.ENABLE_SHADOW_PLANNER
             and value in ("preview", "control_hist", "control_comp")
         )
-        self._last_shadow_slot = -1
-        self._last_shadow_soc = None
-        self._shadow_force_replan = True
         if changed:
+            self._last_shadow_slot = -1
+            self._last_shadow_soc = None
+            self._shadow_force_replan = True
             self._last_shadow_run = None
             self._last_component_shadow_run = None
             self._live_policy_cells = None
@@ -1027,19 +1031,12 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
     def _dp_run_usable(
         self, run: Optional[dict], slot: int, now: datetime
     ) -> bool:
-        """Whether *run* still covers this slot and is not too old."""
-        if self._dp_action_for_slot(run, slot, now.date()) is None:
-            return False
-        stamp = (run or {}).get("ts")
-        if not stamp:
-            # Historical/replay runs without a timestamp are accepted; real
-            # planner runs always carry one.
-            return True
-        try:
-            age = (now - datetime.fromisoformat(str(stamp))).total_seconds()
-        except (TypeError, ValueError):
-            return True
-        return age <= self.DP_PLAN_MAX_AGE_SECONDS
+        """Whether *run* still covers this slot.
+
+        A plan remains valid while it covers the slot and none of its inputs
+        have changed; age alone is not a reason to discard it or re-solve.
+        """
+        return self._dp_action_for_slot(run, slot, now.date()) is not None
 
     @staticmethod
     def _dp_action_amps(action: Mapping[str, Any]) -> int:
@@ -2593,6 +2590,25 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 f"IOCTGO_AGILEOUT: Could not record decision history: {exc}"
             )
 
+    @staticmethod
+    def _component_model_source_signature():
+        """Path and modification time of the active component model file."""
+        paths = (
+            Path(config.LIVE_COMPONENT_MODEL_FILE),
+            Path(config.NET_GRID_MODEL_FILE),
+        )
+        path = next(
+            (candidate for candidate in paths if candidate.is_file()),
+            None,
+        )
+        if path is None:
+            return None
+        try:
+            mtime_ns = path.stat().st_mtime_ns
+        except OSError:
+            return None
+        return (str(path), mtime_ns)
+
     def _live_component_model(self):
         """Load the live component model, falling back to the holdout model."""
         paths = (
@@ -2606,20 +2622,20 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         if path is None:
             return None
         try:
-            mtime = path.stat().st_mtime
+            mtime_ns = path.stat().st_mtime_ns
         except OSError:
             return None
         if (
             self._component_model is not None
             and self._component_model_path == path
-            and self._component_model_mtime == mtime
+            and self._component_model_mtime == mtime_ns
         ):
             return self._component_model
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
             self._component_model = ComponentLoadModel.from_dict(payload)
             self._component_model_path = path
-            self._component_model_mtime = mtime
+            self._component_model_mtime = mtime_ns
         except (OSError, ValueError, TypeError, KeyError) as exc:
             warning(
                 "IOCTGO_AGILEOUT: Could not load the component model: "
@@ -2630,9 +2646,40 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             self._component_model_mtime = None
         return self._component_model
 
+    @staticmethod
+    def _weather_snapshot_signature(snapshot):
+        """The forecast values that affect component load, ignoring fetch metadata."""
+        if snapshot is None:
+            return None
+        hours = tuple(
+            (
+                getattr(hour, "time", None),
+                getattr(hour, "temperature_c", None),
+                getattr(hour, "tilted_irradiance_wm2", None),
+            )
+            for hour in (getattr(snapshot, "hours", ()) or ())
+        )
+        return hours
+
+    def _component_forecast_signature(self):
+        """Identity of the inputs to Learn forecast.
+
+        Weather is compared by its forecast values rather than by fetch time:
+        a refresh that returns the same forecast must not re-solve the plan.
+        """
+        model_source = self._component_model_source_signature()
+        try:
+            snapshot = weather_refresher.client.latest(max_age_hours=6.0)
+        except Exception:
+            snapshot = None
+        return (
+            model_source,
+            self._weather_snapshot_signature(snapshot),
+        )
+
     def _component_planner_input(self, planner_input):
         """Return a planner input using the live component load forecast."""
-        if not self._shadow_enabled:
+        if not self._shadow_enabled or not self._uses_component_forecast:
             return None
         model = self._live_component_model()
         if model is None:
@@ -3218,6 +3265,31 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             return self.charge_cap_percent()
         return self.buffer_charge_cap_percent()
 
+    def _planner_session_signature(self):
+        """Identity of enabled energy sessions that change the DP input."""
+        store = getattr(self, "session_store", None)
+        sessions = list(getattr(store, "sessions", ()) or ())
+        rows = []
+        for session in sessions:
+            if not getattr(session, "enabled", False):
+                continue
+            kind = getattr(session, "kind", None)
+            if kind not in (FREE_IMPORT, GRID_SUPPORT, EV_AWAY):
+                continue
+            rows.append(
+                (
+                    str(getattr(session, "id", "")),
+                    str(kind),
+                    getattr(session, "start", None),
+                    getattr(session, "end", None),
+                    getattr(session, "miles", None),
+                    getattr(session, "energy_kwh", None),
+                    getattr(session, "miles_per_kwh", None),
+                    getattr(session, "margin_percent", None),
+                )
+            )
+        return tuple(sorted(rows, key=lambda row: (str(row[2]), row[0])))
+
     def _shadow_plan(self, state, current_slot: int, now) -> None:
         """Run the DP as an observer and record its plan.  Never actuate it."""
         if not self._shadow_enabled:
@@ -3251,16 +3323,37 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 active_target.id,
                 active_target.ready_by,
                 active_target.status,
+                active_target.target_soc_percent,
             )
         )
+        session_signature = self._planner_session_signature()
+        forecast_signature = (
+            self._component_forecast_signature()
+            if self._uses_component_forecast
+            else None
+        )
+        plan_signature = (
+            self._learning_mode,
+            self._hybrid_discharge_mode,
+            target_signature,
+            session_signature,
+            forecast_signature,
+        )
+        covers_slot = (
+            self._last_shadow_run is not None
+            and self._dp_action_for_slot(
+                self._last_shadow_run, current_slot, now.date()
+            )
+            is not None
+        )
         if (
-            not self._shadow_force_replan
-            and self._last_shadow_run is not None
-            and self._last_shadow_slot == current_slot
-            and target_signature == self._last_target_signature
+            covers_slot
+            and not self._shadow_force_replan
+            and plan_signature == self._last_plan_signature
         ):
-            # The policy surface is the feedback law within a slot.  A SoC
-            # change is a different state lookup, not a reason to re-solve.
+            # The policy surface is the feedback law within and across slots.
+            # A new half-hour or a different SoC is a lookup, not a reason to
+            # re-solve when none of the plan inputs changed.
             return
         if self._last_shadow_run is None:
             trigger = "initial"
@@ -3268,9 +3361,14 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             trigger = "forced"
         elif target_signature != self._last_target_signature:
             trigger = "target"
+        elif session_signature != self._last_session_signature:
+            trigger = "session"
+        elif forecast_signature != self._last_forecast_signature:
+            trigger = "forecast"
+        elif not covers_slot:
+            trigger = "horizon"
         else:
-            trigger = "slot"
-        self._shadow_force_replan = False
+            trigger = "mode"
         # Keep the previous component run until the new one succeeds.  A
         # transient model/weather failure must not drop control to the
         # heuristic and cause an OCPP off/on at a slot boundary.
@@ -3376,11 +3474,14 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             recorded_cap = self._planned_charge_cap(
                 target, planner_input.slots
             )
-            component_input_started = time_module.perf_counter()
-            component_input = self._component_planner_input(planner_input)
-            component_input_seconds = (
-                time_module.perf_counter() - component_input_started
-            )
+            component_input_seconds = 0.0
+            component_input = None
+            if self._uses_component_forecast:
+                component_input_started = time_module.perf_counter()
+                component_input = self._component_planner_input(planner_input)
+                component_input_seconds = (
+                    time_module.perf_counter() - component_input_started
+                )
             component_seconds = 0.0
             component_policy_seconds = 0.0
             run = self._shadow_run_dict(
@@ -3410,6 +3511,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             self._last_shadow_slot = current_slot
             self._last_shadow_soc = battery
             self._last_target_signature = target_signature
+            self._last_session_signature = session_signature
+            self._last_forecast_signature = forecast_signature
+            self._last_plan_signature = plan_signature
+            self._shadow_force_replan = False
             if component_input is not None:
                 try:
                     self._plan_policy_seconds = 0.0
@@ -6536,6 +6641,28 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             harvest_current_a=harvest_current_a,
         ).use_bidirectional
 
+    @staticmethod
+    def _rate_series_signature(rates):
+        """Comparable signature of a fetched rate series."""
+        rows = []
+        for item in rates or ():
+            if not isinstance(item, Mapping):
+                continue
+            start = item.get("start")
+            end = item.get("end")
+            rows.append(
+                (
+                    start.isoformat()
+                    if isinstance(start, datetime)
+                    else str(start),
+                    end.isoformat()
+                    if isinstance(end, datetime)
+                    else str(end),
+                    item.get("rate"),
+                )
+            )
+        return tuple(sorted(rows, key=lambda row: (row[0], row[1])))
+
     def _fetch_import_rates_async(self):
         """Fetch today's and tomorrow's Agile import rates asynchronously.
 
@@ -6565,9 +6692,15 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                         )
                         self._schedule_next_import_fetch()
                         return
+                    changed = self._rate_series_signature(
+                        rates
+                    ) != self._rate_series_signature(
+                        self.agile_import_rates
+                    )
                     self.agile_import_rates = rates
                     self.agile_import_rates_fetched_at = now
-                    self._shadow_force_replan = True
+                    if changed:
+                        self._shadow_force_replan = True
                     counts = {}
                     for rate_data in rates:
                         day = rate_data["start"].date()
@@ -6659,9 +6792,15 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                         len(self.agile_rates) if self.agile_rates else 0
                     )
                     new_count = len(rates)
+                    rates_changed = self._rate_series_signature(
+                        rates
+                    ) != self._rate_series_signature(
+                        self.agile_rates
+                    )
                     if (
                         last_fetch_date != today
                         or new_count > existing_count
+                        or rates_changed
                     ):
                         self.agile_rates = rates
                         self.agile_rates_fetched_at = now
