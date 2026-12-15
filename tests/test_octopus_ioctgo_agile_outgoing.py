@@ -8504,3 +8504,74 @@ class TestVehicleReturn:
         agile_tariff._update_soc_estimator(state, now)
 
         assert agile_tariff._soc_estimator is None
+
+    def test_ocpp_transition_disconnected_state_is_ignored(
+        self, agile_tariff, monkeypatch
+    ):
+        from evse_controller.planner.soc_estimator import SocEstimator
+        from evse_controller.tariffs.octopus import (
+            ioctgo_with_agile_outgoing as module,
+        )
+
+        agile_tariff._shadow_enabled = True
+        agile_tariff._record_soc_history = lambda now: None
+        now = agile_tariff.get_current_datetime()
+        agile_tariff._soc_estimator = SocEstimator(
+            94.0,
+            capacity_kwh=agile_tariff.SOC_CAPACITY_KWH,
+            at=now,
+        )
+        state = create_test_state(94)
+        state.evse_state = EvseState.FREERUN
+        state._actual_modbus_state = EvseState.DISCONNECTED
+
+        monkeypatch.setattr(
+            module, "_ocpp_transition_blanking", lambda: True
+        )
+        agile_tariff._update_soc_estimator(state, now)
+        assert agile_tariff._soc_estimator is not None
+
+        # Once the switch-blanking window ends the same reading is a real
+        # disconnect and still clears the estimate.
+        monkeypatch.setattr(
+            module, "_ocpp_transition_blanking", lambda: False
+        )
+        agile_tariff._update_soc_estimator(state, now)
+        assert agile_tariff._soc_estimator is None
+
+    def test_ocpp_transition_disconnect_does_not_complete_readiness(
+        self, agile_tariff, monkeypatch
+    ):
+        from evse_controller.ev_readiness import EvReadinessTarget
+        from evse_controller.tariffs.octopus import (
+            ioctgo_with_agile_outgoing as module,
+        )
+
+        now = agile_tariff.get_current_datetime()
+        target = EvReadinessTarget(80, now - timedelta(hours=1))
+        completed = []
+        monkeypatch.setattr(
+            ev_readiness_store, "active", lambda: target
+        )
+        monkeypatch.setattr(
+            ev_readiness_store,
+            "complete",
+            lambda target_id=None: completed.append(target_id) or True,
+        )
+        monkeypatch.setattr(
+            module, "_ocpp_transition_blanking", lambda: True
+        )
+        state = create_test_state(90)
+        state.evse_state = EvseState.DISCONNECTED
+        agile_tariff._shadow_plan = lambda *args: None
+
+        agile_tariff.get_control_state(state, 12 * 60)
+
+        assert completed == []
+
+        monkeypatch.setattr(
+            module, "_ocpp_transition_blanking", lambda: False
+        )
+        agile_tariff.get_control_state(state, 12 * 60)
+
+        assert completed == [target.id]

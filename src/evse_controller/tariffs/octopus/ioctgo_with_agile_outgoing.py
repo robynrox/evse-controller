@@ -24,6 +24,9 @@ from evse_controller.control_overrides import (
     solar_spike_override,
     worst_planned_export_price,
 )
+from evse_controller.execution_state import (
+    ocpp_transition_masks_disconnect,
+)
 from evse_controller.forecasting.component import (
     ComponentLoadModel,
     MissingForecastWeather,
@@ -57,6 +60,18 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 import html as html_module
+
+
+def _ocpp_transition_blanking() -> bool:
+    """Whether an OCPP on/off switch is still inside its blanking window."""
+    try:
+        from evse_controller.drivers.evse.ocpp_manager import (
+            ocpp_switch_blanking,
+        )
+
+        return ocpp_switch_blanking()
+    except Exception:
+        return False
 
 
 @dataclass
@@ -2134,10 +2149,19 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             getattr(state, "evse_state", None),
         )
         if evse_state in DISCONNECTED_STATES:
-            # The car is away and may have been driven.  A pre-departure
-            # estimate must not be used for planning or shown as current.
-            self.note_vehicle_departed()
-            return self._soc_estimator
+            if ocpp_transition_masks_disconnect(
+                disconnected=True,
+                ocpp_transition_active=_ocpp_transition_blanking(),
+            ):
+                debug(
+                    "IOCTGO_AGILEOUT: ignoring phantom disconnect during "
+                    "OCPP transition"
+                )
+            else:
+                # The car is away and may have been driven.  A pre-departure
+                # estimate must not be used for planning or shown as current.
+                self.note_vehicle_departed()
+                return self._soc_estimator
         battery = getattr(state, "battery_level", -1)
         try:
             battery = float(battery)
@@ -3204,9 +3228,18 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             getattr(state, "evse_state", None),
         )
         if evse_state in DISCONNECTED_STATES:
-            # There is no EV to plan for.  The pre-trip estimate has been
-            # cleared and the next connected report will seed a new plan.
-            return
+            if ocpp_transition_masks_disconnect(
+                disconnected=True,
+                ocpp_transition_active=_ocpp_transition_blanking(),
+            ):
+                debug(
+                    "IOCTGO_AGILEOUT: ignoring phantom disconnect for "
+                    "planning during OCPP transition"
+                )
+            else:
+                # There is no EV to plan for.  The pre-trip estimate has been
+                # cleared and the next connected report will seed a new plan.
+                return
         battery = getattr(state, "battery_level", -1)
         if battery is None or battery < 0 or current_slot > 47:
             return
@@ -10253,6 +10286,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             target is not None
             and now >= target.ready_by
             and getattr(state, "evse_state", None) in DISCONNECTED_STATES
+            and not ocpp_transition_masks_disconnect(
+                disconnected=True,
+                ocpp_transition_active=_ocpp_transition_blanking(),
+            )
         ):
             ev_readiness_store.complete(target.id)
         override = self._readiness_charge_override(state, now)

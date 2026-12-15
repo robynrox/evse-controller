@@ -10,6 +10,7 @@ from evse_controller.execution_state import (
     VALID_SOC_FLOOR_PERCENT,
     describe_override,
     invalid_soc_has_risen,
+    ocpp_transition_masks_disconnect,
     override_release_reason,
     reconnect_confirmed,
     soc_probe_should_finish,
@@ -188,6 +189,18 @@ def _ocpp_mode_active() -> bool:
         from evse_controller.drivers.evse.ocpp_manager import ocpp_manager
 
         return ocpp_manager.get_state() is True
+    except Exception:
+        return False
+
+
+def _ocpp_transition_blanking() -> bool:
+    """Whether an OCPP on/off switch is still inside its blanking window."""
+    try:
+        from evse_controller.drivers.evse.ocpp_manager import (
+            ocpp_switch_blanking,
+        )
+
+        return ocpp_switch_blanking()
     except Exception:
         return False
 
@@ -679,6 +692,21 @@ def _check_evse_transition() -> None:
 
     disconnected = state in DISCONNECTED_STATES
     previous = _last_evse_state
+    if ocpp_transition_masks_disconnect(
+        disconnected=disconnected,
+        ocpp_transition_active=_ocpp_transition_blanking(),
+    ):
+        # The Wallbox reports DISCONNECTED/raw 0 while it applies an OCPP
+        # on/off change.  Keep the last trusted state so a phantom reading
+        # cannot record a departure or arm a reconnect probe; a genuine
+        # unplug is still recorded once the blanking window ends.
+        _reconnect_candidate_since = None
+        if previous is not None and previous not in DISCONNECTED_STATES:
+            debug(
+                "CONTROL: ignoring phantom disconnected reading "
+                f"{getattr(state, 'name', state)} during OCPP transition"
+            )
+        return
     _last_evse_state = state
 
     now = datetime.now()
