@@ -1419,12 +1419,14 @@ actually changed; a changed component model or weather forecast when the
 component forecast is in use (Learn forecast or its preview); an enabled
 free-import, grid-support or EV-away session added, removed, toggled or
 changed; an EV readiness target declared, replaced, completed or cancelled;
-vehicle departure/return; and a large SoC re-anchor. Control sessions remain
-overrides and do not cause a DP solve. While a new DP plan is being computed,
-the previous plan is retained for the current slot, so the controller does
-not briefly drop to the heuristic or release and re-arm OCPP at a slot
-boundary. If the plan has no action for the current slot, that slot falls
-back to the heuristic and the dashboard says `heuristic fallback`.
+vehicle departure/return; and the DP solver version changing
+(`SOLVER_VERSION` differs from the recorded run). Control sessions remain
+overrides and do not cause a DP solve. Large SoC jumps re-anchor the estimate
+only; the policy lookup uses the new SoC without re-solving. While a new DP
+plan is being computed, the previous plan is retained for the current slot, so
+the controller does not briefly drop to the heuristic or release and re-arm
+OCPP at a slot boundary. If the plan has no action for the current slot, that
+slot falls back to the heuristic and the dashboard says `heuristic fallback`.
 
 A control plan is based on the load distribution it was given, so a one-off
 shower or solar burst can be missing from it. When the plan says `idle` but the

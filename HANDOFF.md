@@ -575,9 +575,10 @@ completed fixes.
   forecast is used (Learn forecast and its preview); an enabled free-import,
   grid-support or EV-away session changing; an EV readiness target being
   declared, replaced, completed or cancelled; vehicle departure/return; and
-  a large SoC re-anchor. Control sessions remain overrides and do not
-  trigger a DP solve. A plan is trusted while it covers the slot; age alone
-  no longer discards it. It never changes the heuristic's control decision.
+  the DP solver version changing (`SOLVER_VERSION` differs from the recorded
+  run). Control sessions remain overrides and do not trigger a DP solve. A
+  plan is trusted while it covers the slot; age alone no longer discards it.
+  It never changes the heuristic's control decision.
   `ENABLE_SHADOW_PLANNER` turns it off globally; tests disable it and enable
   it per instance.
 - The continuous SoC estimator (`planner/soc_estimator.py`) integrates the
@@ -586,7 +587,8 @@ completed fixes.
   the tariff state for diagnostics but deliberately not restored across a
   restart; the first valid report seeds it. An unplug clears it, a confirmed
   reconnect anchors to the freshest raw/valid report, and a 10 pp or larger
-  report jump while connected re-anchors it and forces a replan.
+  report jump while connected re-anchors it without forcing a DP re-solve;
+  the policy lookup uses the re-anchored estimate.
 - `planner/history.py` appends what the planner saw and chose, one SoC sample
   per slot, and the heuristic mode in force, to
   `data/state/planner_history/YYYY-MM-DD.{runs,soc,decisions}.jsonl`. JSONL was

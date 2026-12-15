@@ -2196,9 +2196,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     at=now,
                 )
                 self._last_reported_soc = float(battery)
-                # The current policy/run was built from the pre-jump state.
-                # Re-plan at the next control pass from the measured anchor.
-                self._shadow_force_replan = True
+                # Re-anchor only.  The policy surface is independent of the
+                # starting SoC, so the controller reads the cell for the new
+                # estimate without re-solving the DP.
                 info(
                     "IOCTGO_AGILEOUT: SoC jump "
                     f"{previous_estimate:.1f}% -> {battery:.1f}%; "
@@ -3346,8 +3346,17 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             )
             is not None
         )
+        solver_changed = any(
+            run is not None
+            and run.get("solver_version") != SOLVER_VERSION
+            for run in (
+                self._last_shadow_run,
+                self._last_component_shadow_run,
+            )
+        )
         if (
             covers_slot
+            and not solver_changed
             and not self._shadow_force_replan
             and plan_signature == self._last_plan_signature
         ):
@@ -3357,6 +3366,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             return
         if self._last_shadow_run is None:
             trigger = "initial"
+        elif solver_changed:
+            trigger = "solver"
         elif self._shadow_force_replan:
             trigger = "forced"
         elif target_signature != self._last_target_signature:

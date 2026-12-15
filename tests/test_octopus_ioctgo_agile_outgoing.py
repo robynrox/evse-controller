@@ -6241,6 +6241,52 @@ class TestShadowPlannerAndEstimator:
 
         assert len(tariff._history.runs_for_day(today)) == 1
 
+    def test_shadow_plan_does_not_rerun_on_large_soc_jump(
+        self, tmp_path
+    ):
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        with patch.object(
+            IOctGoWithAgileOutgoingTariff, "_fetch_rates_async"
+        ):
+            tariff = _build_tariff()
+        today, _ = self._prepare_shadow_tariff(tariff, tmp_path)
+        tariff.set_time_functions(datetime_func=lambda: fixed)
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+        assert len(tariff._history.runs_for_day(today)) == 1
+
+        tariff.get_control_state(create_test_state(80), 12 * 60)
+
+        assert tariff._soc_estimator.soc_percent == pytest.approx(80.0)
+        assert tariff._shadow_force_replan is False
+        assert len(tariff._history.runs_for_day(today)) == 1
+
+    def test_shadow_plan_reruns_when_solver_version_changes(
+        self, tmp_path
+    ):
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        with patch.object(
+            IOctGoWithAgileOutgoingTariff, "_fetch_rates_async"
+        ):
+            tariff = _build_tariff()
+        today, _ = self._prepare_shadow_tariff(tariff, tmp_path)
+        tariff.set_time_functions(datetime_func=lambda: fixed)
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+        assert len(tariff._history.runs_for_day(today)) == 1
+
+        tariff._last_shadow_run["solver_version"] = "dp-old-generation"
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        runs = tariff._history.runs_for_day(today)
+        assert len(runs) == 2
+        assert runs[-1]["trigger"] == "solver"
+        assert runs[-1]["solver_version"] == SOLVER_VERSION
+
     def test_component_forecast_signature_uses_values_not_fetch_time(
         self, monkeypatch
     ):
@@ -8801,6 +8847,7 @@ class TestVehicleReturn:
         from evse_controller.planner.soc_estimator import SocEstimator
 
         agile_tariff._shadow_enabled = True
+        agile_tariff._shadow_force_replan = False
         agile_tariff._record_soc_history = lambda now: None
         now = agile_tariff.get_current_datetime()
         agile_tariff._soc_estimator = SocEstimator(
@@ -8817,6 +8864,7 @@ class TestVehicleReturn:
         assert agile_tariff._soc_estimator.soc_percent == pytest.approx(
             22.0
         )
+        assert agile_tariff._shadow_force_replan is False
 
     def test_disconnected_state_clears_the_estimate(self, agile_tariff):
         from evse_controller.planner.soc_estimator import SocEstimator
