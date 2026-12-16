@@ -36,7 +36,11 @@ if TYPE_CHECKING:
 
 SLOTS_PER_DAY = 48
 GAP_CAP_SECONDS = 300.0
-WRITE_INTERVAL_SECONDS = 60.0
+#: How often the in-progress day is rewritten while a slot is still open.
+#: A slot closing, a day rollover or a material change forces a write
+#: immediately; this heartbeat only keeps the partial slot reasonably fresh
+#: without rewriting the JSON file every minute on the Pi's SD card.
+WRITE_INTERVAL_SECONDS = 300.0
 STATE_VERSION = 1
 
 
@@ -273,6 +277,9 @@ class DailyEnergyLog:
             self._specs = {spec.key: spec for spec in specs}
             if self._day is not None:
                 self._merge_specs()
+            # A changed set of series is a material change: do not wait for
+            # the heartbeat before persisting the new shape.
+            self._last_write = None
 
     def set_savings_provider(
         self, provider: Optional[Callable[[date, int], Optional[float]]]
@@ -290,7 +297,11 @@ class DailyEnergyLog:
         fallback pricing.
         """
         with self._lock:
+            changed = source is not self._price_source
             self._price_source = source
+            if changed:
+                # New prices affect the open slot's provisional totals.
+                self._last_write = None
 
     @property
     def price_source(self) -> Optional["TariffSource"]:
@@ -613,6 +624,9 @@ class DailyEnergyLog:
         flags = self._slots[_slot_index(when)].setdefault("flags", [])
         if flag not in flags:
             flags.append(flag)
+            # Data-quality flags are material and should reach disk on the
+            # next sample rather than waiting for the heartbeat.
+            self._last_write = None
 
     def flag(self, when: datetime, flag: str) -> None:
         """Mark a slot with a report flag (for example ``ocpp``).
@@ -638,7 +652,13 @@ class DailyEnergyLog:
                 for index in range(
                     _slot_index(self._last_observe), SLOTS_PER_DAY
                 ):
-                    self._close_slot(index, write_profile=False)
+                    self._close_slot(
+                        index,
+                        write_profile=False,
+                        write_report=False,
+                    )
+                # One write for the whole finalised day, not one per slot.
+                self._write(force=True)
                 self._write_profile(force=True)
         self._day = day
         loaded = self._load_day(day)
@@ -648,7 +668,12 @@ class DailyEnergyLog:
         self._ensure_profile_day(day)
         self._last_write = None
 
-    def _close_slot(self, index: int, write_profile: bool = True) -> None:
+    def _close_slot(
+        self,
+        index: int,
+        write_profile: bool = True,
+        write_report: bool = True,
+    ) -> None:
         if not self._slots or not (0 <= index < SLOTS_PER_DAY):
             return
         slot = self._slots[index]
@@ -660,7 +685,8 @@ class DailyEnergyLog:
         self._price_slot(slot)
         self._book_savings(slot)
         self._recompute_totals()
-        self._write(force=True)
+        if write_report:
+            self._write(force=True)
         if write_profile:
             self._write_profile(force=True)
 
@@ -1109,10 +1135,10 @@ class DailyEnergyLog:
     def flush(self) -> None:
         """Persist the in-progress daily report and power profile.
 
-        The periodic write already keeps the daily report within a minute of
-        the latest sample.  The profile is normally written only when a slot
-        closes, so a graceful shutdown must flush the partial slot too; the
-        next run then continues from the same bins.
+        The periodic write keeps the daily report within the heartbeat
+        interval of the latest sample.  The profile is normally written only
+        when a slot closes, so a graceful shutdown must flush the partial slot
+        too; the next run then continues from the same bins.
         """
         with self._lock:
             self._write(force=True)
