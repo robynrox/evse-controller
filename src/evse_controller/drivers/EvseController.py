@@ -185,6 +185,13 @@ class EvseController(PowerMonitorObserver):
         self.maxChargeCurrent = 0
         self.minDischargeActivationPower = 0
         self.minChargeActivationPower = 0
+        # Start/stop deadband for the 0 A <-> active decision.  The tariff's
+        # activation threshold starts the load-following direction; once the
+        # Wallbox is running in that direction, the threshold is eased by
+        # this band so noise around the gate cannot chatter 0 A and 3 A.
+        self.startStopHysteresisA = float(
+            config.WALLBOX_START_STOP_HYSTERESIS_A
+        )
         # Bias parameters that will be used with the new calculation method
         self.chargeCurrentBias = 0.0
         self.dischargeCurrentBias = 0.0
@@ -559,6 +566,29 @@ class EvseController(PowerMonitorObserver):
             self.homeDemandLevels = newLevels
             info(f"CONTROL Setting home demand levels: {self.homeDemandLevels}")
 
+    def _start_stop_hysteresis_w(self, power) -> float:
+        """Power deadband for the current direction's 0 A decision.
+
+        The band is defined in amps and converted with the measured grid
+        voltage, so it follows the same current scale as the activation
+        thresholds.  It is only applied while a direction is already running.
+        """
+        try:
+            amps = max(
+                0.0, float(getattr(self, "startStopHysteresisA", 0.0))
+            )
+        except (TypeError, ValueError):
+            amps = 0.0
+        if amps <= 0.0:
+            return 0.0
+        try:
+            voltage = float(getattr(power, "voltage", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            voltage = 0.0
+        if voltage <= 0.0:
+            voltage = float(config.WALLBOX_NOMINAL_VOLTAGE)
+        return amps * voltage
+
     def calculateTargetCurrent(self, power: Power):
         """Calculate target EVSE current based on home power demand.
 
@@ -573,7 +603,25 @@ class EvseController(PowerMonitorObserver):
         if self.use_new_current_calculation:
             # Use the new method with configurable parameters
             homeWatts = power.getHomeWatts()
-            
+            hysteresis_w = self._start_stop_hysteresis_w(power)
+            discharge_activation_w = self.minDischargeActivationPower
+            charge_activation_w = self.minChargeActivationPower
+            last_current = self.lastTargetCurrent or 0.0
+            if last_current < 0:
+                # Already discharging: hold until import falls below the
+                # start gate by the deadband.  Non-zero current selection is
+                # unchanged.
+                discharge_activation_w = max(
+                    0.0, float(discharge_activation_w) - hysteresis_w
+                )
+            elif last_current > 0:
+                # Already charging: hold until surplus falls below the start
+                # gate by the deadband.  Non-zero current selection is
+                # unchanged.
+                charge_activation_w = max(
+                    0.0, float(charge_activation_w) - hysteresis_w
+                )
+
             # Calculate the desired current using the new method
             # For this, we can use parameters like min/max discharge/charge currents and biases
             # These would come from the tariff or configuration
@@ -581,11 +629,11 @@ class EvseController(PowerMonitorObserver):
                 home_power=homeWatts,
                 discharge_current_min=self.minDischargeCurrent, 
                 discharge_current_max=self.maxDischargeCurrent,
-                minimum_discharge_activation_power=self.minDischargeActivationPower,
+                minimum_discharge_activation_power=discharge_activation_w,
                 discharge_current_bias=self.dischargeCurrentBias,
                 charge_current_min=self.minChargeCurrent, 
                 charge_current_max=self.maxChargeCurrent,
-                minimum_charge_activation_power=self.minChargeActivationPower,
+                minimum_charge_activation_power=charge_activation_w,
                 charge_current_bias=self.chargeCurrentBias,  # Bias from instance
                 grid_voltage=power.voltage
             ))

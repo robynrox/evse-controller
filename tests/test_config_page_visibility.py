@@ -128,6 +128,13 @@ def test_ev_consumption_fields_are_visible(app):
     assert "miles/kWh" in body
 
 
+def test_start_stop_hysteresis_is_visible_and_populated(app):
+    body = _render(app, "iog_agile")
+
+    assert 'name="wallbox[start_stop_hysteresis_a]"' in body
+    assert _field_value(body, "start_stop_hysteresis_a") == "0.5"
+
+
 def test_soc_floors_are_visible_and_populated(app):
     body = _render(app, "iog_agile")
 

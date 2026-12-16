@@ -48,6 +48,7 @@ class Config:
                             'max_discharge_current': 32,
                             'min_charge_current': 3,
                             'min_discharge_current': 3,
+                            'start_stop_hysteresis_a': 0.5,
                             'simulator': {
                                 'initial_battery_level': 50,
                                 'battery_capacity_kwh': 50,
@@ -990,6 +991,19 @@ class Config:
     WALLBOX_MIN_DISCHARGE_CURRENT = property(
         lambda self: self._get_config_value("wallbox", "min_discharge_current", 3),
         lambda self, value: self._set_config_value("wallbox", "min_discharge_current", value)
+    )
+
+    #: Start/stop deadband for the load-following 0 A decision, in amps.  The
+    #: Wallbox holds its current direction until the measured house import
+    #: (discharge) or surplus (charge) falls this far below the start gate.
+    #: It never alters the chosen non-zero current, only 0 A <-> active.
+    WALLBOX_START_STOP_HYSTERESIS_A = property(
+        lambda self: float(
+            self._get_config_value("wallbox", "start_stop_hysteresis_a", 0.5)
+        ),
+        lambda self, value: self._set_config_value(
+            "wallbox", "start_stop_hysteresis_a", float(value)
+        ),
     )
 
     #: Nominal grid voltage used by the planner's load-to-current model and
@@ -2035,6 +2049,7 @@ class Config:
                 'limit_override': self.WALLBOX_LIMIT_OVERRIDE,
                 'min_charge_current': self.WALLBOX_MIN_CHARGE_CURRENT,
                 'min_discharge_current': self.WALLBOX_MIN_DISCHARGE_CURRENT,
+                'start_stop_hysteresis_a': self.WALLBOX_START_STOP_HYSTERESIS_A,
                 'nominal_voltage': self.WALLBOX_NOMINAL_VOLTAGE,
                 'address': {
                     'ip': self.WALLBOX_IP,
