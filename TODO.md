@@ -25,14 +25,10 @@
       charge/discharge at maximum until a target, cap or floor and then idle,
       instead of approximating a partial slot with a lower constant current.
       Design note: [`reports/dp/PARTIAL_MAX_ARCS.md`](reports/dp/PARTIAL_MAX_ARCS.md)
-- [ ] Plan-versus-actual day view: add a plan-basis selector for the midnight
-      run, latest-in-force plan and slot-start live decision; overlay actual
-      SoC, commanded current and measured current, and add a visited-cell
-      overlay to the policy graph. Design note:
-      [`reports/plan/PLAN_DAY_VIEW.md`](reports/plan/PLAN_DAY_VIEW.md)
-- [ ] Record a compact live DP action history (`live.jsonl`) so the day view
-      can show the action actually selected at each slot and distinguish
-      commanded current from measured current.
+- [ ] Plan-versus-actual day view follow-ups: overlay measured EVSE current
+      and add a visited-cell/selected-action overlay to the policy graph
+      (plan-basis selector and live commanded action are implemented). Design
+      note: [`reports/plan/PLAN_DAY_VIEW.md`](reports/plan/PLAN_DAY_VIEW.md)
 - [ ] Add a per-slot EVSE current summary (average/maximum) to the daily report
       or a companion history for the actual-current track.
 
@@ -57,6 +53,9 @@
 - [ ] Add support for power monitoring devices beyond Shelly EM
 
 ## Completed
+- [x] Plan-versus-actual day view: plan-basis selector (midnight, latest in
+      force, slot-start decision) and compact live DP action history
+      (`live.jsonl`) with commanded action/current columns in the report
 - [x] Absolute SoC limits are now `charging.min_discharge_percent` and
       `charging.max_charge_percent`, with migration from
       `tariffs.ioctgo.hard_floor_soc`. The buffer and bulk bands have paired

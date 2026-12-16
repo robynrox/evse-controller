@@ -115,3 +115,34 @@ def test_vehicle_events_round_trip(tmp_path):
         "reconnect",
     ]
     assert events[1]["soc_delta"] == -6.0
+
+
+
+def test_live_actions_round_trip(tmp_path):
+    history = PlannerHistory(tmp_path)
+
+    history.record_live_action(
+        DAY,
+        {
+            "ts": "2026-11-07T12:00:00",
+            "day": DAY.isoformat(),
+            "slot": 24,
+            "kind": "follow_bidirectional_conservative",
+            "current_a": -2.0,
+            "soc": 71.8,
+        },
+    )
+
+    actions = history.live_actions_for_day(DAY)
+
+    assert actions == [
+        {
+            "ts": "2026-11-07T12:00:00",
+            "day": DAY.isoformat(),
+            "slot": 24,
+            "kind": "follow_bidirectional_conservative",
+            "current_a": -2.0,
+            "soc": 71.8,
+        }
+    ]
+    assert (tmp_path / f"{DAY.isoformat()}.live.jsonl").exists()

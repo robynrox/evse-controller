@@ -1886,9 +1886,25 @@ It shows SoC MAE, bias and worst error over the slots where a plan and an
 estimate both exist, how many plan runs there were, the forecast depth, and
 planned versus actual energy. The SoC chart draws the planned trajectory in
 blue, the estimate in green and the coarse Wallbox reports as an orange dashed
-line. A later plan run supersedes an earlier one for the slots it covers, so
-the page reflects what was believed at the time rather than a hindsight fit.
-CSV is available at `/reports/plan/YYYY-MM-DD.csv`.
+line.
+
+A **Plan basis** selector chooses which recorded plan is compared with the
+day:
+
+- **Latest in force** (default) — the latest controlling plan run that had
+  started by each slot;
+- **Midnight run** — the first controlling run of the day, with a labelled
+  fallback if there was no slot-0 run;
+- **Slot-start decision** — only actions from a controlling run started in
+  that same slot, so slots without a new run stay blank.
+
+The **Live action** and **Live A** columns come from the compact
+`planner_history/YYYY-MM-DD.live.jsonl` history. The controller records a line
+when the selected DP action changes (or a new slot begins), showing the policy
+action actually commanded to the actuator rather than the recorded run path.
+Commanded action and future measured-current tracking remain separate from the
+recorded plan. CSV is available at `/reports/plan/YYYY-MM-DD.csv` and JSON at
+`/api/reports/plan/YYYY-MM-DD`; both accept `?basis=latest|midnight|slot_start`.
 
 The DP and actual net costs both include the house load and are from different
 sources (forecast versus measured), so treat the cost cards as a sanity check,

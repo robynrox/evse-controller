@@ -6018,6 +6018,53 @@ class TestShadowPlannerAndEstimator:
             item["follow_hybrid_floors"] for item in run["inputs"]
         )
 
+    def test_live_dp_action_history_records_changes_once(
+        self, tmp_path
+    ):
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        with patch.object(
+            IOctGoWithAgileOutgoingTariff, "_fetch_rates_async"
+        ):
+            tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff._shadow_enabled = True
+        tariff._learning_mode = "control_hist"
+        tariff.set_time_functions(datetime_func=lambda: fixed)
+        controller = Mock()
+        state = create_test_state(60)
+
+        tariff._last_dp_action = {"slot": 24, "kind": "idle"}
+        tariff.set_home_demand_levels(controller, state, 12 * 60)
+        tariff.set_home_demand_levels(controller, state, 12 * 60)
+
+        live = tariff._history.live_actions_for_day(fixed.date())
+        assert len(live) == 1
+        assert live[0]["slot"] == 24
+        assert live[0]["kind"] == "idle"
+        assert live[0]["soc"] == 60.0
+
+        tariff._last_dp_action = {
+            "slot": 24,
+            "kind": "charge",
+            "current_a": 10.0,
+            "current_min_a": 10.0,
+            "current_max_a": 10.0,
+        }
+        tariff.set_home_demand_levels(controller, state, 12 * 60)
+        live = tariff._history.live_actions_for_day(fixed.date())
+        assert len(live) == 2
+        assert live[-1]["kind"] == "charge"
+        assert live[-1]["current_a"] == 10.0
+
+        # A new slot records its first live action even if it is the same kind.
+        tariff._last_dp_action = {"slot": 25, "kind": "idle"}
+        tariff.set_home_demand_levels(controller, state, 12 * 60 + 30)
+        live = tariff._history.live_actions_for_day(fixed.date())
+        assert len(live) == 3
+        assert live[-1]["slot"] == 25
+
     def test_shadow_plan_does_not_rerun_at_next_slot_or_soc_change(
         self, tmp_path
     ):
