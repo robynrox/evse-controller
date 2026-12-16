@@ -197,15 +197,6 @@ class EvseController(PowerMonitorObserver):
         # Bias parameters that will be used with the new calculation method
         self.chargeCurrentBias = 0.0
         self.dischargeCurrentBias = 0.0
-        # Initialize primary thread with no offset
-        self.thread = PowerMonitorPollingThread(self.pmon, offset=0.0, name="PrimaryMonitor")
-        self.thread.start()
-        self.thread.attach(self)
-
-        # Initialize secondary thread with 0.5s offset
-        self.thread2 = PowerMonitorPollingThread(self.pmon2, offset=0.5, name="SecondaryMonitor")
-        self.thread2.start()
-        self.thread2.attach(self)
 
         self.batteryChargeLevel = -1
         self.powerAtBatteryChargeLevel = None
@@ -301,6 +292,22 @@ class EvseController(PowerMonitorObserver):
             daily_log.configure(configured_series())
         except Exception as exc:
             warning(f"DAILY_REPORT: Could not configure series: {exc}")
+
+        # Start the polling threads only after every attribute update() and
+        # calculateTargetCurrent() use has been initialised.  Attaching before
+        # starting guarantees the first poll cannot notify a half-built
+        # controller (previously a fast Shelly failure could hit missing
+        # attributes such as history and spam tracebacks during startup).
+        self.thread = PowerMonitorPollingThread(
+            self.pmon, offset=0.0, name="PrimaryMonitor"
+        )
+        self.thread.attach(self)
+        self.thread.start()
+        self.thread2 = PowerMonitorPollingThread(
+            self.pmon2, offset=0.5, name="SecondaryMonitor"
+        )
+        self.thread2.attach(self)
+        self.thread2.start()
 
     @property
     def use_new_current_calculation(self) -> bool:
