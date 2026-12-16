@@ -7800,6 +7800,53 @@ class TestShadowPlannerAndEstimator:
 
         assert tariff.learning_preview_label() == "DP: Charge 7A"
 
+    def test_dp_label_shows_live_policy_action_not_recorded_path(
+        self,
+    ):
+        tariff = _build_tariff()
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=10, second=0, microsecond=0
+        )
+        tariff.set_time_functions(datetime_func=lambda: fixed)
+        tariff._learning_mode = "control_comp"
+        tariff._shadow_enabled = True
+        tariff._last_shadow_slot = 24
+        # The recorded path was solved with an aggressive gate, but the live
+        # policy lookup at the current SoC is conservative.
+        tariff._last_dp_action = {
+            "slot": 24,
+            "kind": "follow_bidirectional_conservative",
+            "current_a": -0.5,
+            "current_min_a": -4.0,
+            "current_max_a": 3.0,
+        }
+        tariff._last_component_shadow_run = {
+            "day": fixed.date().isoformat(),
+            "slot": 24,
+            "actions": [
+                {
+                    "slot": 24,
+                    "kind": "follow_bidirectional_aggressive",
+                    "current_a": 0.0,
+                    "current_min_a": -4.0,
+                    "current_max_a": 3.0,
+                }
+            ],
+            "inputs": [
+                {
+                    "slot": 24,
+                    "voltage": 245.0,
+                    "min_discharge_a": 3.0,
+                    "follow_aggressive_gate_w": 25.0,
+                    "follow_conservative_gate_w": 733.0,
+                }
+            ],
+        }
+
+        assert tariff.learning_preview_label() == (
+            "DP: Bidir solar from +3A house cons from 733W"
+        )
+
     def test_disabled_shadow_planner_records_nothing(self, tmp_path):
         tariff = _build_tariff()
         tariff._history.set_directory(tmp_path / "history")

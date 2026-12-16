@@ -1689,7 +1689,19 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 return "No DP plan — heuristic fallback"
             if not self._dp_run_usable(run, slot, now):
                 return "DP plan stale — heuristic fallback"
-            action = self._dp_action_for_slot(run, slot, now.date())
+            # In a control mode the actuator follows the live policy lookup,
+            # which can differ from the recorded run path as the SoC estimate
+            # moves.  Show the live action so the dashboard cannot claim an
+            # aggressive gate while a conservative cell is running.
+            live_action = self._last_dp_action
+            if (
+                isinstance(live_action, dict)
+                and live_action.get("slot") == slot
+                and live_action.get("kind")
+            ):
+                action = live_action
+            else:
+                action = self._dp_action_for_slot(run, slot, now.date())
             if action is None:
                 return "No DP action — heuristic fallback"
             prefix = "DP: "
