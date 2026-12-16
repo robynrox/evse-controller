@@ -701,6 +701,22 @@ def config_page():
                         "Nominal grid voltage must be between 200 and 260V"
                     )
 
+            config.WALLBOX_START_STOP_HYSTERESIS_ENABLED = (
+                request.form.get('wallbox[start_stop_hysteresis_enabled]')
+                == 'on'
+            )
+            start_stop_hysteresis = request.form.get(
+                'wallbox[start_stop_hysteresis_a]'
+            )
+            if start_stop_hysteresis is not None and start_stop_hysteresis.strip():
+                hysteresis = float(start_stop_hysteresis)
+                if 0 <= hysteresis <= 32:
+                    config.WALLBOX_START_STOP_HYSTERESIS_A = hysteresis
+                else:
+                    raise ValueError(
+                        "Start/stop hysteresis must be between 0 and 32A"
+                    )
+
             # EV consumption estimate for EV Away windows.
             miles_per_kwh = request.form.get('ev[miles_per_kwh]')
             if miles_per_kwh is not None and miles_per_kwh.strip():
