@@ -3439,6 +3439,26 @@ class TestRateFetchState:
         assert tariff._last_fetch_date is None
         assert tariff._have_complete_rates_for_date(_fixed_test_now().date()) is True
 
+    def test_rate_fetch_triggers_once_per_fetch_slot(self):
+        fixed = _fixed_test_now().replace(
+            hour=15, minute=50, second=0, microsecond=0
+        )
+        clock = [fixed]
+        tariff = _build_tariff(now=fixed)
+        tariff.set_time_functions(datetime_func=lambda: clock[0])
+        tariff.dynamic_export = True
+        tariff.dynamic_import = True
+        tariff._shadow_enabled = False
+        tariff._fetch_rates_async = Mock()
+        tariff._fetch_import_rates_async = Mock()
+
+        clock[0] = fixed.replace(hour=16, minute=0)
+        tariff.get_control_state(create_test_state(60), 16 * 60)
+        tariff.get_control_state(create_test_state(60), 16 * 60)
+
+        assert tariff._fetch_rates_async.call_count == 1
+        assert tariff._fetch_import_rates_async.call_count == 1
+
     def test_fetch_rates_from_api_requests_today_and_tomorrow(
         self, monkeypatch
     ):

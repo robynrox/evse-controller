@@ -61,12 +61,21 @@ class PowerMonitorPollingThread(threading.Thread):
                 # Calculate sleep time based on the time we recorded before the work
                 sleep_time = (start_of_next_second - now).total_seconds() + self.offset
                 
-                # Guard against excessive sleep times
+                # Guard against excessive sleep times.  A slow device or the
+                # secondary monitor's half-second offset makes these ordinary
+                # scheduling adjustments, not warnings.
                 if sleep_time > 1.0:
-                    warning(f"Excessive sleep time calculated: {sleep_time:.3f}s. Limiting to 1.0s")
+                    debug(
+                        f"PowerMonitor sleep {sleep_time:.3f}s limited to "
+                        f"1.0s ({self.name})"
+                    )
                     sleep_time = 1.0
                 elif sleep_time < 0:
-                    warning(f"Negative sleep time calculated: {sleep_time:.3f}s. Resuming at the next second")
+                    debug(
+                        f"PowerMonitor slow poll ({self.name}); "
+                        f"sleep {-sleep_time:.3f}s overdue, resuming at the "
+                        "next second"
+                    )
                     # Do not retry immediately after a slow fetch.  Skip the
                     # ticks we missed and align the next sample to a whole
                     # second, so a slow device cannot make the loop burst.

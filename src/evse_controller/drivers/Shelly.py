@@ -22,6 +22,11 @@ class PowerMonitorShelly(PowerMonitorInterface):
         self._fallback = fallback
         self._fallback_throttle = FallbackThrottle()
         self._had_config_error = False
+        self._last_failure_warning_at = 0.0
+        self._failure_warning_active = False
+        # A flaky Wi-Fi link can fail every second; warn once per outage and
+        # then only once per interval while the same trouble continues.
+        self.FAILURE_WARNING_INTERVAL_SECONDS = 300.0
         
         # Initialize all the attributes
         self.powerCh0 = 0
@@ -75,6 +80,12 @@ class PowerMonitorShelly(PowerMonitorInterface):
                 self.voltage = reqJson["emeters"][0]["voltage"]
                 self.unixtime = reqJson["unixtime"]
                 self.lastUpdate = time.time()
+                if self._failure_warning_active:
+                    info(
+                        "Shelly fetch recovered after "
+                        f"{self._consecutive_failures} failed attempts"
+                    )
+                    self._failure_warning_active = False
                 self._consecutive_failures = 0  # Reset on success
                 self._fallback_throttle.reset()
                 ok = True
@@ -87,8 +98,24 @@ class PowerMonitorShelly(PowerMonitorInterface):
             except requests.exceptions.RequestException as e:
                 self._consecutive_failures += 1
                 if attempt == max_attempts - 1:
-                    warning(f"Failed to fetch data from Shelly after {max_attempts} attempts. Reason: {e}")
-                    debug(f"Consecutive failures: {self._consecutive_failures}")
+                    now = time.time()
+                    if (
+                        now - self._last_failure_warning_at
+                        >= self.FAILURE_WARNING_INTERVAL_SECONDS
+                    ):
+                        warning(
+                            "Failed to fetch data from Shelly after "
+                            f"{max_attempts} attempts. Reason: {e}"
+                        )
+                        self._last_failure_warning_at = now
+                        self._failure_warning_active = True
+                    else:
+                        debug(
+                            "Failed to fetch data from Shelly after "
+                            f"{max_attempts} attempts (warning suppressed; "
+                            f"{self._consecutive_failures} consecutive failed "
+                            f"attempts). Reason: {e}"
+                        )
                 else:
                     debug(f"Attempt {attempt + 1} failed (timeout={timeout:.2f}s), retrying immediately")
         self.poll_health.record(ok)
@@ -109,6 +136,7 @@ class PowerMonitorShelly(PowerMonitorInterface):
                 # lastUpdate timestamp.
                 self.lastUpdate = 0
                 self._consecutive_failures = 0
+                self._failure_warning_active = False
                 info(f"Shelly address fallback using {resolved}")
 
     def last_power(self) -> Power:

@@ -1,6 +1,7 @@
 """The shared Agile Outgoing fetch used by the tariff and the report."""
 
 import json
+import logging
 import os
 import time as time_module
 from datetime import date
@@ -150,3 +151,48 @@ def test_import_fetch_uses_the_agile_import_product(monkeypatch):
 
     assert "AGILE-24-10-01" in seen["url"]
     assert "E-1R-AGILE-24-10-01-K" in seen["url"]
+
+
+
+def test_unpublished_day_is_debug_not_warning(monkeypatch, caplog):
+    """Tomorrow's zero slots before publication is normal, not a warning."""
+    def fake_urlopen(request, timeout=10):
+        return _response([])
+
+    monkeypatch.setattr(agile_rates.urllib.request, "urlopen", fake_urlopen)
+
+    with caplog.at_level(logging.WARNING, logger="evse_controller"):
+        rates = agile_rates.fetch_rates(
+            "K", [date(2026, 6, 1), date(2026, 6, 2)]
+        )
+
+    assert rates == []
+    assert not any(
+        "AGILE_RATES" in record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+    )
+
+
+def test_partial_day_still_warns(monkeypatch, caplog):
+    """A genuinely incomplete published day should still be surfaced."""
+    results = [
+        {
+            "valid_from": "2026-06-01T10:00:00Z",
+            "valid_to": "2026-06-01T10:30:00Z",
+            "value_inc_vat": 5.0,
+        }
+    ]
+    monkeypatch.setattr(
+        agile_rates.urllib.request,
+        "urlopen",
+        lambda request, timeout=10: _response(results),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="evse_controller"):
+        agile_rates.fetch_rates("K", [date(2026, 6, 1)])
+
+    assert any(
+        "Expected 46 or 48 slots" in record.getMessage()
+        for record in caplog.records
+    )

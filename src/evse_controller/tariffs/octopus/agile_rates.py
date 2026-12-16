@@ -12,7 +12,7 @@ import json
 import urllib.request
 from typing import Sequence
 
-from evse_controller.utils.logging_config import error, warning
+from evse_controller.utils.logging_config import debug, error, warning
 
 
 AGILE_TARIFF_CODES = {
@@ -153,7 +153,13 @@ def fetch_rates(
             counts[rate_day] = counts.get(rate_day, 0) + 1
         for rate_day in requested:
             count = counts.get(rate_day, 0)
-            if count not in (46, 48):
+            if count == 0:
+                # Day-ahead prices are normally not published until shortly
+                # after 16:00.  An empty future day is expected, not a warning.
+                debug(
+                    f"AGILE_RATES: No slots published yet for {rate_day}."
+                )
+            elif count not in (46, 48):
                 warning(
                     f"AGILE_RATES: Expected 46 or 48 slots for {rate_day}, "
                     f"got {count}."

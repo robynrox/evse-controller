@@ -659,6 +659,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._import_rate_fetch_timer = None
         self._last_fetch_attempt = None
         self._last_fetch_date = None
+        self._last_rate_fetch_key = None
         
         # Cache for export plan calculation
         self._last_plan_soc = -1
@@ -10574,15 +10575,19 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         # Roll the dashboard saving forward with the latest power sample.
         self._accumulate_daily_savings()
 
-        # If we have just reached the 00:00 slot or the 16:00 slot then we should schedule fetching
-        # the rates again.
+        # If we have just reached the 00:00 slot or the 16:00 slot then we
+        # should schedule fetching the rates again.  Use a dedicated key so a
+        # no-change fetch that leaves _last_plan_slot untouched does not
+        # refetch on every 20-second control tick until the prices appear.
+        rate_fetch_key = (now.date(), current_slot)
         should_fetch_rates = (
             (self.dynamic_export or self.dynamic_import)
-            and (current_slot != self._last_plan_slot)
-            and (current_slot == 0 or current_slot == 32)
+            and rate_fetch_key != self._last_rate_fetch_key
+            and current_slot in (0, 32)
         )
 
         if should_fetch_rates:
+            self._last_rate_fetch_key = rate_fetch_key
             if self.dynamic_export:
                 self._fetch_rates_async()
             if self.dynamic_import:
