@@ -256,6 +256,7 @@ version bump is required.
 ./deploy/evse-container.sh restart
 ./deploy/evse-container.sh down      # keep the data volume
 ./deploy/evse-container.sh up
+./deploy/evse-container.sh build     # build from this checkout; updates then rebuild locally
 ```
 
 Use `podman compose` (or `podman-compose`) in place of `docker compose` if that
@@ -268,9 +269,16 @@ is your runtime. The management script detects the available provider.
 ```
 
 `update` takes a backup first, pulls the configured image (or rebuilds it if
-the install used `--build`), recreates the container and waits for health. If
-the new image does not become healthy, it retags the previous image and starts
-that instead. The pre-update backup stays in `backups/`.
+the install or `build` command selected local-build mode), recreates the
+container and waits for health. If the new image does not become healthy, it
+retags the previous image and starts that instead. The pre-update backup stays
+in `backups/`.
+
+To test code from a local checkout, switch to the branch and run
+`./deploy/evse-container.sh build` once, followed by
+`./deploy/evse-container.sh update`. `build` records local-build mode in
+`.env`, so later `update` runs rebuild from source instead of pulling the
+published image. Running `update` alone keeps the previous pull/build mode.
 
 For a pinned release:
 

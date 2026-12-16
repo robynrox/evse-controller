@@ -377,6 +377,15 @@ The data location is persistent and survives upgrades and restarts.
 EOF
 }
 
+build_cmd() {
+    set_build_env
+    echo "Building the image from source."
+    compose build
+    # Subsequent updates must rebuild from this checkout instead of pulling
+    # the published image and silently replacing the local build.
+    set_env EVSE_IMAGE_MODE build
+}
+
 update_cmd() {
     local old_image="" mode
     set_build_env
@@ -520,7 +529,7 @@ Commands:
   status               Show container status
   logs                 Follow the controller logs
   pull                 Pull the configured image
-  build                Build the image from this source tree
+  build                Build the image from this source tree and use local rebuilds for updates
   backup [file]        Archive the data volume (default: backups/<timestamp>.tar.gz)
   restore [--target DIR] <file>
                        Restore to the live volume, or extract into DIR for a
@@ -565,7 +574,7 @@ main() {
         status) compose ps ;;
         logs) compose logs -f --tail 200 controller ;;
         pull) compose pull controller ;;
-        build) set_build_env; compose build ;;
+        build) build_cmd ;;
         backup) backup_cmd "$@" ;;
         restore) restore_cmd "$@" ;;
         *) usage; die "unknown command: $command" ;;
