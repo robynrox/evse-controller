@@ -595,7 +595,9 @@ completed fixes.
   restart; the first valid report seeds it. An unplug clears it, a confirmed
   reconnect anchors to the freshest raw/valid report, and a 10 pp or larger
   report jump while connected re-anchors it without forcing a DP re-solve;
-  the policy lookup uses the re-anchored estimate.
+  the policy lookup uses the re-anchored estimate. Verified on the 1.2.0
+  production soak (2026-12-16): after an unplug and about half an hour away,
+  reconnecting showed the Kalman model at 36% matching the BMS report of 36%.
 - `planner/history.py` appends what the planner saw and chose, one SoC sample
   per slot, and the heuristic mode in force, to
   `data/state/planner_history/YYYY-MM-DD.{runs,soc,decisions}.jsonl`. JSONL was
