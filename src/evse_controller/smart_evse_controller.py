@@ -10,6 +10,7 @@ from evse_controller.execution_state import (
     VALID_SOC_FLOOR_PERCENT,
     describe_override,
     invalid_soc_has_risen,
+    ocpp_transition_masks_disconnect,
     override_release_reason,
     reconnect_confirmed,
     soc_probe_should_finish,
@@ -188,6 +189,18 @@ def _ocpp_mode_active() -> bool:
         from evse_controller.drivers.evse.ocpp_manager import ocpp_manager
 
         return ocpp_manager.get_state() is True
+    except Exception:
+        return False
+
+
+def _ocpp_transition_blanking() -> bool:
+    """Whether an OCPP on/off switch is still inside its blanking window."""
+    try:
+        from evse_controller.drivers.evse.ocpp_manager import (
+            ocpp_switch_blanking,
+        )
+
+        return ocpp_switch_blanking()
     except Exception:
         return False
 
@@ -376,6 +389,22 @@ def _reported_soc() -> Optional[float]:
         return None
 
 
+def _reconnect_anchor_soc() -> Optional[float]:
+    """The freshest usable SoC for anchoring a reconnect estimate.
+
+    The unfiltered register is preferred: the validated ``battery_level`` can
+    still be the last known value from before the car was driven.  A raw value
+    below the hardware-valid floor is not used as a pack anchor.
+    """
+    try:
+        raw = _valid_soc(evseController.getRawBatteryChargeLevel())
+    except Exception:
+        raw = None
+    if raw is not None and raw >= VALID_SOC_FLOOR_PERCENT:
+        return raw
+    return _reported_soc()
+
+
 def _reconnect_soc_pending() -> bool:
     """Whether a reconnect is still waiting to establish a usable SoC."""
     return (
@@ -416,6 +445,7 @@ def _record_vehicle_disconnect() -> None:
     }
     _last_vehicle_disconnect = event
     _record_vehicle_event(event)
+    _note_vehicle_departed()
 
 
 def _start_vehicle_reconnect() -> None:
@@ -534,12 +564,37 @@ def _note_vehicle_returned(when: datetime) -> None:
     note = getattr(tariff, "note_vehicle_returned", None)
     if callable(note):
         try:
-            note()
+            note(_reconnect_anchor_soc())
+        except TypeError:
+            # Other tariff implementations may only have the older no-arg
+            # hook; still rebuild their plan.
+            try:
+                note()
+            except Exception as exc:
+                warning(
+                    "CONTROL: could not rebuild the plan after the EV "
+                    f"returned: {exc}"
+                )
         except Exception as exc:
             warning(
                 "CONTROL: could not rebuild the plan after the EV returned: "
                 f"{exc}"
             )
+
+
+def _note_vehicle_departed() -> None:
+    """Tell the active tariff that the car has left; clear stale estimates."""
+    tariff = tariffManager.get_tariff()
+    note = getattr(tariff, "note_vehicle_departed", None)
+    if not callable(note):
+        return
+    try:
+        note()
+    except Exception as exc:
+        warning(
+            "CONTROL: could not clear the SoC estimate after the EV left: "
+            f"{exc}"
+        )
 
 
 def _begin_soc_probe() -> None:
@@ -637,6 +692,21 @@ def _check_evse_transition() -> None:
 
     disconnected = state in DISCONNECTED_STATES
     previous = _last_evse_state
+    if ocpp_transition_masks_disconnect(
+        disconnected=disconnected,
+        ocpp_transition_active=_ocpp_transition_blanking(),
+    ):
+        # The Wallbox reports DISCONNECTED/raw 0 while it applies an OCPP
+        # on/off change.  Keep the last trusted state so a phantom reading
+        # cannot record a departure or arm a reconnect probe; a genuine
+        # unplug is still recorded once the blanking window ends.
+        _reconnect_candidate_since = None
+        if previous is not None and previous not in DISCONNECTED_STATES:
+            debug(
+                "CONTROL: ignoring phantom disconnected reading "
+                f"{getattr(state, 'name', state)} during OCPP transition"
+            )
+        return
     _last_evse_state = state
 
     now = datetime.now()
@@ -682,6 +752,10 @@ def _check_evse_transition() -> None:
     ):
         _reconnect_candidate_since = None
         _start_vehicle_reconnect()
+        # Anchor the observer to the measured return SoC even when OCPP owns
+        # the actuator.  Waiting for the SMART probe here left the DP planning
+        # from the pre-trip estimate for the whole OCPP session.
+        _note_vehicle_returned(datetime.now())
         _awaiting_reconnect = True
 
     if (

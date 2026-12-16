@@ -117,3 +117,16 @@ def test_state_round_trips_through_json_shape():
     assert restored.state.last_innovation == pytest.approx(
         est.state.last_innovation
     )
+    assert restored.state.last_report_at == est.state.last_report_at
+
+
+def test_note_report_advances_freshness_without_changing_the_estimate():
+    est = estimator()
+    est.observe(52.0, at=NOW)
+    before = est.soc_percent
+    later = NOW + timedelta(minutes=10)
+
+    est.note_report(at=later)
+
+    assert est.soc_percent == pytest.approx(before)
+    assert est.state.last_report_at == later

@@ -565,14 +565,18 @@ completed fixes.
 - The DP is implemented in `planner/dp.py` (pure Python, integer currents,
   measured current-dependent efficiency) with the input builder in
   `planner/inputs.py`. It is running in **shadow mode** from
-  `IOctGoWithAgileOutgoingTariff.get_control_state`: it runs at most once per
-  slot, or again if the reported SoC moves by more than 3%, and it never
-  changes the heuristic's control decision. `ENABLE_SHADOW_PLANNER` turns it
-  off globally; tests disable it and enable it per instance.
+  `IOctGoWithAgileOutgoingTariff.get_control_state`: it re-solves at slot
+  boundaries and on flagged events, then looks up the policy surface for the
+  current estimated SoC within the slot. It never changes the heuristic's
+  control decision. `ENABLE_SHADOW_PLANNER` turns it off globally; tests
+  disable it and enable it per instance.
 - The continuous SoC estimator (`planner/soc_estimator.py`) integrates the
   measured Wallbox AC power through the efficiency model and anchors to the
   coarse Wallbox report with a capped Kalman correction. It is persisted in
-  the tariff state so a restart resumes from the same estimate.
+  the tariff state for diagnostics but deliberately not restored across a
+  restart; the first valid report seeds it. An unplug clears it, a confirmed
+  reconnect anchors to the freshest raw/valid report, and a 10 pp or larger
+  report jump while connected re-anchors it and forces a replan.
 - `planner/history.py` appends what the planner saw and chose, one SoC sample
   per slot, and the heuristic mode in force, to
   `data/state/planner_history/YYYY-MM-DD.{runs,soc,decisions}.jsonl`. JSONL was
@@ -588,7 +592,10 @@ completed fixes.
   versus reported SoC, actual EVSE energy, heuristic mode, prices and sessions,
   SoC MAE/bias/worst error, planned versus actual cost and energy, CSV and JSON.
   It uses the latest plan run that had started by each slot, so the page shows
-  what was believed at the time rather than a hindsight fit.
+  what was believed at the time rather than a hindsight fit. Proposed
+  midnight/latest/slot-start bases, actual-current tracking and visited-cell
+  policy overlays are recorded in
+  [`reports/plan/PLAN_DAY_VIEW.md`](reports/plan/PLAN_DAY_VIEW.md).
 - `web/value_report_routes.py` serves `/reports/value`: measured battery
   throughput, equivalent full cycles, charge/discharge/round-trip efficiency,
   SoC range, money and saving per cycle over 7/30/90 days, with CSV and JSON.
@@ -693,10 +700,10 @@ completed fixes.
   guides. Cells within 1p of the next-best mode are hatched as near-ties.
   Policies are replayed from recorded run inputs; old runs without planner
   parameters show a caveat, and a run with no load profile shows a prominent
-  no-load warning. A run with a readiness target is rebuilt in two phases at
-  the ready-by slot: the terminal target before it and the one-way surety
-  threshold/floor after it, so the heatmap matches the recorded plan rather
-  than treating the deadline as the horizon end.
+  no-load warning. A run with a readiness target is rebuilt in the same
+  approach, guard and post-deadline phases as the live plan, so the heatmap
+  matches the recorded plan rather than treating the deadline as the horizon
+  end.
 - **Learning mode** is the user-facing name for the DP planner.
   `learning.mode` accepts `preview` (default), `control_hist`, `control_comp`
   or `off`; `control` is an alias for `control_hist`. Preview is
@@ -806,20 +813,27 @@ completed fixes.
   (`target_soc_percent`, `ready_by`, status) in
   `data/state/ev_readiness.json`. `/ev-readiness` sets, cancels and completes
   them; the dashboard only reports the active target and links to the page.
-  The shadow planner splits at the ready-by slot: the first phase plans to the
-  target, the second keeps it as a discharge floor until the trip is complete.
-  The heuristic fallback forces charge when the target is due or at risk and
-  blocks discharge at the floor. An explicit **Trip complete / UNPLUG** action
-  completes the target and pauses until disconnect; a physical unplug after
-  ready-by also completes it. Targets above the charge cap are clamped;
-  unreachable targets charge at maximum in every feasible slot before the
-  deadline, prioritising surety over cost, and report the shortfall. After
-  the deadline the target becomes a floor with a one-way surety rule: below
-  it only maximum charge is allowed, at it discharge is excluded, and above
-  it normal optimisation resumes with discharge stopping at the target. A
-  full-power slot that would cross the charge cap is clamped to the cap in
-  the model, so the plan keeps the maximum current instead of choosing a
-  weaker one to land just underneath it. The recurring weekly schedule is
+  The shadow planner uses an approach phase, a guard window and a
+  post-deadline phase. The approach may discharge below the target if it can
+  still recharge by the start of the guard. The guard window is one half-hour
+  slot by default (`planner.readiness.guard_slots`, an integer of at least 1,
+  hidden in the advanced configuration); it keeps the target as the terminal
+  target but raises the discharge floor to target + 0.5 pp, so charging stops
+  at the target while discharge stops 0.5 pp above it. The heuristic fallback
+  forces charge when the target is due or at risk and blocks discharge at the
+  floor. An explicit **Trip complete / UNPLUG** action completes the target
+  and pauses until disconnect; a physical unplug after ready-by also completes
+  it. Targets above the charge cap are clamped; unreachable targets charge at
+  maximum in every feasible slot before the deadline, prioritising surety over
+  cost, and report the shortfall. After the deadline the target becomes a
+  floor with a one-way surety rule: below it only maximum charge is allowed,
+  at it discharge is excluded, and above it normal optimisation resumes with
+  discharge stopping at target + 0.5 pp. A full-power slot that would cross
+  the charge cap is clamped to the cap in the model, so the plan keeps the
+  maximum current instead of choosing a weaker one to land just underneath
+  it. The recorded planner path is for reporting; live control looks up the
+  current SoC in the DP policy surface within the slot and only re-solves at
+  slot boundaries or flagged events. The recurring weekly schedule is
   implemented in `ev_readiness_schedule.py`: events select weekdays, a
   target time on the hour/half hour, a target SoC and a hold in 30-minute
   steps. The control loop materialises the next occurrence inside a 24-hour
@@ -1125,9 +1139,11 @@ prices need no special case; maximum charge simply becomes optimal.
   integer.  Wallbox reports often step by 2–3%, so the estimator integrates AC
   power through the measured efficiency and applies a capped scalar Kalman
   correction when a report changes.  It carries a variance and exposes
-  lower/upper bounds for discharge/charge decisions; the state is persisted so
-  a restart continues from the same estimate.  The DP starts from the
-  estimate, while the reported value remains the anchor.
+  lower/upper bounds for discharge/charge decisions.  The state is persisted
+  for diagnostics but not restored across a restart.  An unplug clears it; a
+  reconnect anchors to the freshest raw/valid report; a 10 pp or larger jump
+  while connected re-anchors it.  The DP starts from the estimate, while the
+  reported value remains the anchor.
 - Minimum sustained AC current is about 3 A (~0.7 kW). Model allowed power as
   `0 ∪ [P_min, P_max]`, or allow fractional average power and cost the
   efficiency penalty.

@@ -263,6 +263,22 @@ def unplug_settle_active(
     return deadline is not None and now < deadline
 
 
+def ocpp_transition_masks_disconnect(
+    *,
+    disconnected: bool,
+    ocpp_transition_active: bool,
+) -> bool:
+    """Whether a disconnected reading is a phantom from an OCPP switch.
+
+    The Wallbox can briefly report DISCONNECTED (raw 0) while it applies an
+    OCPP on/off configuration change.  Readings inside the existing switch
+    blanking window must not look like a cable event: otherwise they clear
+    the SoC estimate and trigger a reconnect SoC probe while OCPP is still
+    operating normally.
+    """
+    return bool(disconnected and ocpp_transition_active)
+
+
 def control_mode_change_blocked(
     requested_mode: Optional[str],
     current_mode: Optional[str],

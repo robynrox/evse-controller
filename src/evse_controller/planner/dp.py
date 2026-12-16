@@ -660,6 +660,7 @@ class DpPlanner:
                 best_energy = float("inf")
                 best_template = None
                 best_next = None
+                state_reachable = False
                 for template in self._templates_for_state_cached(
                     templates, state, lower, upper, state_cache
                 ):
@@ -668,6 +669,8 @@ class DpPlanner:
                     )
                     if next_state is None:
                         continue
+                    if reachable_next[next_state]:
+                        state_reachable = True
                     policy_cost = (
                         template.cost_p
                         + self._soft_soc_penalty(
@@ -690,7 +693,13 @@ class DpPlanner:
                     continue
                 policy_cur[state] = best_policy
                 energy_cur[state] = best_energy
-                reachable_cur[state] = reachable_next[best_next]
+                # Reachability is whether *any* feasible action can still
+                # reach the target, not whether the cheapest action happens
+                # to lead to a reachable state.  Using the chosen action alone
+                # could mark a state unreachable even when a valid charge arc
+                # exists, which then made the displayed/live policy use the
+                # maximum-charge surety action by mistake.
+                reachable_cur[state] = state_reachable
                 choice_cur[state] = (best_template, best_next)
 
             energy_next = energy_cur

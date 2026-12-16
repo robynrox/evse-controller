@@ -1072,6 +1072,17 @@ def config_page():
                         cap, config.SOFT_SOC_MAX_PENALTY_P_PER_SLOT
                     )
 
+            # Readiness guard length.  Hidden under Advanced; one half-hour
+            # slot by default.  Ignore a missing field so a stale form cannot
+            # reset it, and clamp anything submitted to at least one slot.
+            guard_slots = request.form.get(
+                'planner.readiness[guard_slots]'
+            )
+            if guard_slots is not None:
+                config.READINESS_GUARD_SLOTS = max(
+                    1, _form_int(guard_slots, 1)
+                )
+
             # Handle channel configuration for both devices
             devices = ['primary']
             if config.SHELLY_SECONDARY_URL:
@@ -1477,6 +1488,38 @@ def _learning_status() -> tuple[str, str]:
     return str(mode).lower(), preview
 
 
+def _soc_model_status() -> dict:
+    """Expose the Kalman SoC estimate alongside the BMS value.
+
+    The planner works from the continuous estimate, so showing both makes a
+    small BMS/model divergence visible before it turns into a control action.
+    """
+    try:
+        tariff = tariffManager.get_tariff()
+        estimator = getattr(tariff, "_soc_estimator", None)
+        if estimator is None:
+            return {}
+        status = estimator.state
+        report_at = (
+            status.last_report_at or status.last_observation
+        )
+        age = None
+        if report_at is not None:
+            age = max(
+                0.0,
+                (datetime.now() - report_at).total_seconds(),
+            )
+        return {
+            "soc_estimate": round(float(estimator.soc_percent), 3),
+            "soc_sigma": round(float(estimator.sigma_percent), 3),
+            "soc_report_age_s": (
+                None if age is None else round(age, 1)
+            ),
+        }
+    except Exception:
+        return {}
+
+
 def _ev_readiness_status() -> str:
     target = ev_readiness_store.active()
     if target is None:
@@ -1870,9 +1913,13 @@ def get_extended_status():
             pass
 
     learning_mode, learning_preview = _learning_status()
+    soc_model = _soc_model_status()
     return jsonify({
         'current_state': current_state,
         'battery_soc': battery_soc,
+        'soc_estimate': soc_model.get('soc_estimate'),
+        'soc_sigma': soc_model.get('soc_sigma'),
+        'soc_report_age_s': soc_model.get('soc_report_age_s'),
         'learning_mode': learning_mode,
         'learning_mode_label': _learning_mode_label(learning_mode),
         'learning_preview': learning_preview,

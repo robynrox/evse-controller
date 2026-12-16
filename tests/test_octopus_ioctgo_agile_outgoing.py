@@ -5985,7 +5985,7 @@ class TestShadowPlannerAndEstimator:
             item["follow_hybrid_floors"] for item in run["inputs"]
         )
 
-    def test_shadow_plan_runs_once_per_slot_until_the_soc_moves(
+    def test_shadow_plan_runs_once_per_slot_regardless_of_soc(
         self, tmp_path
     ):
         with patch.object(
@@ -6007,10 +6007,14 @@ class TestShadowPlannerAndEstimator:
         tariff.get_control_state(create_test_state(60), 12 * 60)
         assert len(tariff._history.runs_for_day(today)) == 1
 
-        # A report more than 3% away means the old plan is no longer about
-        # the same battery state, so plan again in the same slot.
+        # A different SoC is a different policy state, not a reason to
+        # re-solve the horizon.  The live policy lookup handles it.
         tariff.get_control_state(create_test_state(64), 12 * 60)
-        assert len(tariff._history.runs_for_day(today)) == 2
+        assert len(tariff._history.runs_for_day(today)) == 1
+        assert tariff._live_policy_cells is not None
+        assert tariff._dp_control_result(
+            create_test_state(64), 12 * 60
+        ) is not None
 
     def test_learning_mode_off_disables_preview(self, monkeypatch):
         monkeypatch.setattr(
@@ -6259,6 +6263,183 @@ class TestShadowPlannerAndEstimator:
         assert result.actions[0].current_a == pytest.approx(
             slots[0].max_charge_current_a
         )
+
+    def test_readiness_guard_floor_applies_only_in_the_last_slot(self):
+        from evse_controller.planner.dp import PlannerSlot
+        from evse_controller.planner.inputs import PlannerInput
+
+        tariff = _build_tariff()
+        now = datetime(2026, 11, 16, 10, 0)
+        slots = tuple(
+            PlannerSlot(
+                start=now + timedelta(minutes=30 * index),
+                slot=20 + index,
+                import_p=20.0,
+                export_p=5.0,
+                load_kw=0.5,
+                load_samples=((0.5, 1.0),),
+                load_source="profile",
+                max_discharge_current_a=16.0,
+            )
+            for index in range(4)
+        )
+        planner_input = PlannerInput(
+            day=now.date(),
+            slots=slots,
+            initial_soc=50.0,
+            target_soc=None,
+            source_name="test",
+        )
+        target = EvReadinessTarget(80, now + timedelta(hours=1))
+
+        planned, result, info = tariff._readiness_plan(
+            planner_input, target
+        )
+
+        assert result is not None
+        assert info["guard_slots"] == 1
+        assert info["guard_start"] == "2026-11-16T10:30:00"
+        assert info["floor"] == pytest.approx(80.5)
+        assert planned.target_soc is None
+        assert tariff._last_plan_policy_cells is not None
+        guard_cells = tariff._last_plan_policy_cells[(now.date(), 21)]
+        for cell in guard_cells:
+            action = cell.action
+            if action is None or action.kind == "idle":
+                continue
+            if action.kind == "charge":
+                continue
+            assert action.soc_after >= 80.5 - 1e-9
+
+        post_cells = tariff._last_plan_policy_cells[(now.date(), 22)]
+        assert post_cells[799].action.kind == "charge"
+        assert post_cells[800].action.kind != "charge"
+
+    def test_readiness_policy_cells_do_not_collide_across_midnight(self):
+        from evse_controller.planner.dp import PlannerSlot
+        from evse_controller.planner.inputs import PlannerInput
+
+        tariff = _build_tariff()
+        today = datetime(2026, 11, 16, 16, 0)
+        tomorrow = datetime(2026, 11, 17)
+
+        def slot(start, number):
+            return PlannerSlot(
+                start=start,
+                slot=number,
+                import_p=20.0,
+                export_p=5.0,
+                load_kw=0.5,
+                load_samples=((0.5, 1.0),),
+                load_source="profile",
+                max_charge_current_a=16.0,
+                max_discharge_current_a=16.0,
+            )
+
+        slots = (
+            slot(today, 32),
+            slot(today + timedelta(minutes=30), 33),
+            slot(tomorrow.replace(hour=8, minute=30), 17),
+            slot(tomorrow.replace(hour=9, minute=0), 18),
+            slot(tomorrow.replace(hour=9, minute=30), 19),
+            slot(tomorrow.replace(hour=16, minute=0), 32),
+        )
+        planner_input = PlannerInput(
+            day=today.date(),
+            slots=slots,
+            initial_soc=60.0,
+            target_soc=None,
+            source_name="test",
+        )
+        target = EvReadinessTarget(
+            60, tomorrow.replace(hour=9, minute=30)
+        )
+
+        _, result, _ = tariff._readiness_plan(
+            planner_input, target
+        )
+
+        cells = tariff._last_plan_policy_cells
+        today_key = (today.date(), 32)
+        tomorrow_key = (tomorrow.date(), 32)
+        assert today_key in cells
+        assert tomorrow_key in cells
+        assert today_key != tomorrow_key
+        state = int(round(result.actions[0].soc_before / 0.1))
+        assert (
+            cells[today_key][state].action.kind
+            == result.actions[0].kind
+        )
+
+    def test_readiness_floor_blocks_only_in_guard_and_after(
+        self, monkeypatch
+    ):
+        tariff = _build_tariff()
+        target = EvReadinessTarget(
+            80, datetime(2026, 12, 13, 11, 0)
+        )
+        monkeypatch.setattr(
+            ev_readiness_store, "active", lambda: target
+        )
+        discharge = (ControlState.DISCHARGE, 5, 5, "test")
+
+        assert not tariff._readiness_floor_blocks(
+            create_test_state(79),
+            datetime(2026, 12, 13, 10, 15),
+            discharge,
+        )
+        assert tariff._readiness_floor_blocks(
+            create_test_state(80),
+            datetime(2026, 12, 13, 10, 45),
+            discharge,
+        )
+        assert not tariff._readiness_floor_blocks(
+            create_test_state(81),
+            datetime(2026, 12, 13, 10, 45),
+            discharge,
+        )
+        assert tariff._readiness_floor_blocks(
+            create_test_state(80),
+            datetime(2026, 12, 13, 11, 5),
+            discharge,
+        )
+        assert tariff._readiness_floor_blocks(
+            create_test_state(-1),
+            datetime(2026, 12, 13, 10, 45),
+            discharge,
+        )
+
+        from evse_controller.planner.soc_estimator import SocEstimator
+
+        tariff._soc_estimator = SocEstimator(
+            80.0,
+            capacity_kwh=tariff.SOC_CAPACITY_KWH,
+            at=datetime(2026, 12, 13, 10, 0),
+        )
+        assert tariff._readiness_floor_blocks(
+            create_test_state(90),
+            datetime(2026, 12, 13, 10, 45),
+            discharge,
+        )
+
+    def test_readiness_charge_override_uses_fractional_time(
+        self, monkeypatch
+    ):
+        tariff = _build_tariff()
+        target = EvReadinessTarget(
+            80, datetime(2026, 12, 13, 11, 0)
+        )
+        monkeypatch.setattr(
+            ev_readiness_store, "active", lambda: target
+        )
+
+        # At 10:31 there are 29 minutes left, not zero slots.  A 0.1 pp
+        # shortfall is easily reachable at maximum charge, so the override
+        # must not force maximum current for the rest of the slot.
+        assert tariff._readiness_charge_override(
+            create_test_state(79.9),
+            datetime(2026, 12, 13, 10, 31),
+        ) is None
 
     def test_readiness_plan_ignores_a_target_beyond_the_horizon(self):
         from evse_controller.planner.dp import PlannerSlot
@@ -8257,3 +8438,140 @@ class TestVehicleReturn:
         assert agile_tariff._last_plan_soc == -1
         assert agile_tariff._prev_battery_level == -1
         assert agile_tariff._last_dp_action is None
+
+    def test_departure_clears_the_soc_estimate(self, agile_tariff):
+        from evse_controller.planner.soc_estimator import SocEstimator
+
+        agile_tariff._shadow_enabled = True
+        agile_tariff._soc_estimator = SocEstimator(
+            94.0,
+            capacity_kwh=agile_tariff.SOC_CAPACITY_KWH,
+            at=agile_tariff.get_current_datetime(),
+        )
+
+        agile_tariff.note_vehicle_departed()
+
+        assert agile_tariff._soc_estimator is None
+        assert agile_tariff._last_reported_soc is None
+        assert agile_tariff._last_shadow_run is None
+        assert agile_tariff._shadow_force_replan is True
+
+    def test_return_anchors_the_estimator_to_the_measured_soc(
+        self, agile_tariff
+    ):
+        agile_tariff.note_vehicle_returned(22.0)
+
+        assert agile_tariff._soc_estimator is not None
+        assert agile_tariff._soc_estimator.soc_percent == pytest.approx(
+            22.0
+        )
+        assert agile_tariff._last_reported_soc == pytest.approx(22.0)
+
+    def test_large_soc_jump_reanchors_while_connected(self, agile_tariff):
+        from evse_controller.planner.soc_estimator import SocEstimator
+
+        agile_tariff._shadow_enabled = True
+        agile_tariff._record_soc_history = lambda now: None
+        now = agile_tariff.get_current_datetime()
+        agile_tariff._soc_estimator = SocEstimator(
+            94.0,
+            capacity_kwh=agile_tariff.SOC_CAPACITY_KWH,
+            at=now,
+        )
+        state = create_test_state(22)
+        state.evse_state = EvseState.CHARGING
+        state._actual_modbus_state = EvseState.CHARGING
+
+        agile_tariff._update_soc_estimator(state, now)
+
+        assert agile_tariff._soc_estimator.soc_percent == pytest.approx(
+            22.0
+        )
+
+    def test_disconnected_state_clears_the_estimate(self, agile_tariff):
+        from evse_controller.planner.soc_estimator import SocEstimator
+
+        agile_tariff._shadow_enabled = True
+        now = agile_tariff.get_current_datetime()
+        agile_tariff._soc_estimator = SocEstimator(
+            94.0,
+            capacity_kwh=agile_tariff.SOC_CAPACITY_KWH,
+            at=now,
+        )
+        state = create_test_state(94)
+        state.evse_state = EvseState.DISCONNECTED
+
+        agile_tariff._update_soc_estimator(state, now)
+
+        assert agile_tariff._soc_estimator is None
+
+    def test_ocpp_transition_disconnected_state_is_ignored(
+        self, agile_tariff, monkeypatch
+    ):
+        from evse_controller.planner.soc_estimator import SocEstimator
+        from evse_controller.tariffs.octopus import (
+            ioctgo_with_agile_outgoing as module,
+        )
+
+        agile_tariff._shadow_enabled = True
+        agile_tariff._record_soc_history = lambda now: None
+        now = agile_tariff.get_current_datetime()
+        agile_tariff._soc_estimator = SocEstimator(
+            94.0,
+            capacity_kwh=agile_tariff.SOC_CAPACITY_KWH,
+            at=now,
+        )
+        state = create_test_state(94)
+        state.evse_state = EvseState.FREERUN
+        state._actual_modbus_state = EvseState.DISCONNECTED
+
+        monkeypatch.setattr(
+            module, "_ocpp_transition_blanking", lambda: True
+        )
+        agile_tariff._update_soc_estimator(state, now)
+        assert agile_tariff._soc_estimator is not None
+
+        # Once the switch-blanking window ends the same reading is a real
+        # disconnect and still clears the estimate.
+        monkeypatch.setattr(
+            module, "_ocpp_transition_blanking", lambda: False
+        )
+        agile_tariff._update_soc_estimator(state, now)
+        assert agile_tariff._soc_estimator is None
+
+    def test_ocpp_transition_disconnect_does_not_complete_readiness(
+        self, agile_tariff, monkeypatch
+    ):
+        from evse_controller.ev_readiness import EvReadinessTarget
+        from evse_controller.tariffs.octopus import (
+            ioctgo_with_agile_outgoing as module,
+        )
+
+        now = agile_tariff.get_current_datetime()
+        target = EvReadinessTarget(80, now - timedelta(hours=1))
+        completed = []
+        monkeypatch.setattr(
+            ev_readiness_store, "active", lambda: target
+        )
+        monkeypatch.setattr(
+            ev_readiness_store,
+            "complete",
+            lambda target_id=None: completed.append(target_id) or True,
+        )
+        monkeypatch.setattr(
+            module, "_ocpp_transition_blanking", lambda: True
+        )
+        state = create_test_state(90)
+        state.evse_state = EvseState.DISCONNECTED
+        agile_tariff._shadow_plan = lambda *args: None
+
+        agile_tariff.get_control_state(state, 12 * 60)
+
+        assert completed == []
+
+        monkeypatch.setattr(
+            module, "_ocpp_transition_blanking", lambda: False
+        )
+        agile_tariff.get_control_state(state, 12 * 60)
+
+        assert completed == [target.id]

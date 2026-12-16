@@ -240,3 +240,13 @@ def test_channel_assignment_options_use_the_configured_names(app):
     finally:
         config.set_channel_name("primary", 1, original_name)
         config.set_channel_abbreviation("primary", 1, original_abbr)
+
+
+def test_readiness_guard_is_a_hidden_advanced_setting(app):
+    body = _render(app, "iog_agile")
+
+    assert "Advanced: EV readiness guard" in body
+    assert 'id="readiness_guard_slots"' in body
+    assert 'name="planner.readiness[guard_slots]"' in body
+    assert 'min="1"' in body
+    assert 'step="1"' in body

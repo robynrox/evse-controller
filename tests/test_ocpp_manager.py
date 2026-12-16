@@ -353,6 +353,18 @@ class TestOCPPTransitionStatus(TestCase):
         )
         self.assertIsNone(self.manager.transition_status(now=start + 181))
 
+    def test_switch_blanking_covers_both_directions(self):
+        for start_state, target in ((False, True), (True, False)):
+            manager = OCPPManager()
+            manager.state = start_state
+            manager.set_state(target)
+            start = manager._transition_started_at
+            manager._transition_confirmed_at = start + 2
+
+            self.assertTrue(manager.in_switch_blanking(now=start + 30))
+            self.assertTrue(manager.in_switch_blanking(now=start + 59))
+            self.assertFalse(manager.in_switch_blanking(now=start + 61))
+
     def test_persistent_failure_reveals_the_real_state(self):
         self.manager.state = False
         self.manager.set_state(True)

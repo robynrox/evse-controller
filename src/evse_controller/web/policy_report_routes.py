@@ -406,19 +406,36 @@ def _build_context(run: dict) -> RunContext:
             deadline = floor_to_slot(datetime.fromisoformat(str(ready_by)))
         except (TypeError, ValueError):
             deadline = None
-    split = None
+    guard_split = None
+    guard_floor = discharge_floor
     if (
         deadline is not None
         and target is not None
         and readiness.get("checkpoint_target") is None
     ):
-        split = len(slots)
+        guard_text = readiness.get("guard_start")
+        guard_start = None
+        if guard_text:
+            try:
+                guard_start = datetime.fromisoformat(str(guard_text))
+            except (TypeError, ValueError):
+                guard_start = None
+        if guard_start is None:
+            guard_start = deadline
+        guard_floor = _number(
+            readiness.get("floor"),
+            max(discharge_floor, target + 0.5),
+        )
+        guard_floor = max(discharge_floor, guard_floor or 0.0)
+        guard_split = len(slots)
         for index, slot in enumerate(slots):
-            if slot.start >= deadline:
-                split = index
+            if slot.start >= guard_start:
+                guard_split = index
                 break
 
-    if split is None:
+    if deadline is None or target is None or readiness.get(
+        "checkpoint_target"
+    ) is not None:
         planner = make_planner(
             target_soc_percent=(
                 None if max_charge_below is not None else target
@@ -430,49 +447,67 @@ def _build_context(run: dict) -> RunContext:
         phases = ((0, planner, policy),)
         deadline_index = 0 if max_charge_below is not None else None
         effective_max_charge_below = max_charge_below
-    elif split == 0:
-        planner = make_planner(
-            target_soc_percent=None,
-            max_charge_below_percent=target,
-            phase_floor=max(discharge_floor, target),
-        )
-        policy = planner.policy(slots, initial_soc)
-        phases = ((0, planner, policy),)
-        deadline_index = 0
-        effective_max_charge_below = target
-    elif split >= len(slots):
-        planner = make_planner(
-            target_soc_percent=target,
-            max_charge_below_percent=None,
-            phase_floor=discharge_floor,
-        )
-        policy = planner.policy(slots, initial_soc)
-        phases = ((0, planner, policy),)
-        deadline_index = None
-        effective_max_charge_below = None
     else:
-        planner_one = make_planner(
-            target_soc_percent=target,
-            max_charge_below_percent=None,
-            phase_floor=discharge_floor,
-        )
-        policy_one = planner_one.policy(slots[:split], initial_soc)
-        planner_two = make_planner(
-            target_soc_percent=None,
-            max_charge_below_percent=target,
-            phase_floor=max(discharge_floor, target),
-        )
-        policy_two = planner_two.policy(
-            slots[split:], policy_one.final_soc
-        )
-        phases = (
-            (0, planner_one, policy_one),
-            (split, planner_two, policy_two),
-        )
-        planner = planner_one
-        policy = _combine_policies(phases, initial_soc, readiness)
-        deadline_index = split
-        effective_max_charge_below = target
+        deadline_split = len(slots)
+        for index, slot in enumerate(slots):
+            if slot.start >= deadline:
+                deadline_split = index
+                break
+        if guard_split is None:
+            guard_split = deadline_split
+        guard_split = max(0, min(deadline_split, guard_split))
+
+        phases_list = []
+        current_soc = initial_soc
+        if guard_split > 0:
+            planner_one = make_planner(
+                target_soc_percent=target,
+                max_charge_below_percent=None,
+                phase_floor=discharge_floor,
+            )
+            policy_one = planner_one.policy(
+                slots[:guard_split], current_soc
+            )
+            phases_list.append((0, planner_one, policy_one))
+            current_soc = policy_one.final_soc
+        if deadline_split > guard_split:
+            planner_guard = make_planner(
+                target_soc_percent=target,
+                max_charge_below_percent=None,
+                phase_floor=guard_floor,
+            )
+            policy_guard = planner_guard.policy(
+                slots[guard_split:deadline_split], current_soc
+            )
+            phases_list.append(
+                (guard_split, planner_guard, policy_guard)
+            )
+            current_soc = policy_guard.final_soc
+        if deadline_split < len(slots):
+            planner_two = make_planner(
+                target_soc_percent=None,
+                max_charge_below_percent=target,
+                phase_floor=guard_floor,
+            )
+            policy_two = planner_two.policy(
+                slots[deadline_split:], current_soc
+            )
+            phases_list.append(
+                (deadline_split, planner_two, policy_two)
+            )
+
+        phases = tuple(phases_list)
+        planner = phases[0][1]
+        if len(phases) == 1:
+            policy = phases[0][2]
+        else:
+            policy = _combine_policies(phases, initial_soc, readiness)
+        if deadline_split < len(slots):
+            deadline_index = deadline_split
+            effective_max_charge_below = target
+        else:
+            deadline_index = None
+            effective_max_charge_below = None
 
     return RunContext(
         run=run,

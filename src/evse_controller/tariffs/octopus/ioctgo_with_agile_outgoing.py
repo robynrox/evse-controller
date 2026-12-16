@@ -24,6 +24,9 @@ from evse_controller.control_overrides import (
     solar_spike_override,
     worst_planned_export_price,
 )
+from evse_controller.execution_state import (
+    ocpp_transition_masks_disconnect,
+)
 from evse_controller.forecasting.component import (
     ComponentLoadModel,
     MissingForecastWeather,
@@ -48,6 +51,7 @@ from evse_controller.weather import weather_refresher
 import threading
 import queue
 import math
+import time as time_module
 import copy
 from collections import deque
 from typing import Any, Iterable, Mapping, Optional
@@ -56,6 +60,18 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 import html as html_module
+
+
+def _ocpp_transition_blanking() -> bool:
+    """Whether an OCPP on/off switch is still inside its blanking window."""
+    try:
+        from evse_controller.drivers.evse.ocpp_manager import (
+            ocpp_switch_blanking,
+        )
+
+        return ocpp_switch_blanking()
+    except Exception:
+        return False
 
 
 @dataclass
@@ -295,6 +311,28 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
     #: Retain the previous DP plan while the next one is being computed.  A
     #: plan older than this is not trusted if repeated replans fail.
     DP_PLAN_MAX_AGE_SECONDS = 2 * 60 * 60.0
+
+    #: Minimum time between a change of DP action mode (charge, discharge,
+    #: idle, follow) inside the same slot.  The policy lookup can change its
+    #: recommendation as the SoC estimate crosses a state boundary; this keeps
+    #: a noisy estimate from flapping the actuator.  Slot-boundary changes and
+    #: readiness/safety overrides are immediate.
+    DP_ACTION_DWELL_SECONDS = 60.0
+
+    #: A BMS SoC report older than this is treated as stale for readiness
+    #: discharge decisions.  The estimator keeps integrating measured power,
+    #: but without a report it is not safe to keep exporting near the target.
+    READINESS_STALE_SOC_SECONDS = 15 * 60.0
+
+    #: A reported SoC jump larger than this is a real state change (for
+    #: example the car was driven while unplugged), not filter noise.  Re-anchor
+    #: instead of applying the small per-report correction cap repeatedly.
+    LARGE_SOC_JUMP_PERCENT = 10.0
+
+    #: While the estimate is within this distance of a repeated report, do not
+    #: feed the same value into the filter on every control tick.  If it is
+    #: further away, keep observing until it converges.
+    REPEAT_REPORT_CONVERGE_PERCENT = 0.5
 
     #: Allow peak-rate grid charging to meet later high-value exports.  The
     #: off-peak/session charging paths are unaffected; this only gates the
@@ -653,7 +691,16 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._last_shadow_run = None
         self._shadow_force_replan = False
         self._last_component_shadow_run = None
+        self._live_policy_cells = None
+        self._component_live_policy_cells = None
+        self._live_policy_at = None
+        self._last_plan_policy_cells = None
+        self._plan_policy_seconds = 0.0
+        self._last_target_signature = None
         self._last_dp_action = None
+        self._last_dp_mode = None
+        self._last_dp_mode_at = None
+        self._last_dp_mode_slot = None
         self._last_dp_blocked = False
         self._last_live_override = None
         self._follow_gate_voltage = 240.0
@@ -798,7 +845,12 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         if changed:
             self._last_shadow_run = None
             self._last_component_shadow_run = None
+            self._live_policy_cells = None
+            self._component_live_policy_cells = None
             self._last_dp_action = None
+            self._last_dp_mode = None
+            self._last_dp_mode_at = None
+            self._last_dp_mode_slot = None
             self._last_dp_blocked = False
             # A changed arc set changes the selected plan.  Give the control
             # loop time to rebuild it before an idle OCPP handoff can arm.
@@ -844,13 +896,51 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         if changed:
             self._last_shadow_run = None
             self._last_component_shadow_run = None
+            self._live_policy_cells = None
+            self._component_live_policy_cells = None
+            self._last_dp_mode = None
+            self._last_dp_mode_at = None
+            self._last_dp_mode_slot = None
         self._last_dp_action = None
         self._last_dp_blocked = False
         self._last_live_override = None
         info(f"IOCTGO_AGILEOUT: Learning mode set to {value}")
         return value
 
-    def note_vehicle_returned(self) -> None:
+    def note_vehicle_departed(self) -> None:
+        """Forget the pack estimate when the car leaves the charger.
+
+        The car may be driven for many miles while unplugged, so the
+        pre-departure Kalman estimate is not a valid starting SoC when it
+        returns.  Clear it and force the next plan from the measured reconnect
+        report.
+        """
+        had_estimate = self._soc_estimator is not None
+        self._shadow_force_replan = True
+        self._last_shadow_slot = -1
+        self._last_shadow_soc = None
+        self._last_plan_slot = -1
+        self._last_plan_soc = -1
+        self._prev_battery_level = -1
+        self._last_dp_action = None
+        self._last_dp_mode = None
+        self._last_dp_mode_at = None
+        self._last_dp_mode_slot = None
+        self._last_dp_blocked = False
+        self._soc_estimator = None
+        self._last_reported_soc = None
+        self._last_estimator_at = None
+        self._last_soc_history_slot = -1
+        self._last_shadow_run = None
+        self._last_component_shadow_run = None
+        self._live_policy_cells = None
+        self._component_live_policy_cells = None
+        if had_estimate:
+            info("IOCTGO_AGILEOUT: EV departed; cleared the SoC estimate")
+
+    def note_vehicle_returned(
+        self, soc: Optional[float] = None
+    ) -> None:
         """Rebuild the plan for a car that has come back before its window ends.
 
         The measured reconnect SoC is the new anchor, so the next control pass
@@ -864,6 +954,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._last_plan_soc = -1
         self._prev_battery_level = -1
         self._last_dp_action = None
+        self._last_dp_mode = None
+        self._last_dp_mode_at = None
+        self._last_dp_mode_slot = None
         self._last_dp_blocked = False
         # Re-anchor the estimator to the measured return SoC; do not plan
         # from a pre-trip estimate.
@@ -874,12 +967,34 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         # Do not retain a pre-trip DP run for this forced replan.
         self._last_shadow_run = None
         self._last_component_shadow_run = None
+        self._live_policy_cells = None
+        self._component_live_policy_cells = None
+        if soc is not None:
+            try:
+                value = float(soc)
+            except (TypeError, ValueError):
+                value = None
+            if value is not None and 0.0 <= value <= 100.0:
+                now = self.get_current_datetime()
+                self._soc_estimator = SocEstimator(
+                    initial_soc_percent=value,
+                    capacity_kwh=self.SOC_CAPACITY_KWH,
+                    at=now,
+                )
+                self._last_reported_soc = value
+                self._last_estimator_at = now
         info("IOCTGO_AGILEOUT: EV returned; rebuilding the plan")
 
     def _selected_dp_run(self) -> Optional[dict]:
         if self._learning_mode == "control_comp":
             return self._last_component_shadow_run
         return self._last_shadow_run
+
+    def _selected_policy(self):
+        """The live policy cells for the active learning mode, if any."""
+        if self._learning_mode == "control_comp":
+            return self._component_live_policy_cells
+        return self._live_policy_cells
 
     @staticmethod
     def _dp_action_for_slot(
@@ -1036,25 +1151,104 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             )
         return None
 
+    def _apply_dp_action_dwell(
+        self, action: dict, current_slot: int, now
+    ) -> dict:
+        """Hold an in-slot mode change briefly to damp policy churn.
+
+        Readiness and slot-boundary changes bypass the dwell so the target is
+        still met promptly and a new half-hour can change mode immediately.
+        """
+        kind = str(action.get("kind") or "")
+        if (
+            ev_readiness_store.active() is not None
+            or self._last_dp_mode is None
+            or kind == self._last_dp_mode
+            or self._last_dp_mode_slot != current_slot
+            or self._last_dp_mode_at is None
+            or (now - self._last_dp_mode_at).total_seconds()
+            >= self.DP_ACTION_DWELL_SECONDS
+        ):
+            if kind != self._last_dp_mode:
+                self._last_dp_mode = kind
+                self._last_dp_mode_at = now
+            self._last_dp_mode_slot = current_slot
+            return action
+        if self._last_dp_action is not None:
+            return dict(self._last_dp_action)
+        self._last_dp_mode = kind
+        self._last_dp_mode_at = now
+        self._last_dp_mode_slot = current_slot
+        return action
+
     def _dp_control_result(self, state, dayMinute: int):
         """Return the DP actuator tuple for this slot, or None to fall back.
 
-        The previous run is retained while the next slot's plan is being
-        computed.  The run only has to contain an action for the current slot
-        on the current day; it does not have to have been generated in this
-        slot.  That prevents a brief heuristic fallback (and an OCPP off/on)
-        at slot boundaries.
+        The policy surface is the primary feedback law.  It gives the best
+        action for the current SoC without re-solving the horizon.  The
+        recorded path is retained as a fallback for older runs and for the
+        brief window before a new policy has been computed.
         """
         current_slot = int(dayMinute) // 30
         run = self._selected_dp_run()
         now = self.get_current_datetime()
         if not self._dp_run_usable(run, current_slot, now):
             return None
+
+        policy = self._selected_policy()
+        cells = (
+            policy.get((now.date(), current_slot))
+            if policy
+            else None
+        )
+        if cells:
+            soc = None
+            if self._soc_estimator is not None:
+                soc = self._soc_estimator.soc_percent
+                if (
+                    ev_readiness_store.active() is not None
+                    and self._readiness_soc_stale(now)
+                ):
+                    # Bias policy lookup towards surety while the BMS value is
+                    # stale; the discharge floor is blocked separately.
+                    soc = self._soc_estimator.lower_bound()
+            if soc is None:
+                battery = getattr(state, "battery_level", -1)
+                if battery is not None and battery >= 0:
+                    soc = float(battery)
+            if soc is not None:
+                state_index = int(
+                    round(soc / self.SHADOW_SOC_STEP_PERCENT)
+                )
+                state_index = max(
+                    0, min(len(cells) - 1, state_index)
+                )
+                option = cells[state_index].action
+                if option is not None:
+                    action = {
+                        "slot": current_slot,
+                        "kind": option.kind,
+                        "current_a": option.current_a,
+                        "current_min_a": option.current_min_a,
+                        "current_max_a": option.current_max_a,
+                        "follow": option.follow,
+                        "floor_current_a": option.floor_current_a,
+                        "gate_w": option.gate_w,
+                    }
+                    action = self._apply_dp_action_dwell(
+                        action, current_slot, now
+                    )
+                    self._last_dp_action = dict(action)
+                    return self._dp_action_control(action)
+
         action = self._dp_action_for_slot(
             run, current_slot, now.date()
         )
         if action is None:
             return None
+        action = self._apply_dp_action_dwell(
+            dict(action), current_slot, now
+        )
         self._last_dp_action = dict(action)
         return self._dp_action_control(action)
 
@@ -1913,16 +2107,72 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             * float(config.WALLBOX_NOMINAL_VOLTAGE)
         )
 
+    def _integrate_estimator_power(self, state, now) -> None:
+        """Advance the estimator from measured AC power."""
+        if self._soc_estimator is None or self._last_estimator_at is None:
+            return
+        elapsed_hours = (
+            now - self._last_estimator_at
+        ).total_seconds() / 3600.0
+        # A control gap longer than five minutes is not integrated as if the
+        # Wallbox had been running continuously.
+        elapsed_hours = max(0.0, min(elapsed_hours, 5.0 / 60.0))
+        ac_power = getattr(state, "ac_power", None)
+        if elapsed_hours <= 0 or ac_power is None:
+            return
+        try:
+            current = abs(
+                float(getattr(state, "current", 0.0) or 0.0)
+            )
+        except (TypeError, ValueError):
+            current = 0.0
+        current = max(current, float(self.MIN_DISCHARGE_CURRENT))
+        self._soc_estimator.update_from_ac_power(
+            float(ac_power) / 1000.0,
+            elapsed_hours,
+            charge_efficiency=(
+                self.EFFICIENCY_MODEL.charge_efficiency(current)
+            ),
+            discharge_efficiency=(
+                self.EFFICIENCY_MODEL.discharge_efficiency(current)
+            ),
+            at=now,
+        )
+
     def _update_soc_estimator(self, state, now):
         """Integrate the pack estimate and anchor it to the latest report."""
         if not self._shadow_enabled:
             return self._soc_estimator
+        evse_state = getattr(
+            state,
+            "effective_state",
+            getattr(state, "evse_state", None),
+        )
+        if evse_state in DISCONNECTED_STATES:
+            if ocpp_transition_masks_disconnect(
+                disconnected=True,
+                ocpp_transition_active=_ocpp_transition_blanking(),
+            ):
+                debug(
+                    "IOCTGO_AGILEOUT: ignoring phantom disconnect during "
+                    "OCPP transition"
+                )
+            else:
+                # The car is away and may have been driven.  A pre-departure
+                # estimate must not be used for planning or shown as current.
+                self.note_vehicle_departed()
+                return self._soc_estimator
         battery = getattr(state, "battery_level", -1)
         try:
             battery = float(battery)
         except (TypeError, ValueError):
             return self._soc_estimator
         if battery < 0:
+            # No new report: keep integrating measured power so the estimate
+            # and its variance do not freeze during a telemetry gap.
+            self._integrate_estimator_power(state, now)
+            self._last_estimator_at = now
+            self._record_soc_history(now)
             return self._soc_estimator
 
         if self._soc_estimator is None:
@@ -1934,38 +2184,45 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             self._last_reported_soc = float(battery)
             self._last_estimator_at = now
         else:
-            if self._last_estimator_at is not None:
-                elapsed_hours = (
-                    now - self._last_estimator_at
-                ).total_seconds() / 3600.0
-                # A control gap longer than five minutes is not integrated as
-                # if the Wallbox had been running continuously.
-                elapsed_hours = max(0.0, min(elapsed_hours, 5.0 / 60.0))
-                ac_power = getattr(state, "ac_power", None)
-                if elapsed_hours > 0 and ac_power is not None:
-                    try:
-                        current = abs(
-                            float(getattr(state, "current", 0.0) or 0.0)
-                        )
-                    except (TypeError, ValueError):
-                        current = 0.0
-                    current = max(
-                        current, float(self.MIN_DISCHARGE_CURRENT)
-                    )
-                    self._soc_estimator.update_from_ac_power(
-                        float(ac_power) / 1000.0,
-                        elapsed_hours,
-                        charge_efficiency=(
-                            self.EFFICIENCY_MODEL.charge_efficiency(current)
-                        ),
-                        discharge_efficiency=(
-                            self.EFFICIENCY_MODEL.discharge_efficiency(current)
-                        ),
-                        at=now,
-                    )
-            if battery != self._last_reported_soc:
-                self._soc_estimator.observe(float(battery), at=now)
+            previous_estimate = self._soc_estimator.soc_percent
+            if (
+                abs(float(battery) - previous_estimate)
+                >= self.LARGE_SOC_JUMP_PERCENT
+            ):
+                # A jump this large is a real pack state change, not filter
+                # noise (reconnect after a drive, or a BMS re-read).  Start a
+                # fresh filter at the report instead of converging 2.5 pp at a
+                # time and planning from a stale SoC for ten minutes.
+                self._soc_estimator = SocEstimator(
+                    initial_soc_percent=float(battery),
+                    capacity_kwh=self.SOC_CAPACITY_KWH,
+                    at=now,
+                )
                 self._last_reported_soc = float(battery)
+                # The current policy/run was built from the pre-jump state.
+                # Re-plan at the next control pass from the measured anchor.
+                self._shadow_force_replan = True
+                info(
+                    "IOCTGO_AGILEOUT: SoC jump "
+                    f"{previous_estimate:.1f}% -> {battery:.1f}%; "
+                    "re-anchored the estimator"
+                )
+            else:
+                self._integrate_estimator_power(state, now)
+                if (
+                    battery != self._last_reported_soc
+                    or abs(
+                        battery - self._soc_estimator.soc_percent
+                    )
+                    > self.REPEAT_REPORT_CONVERGE_PERCENT
+                ):
+                    # Repeated identical reports still carry information.
+                    # Observe again while the filter is catching up; stop
+                    # once it is close enough and use note_report instead.
+                    self._soc_estimator.observe(float(battery), at=now)
+                    self._last_reported_soc = float(battery)
+                else:
+                    self._soc_estimator.note_report(at=now)
             self._last_estimator_at = now
 
         self._record_soc_history(now)
@@ -2541,6 +2798,42 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             float(target_soc) - float(max_gain_percent) * missing_slots,
         )
 
+    def _policy_cells_by_slot(
+        self,
+        planner,
+        slots,
+        initial_soc: float,
+    ):
+        """Return the DP policy surface keyed by absolute slot.
+
+        The policy is independent of the initial SoC; ``initial_soc`` is only
+        needed because ``DpPlanner.policy`` returns the corresponding path as
+        well as the cells.  The live controller uses these cells for in-slot
+        state feedback instead of re-solving the plan.
+        """
+        if not slots:
+            return None
+        policy_started = time_module.perf_counter()
+        try:
+            policy = planner.policy(slots, initial_soc)
+        except Exception:
+            return None
+        finally:
+            self._plan_policy_seconds += (
+                time_module.perf_counter() - policy_started
+            )
+        cells = {}
+        for index, slot in enumerate(policy.slots):
+            # Slot numbers wrap at midnight, so a target/horizon that
+            # crosses into tomorrow can contain the same 0-47 slot number
+            # twice.  Key by day and slot so tomorrow's guard/post cells do
+            # not overwrite today's live cell.
+            slot_number = slot.slot if slot.slot >= 0 else index
+            cells[(slot.start.date(), int(slot_number))] = (
+                policy.cells[index]
+            )
+        return cells or None
+
     def _readiness_plan(self, planner_input, target):
         """Plan to a ready-by target, then keep it as a floor.
 
@@ -2559,6 +2852,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             "ready_by": target.ready_by.isoformat(),
             "status": target.status,
         }
+        self._last_plan_policy_cells = None
         if not slots:
             return planner_input, None, info
         horizon_end = slots[-1].start + timedelta(minutes=SLOT_MINUTES)
@@ -2584,6 +2878,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             result = planner.plan(
                 slots, planner_input.initial_soc
             )
+            self._last_plan_policy_cells = self._policy_cells_by_slot(
+                planner, slots, planner_input.initial_soc
+            )
             info["relaxed"] = bool(
                 result.relaxed
                 or planner_input.initial_soc < checkpoint_target
@@ -2593,16 +2890,44 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 result,
                 info,
             )
-        phase_one = tuple(slot for slot in slots if slot.start < deadline)
-        phase_two = tuple(slot for slot in slots if slot.start >= deadline)
-        if not phase_one:
-            floor = max(self._normal_discharge_floor(), target_soc)
+        guard_slots = max(1, int(config.READINESS_GUARD_SLOTS))
+        guard_start = deadline - timedelta(
+            minutes=SLOT_MINUTES * guard_slots
+        )
+        floor = min(
+            float(self.charge_cap_percent()),
+            target_soc + 0.5,
+        )
+        info["guard_slots"] = guard_slots
+        info["guard_start"] = guard_start.isoformat()
+        info["floor"] = floor
+
+        phase_one = tuple(
+            slot for slot in slots if slot.start < guard_start
+        )
+        phase_guard = tuple(
+            slot
+            for slot in slots
+            if guard_start <= slot.start < deadline
+        )
+        phase_two = tuple(
+            slot for slot in slots if slot.start >= deadline
+        )
+
+        if not phase_one and not phase_guard:
+            # The target time has arrived.  The target is now a floor and a
+            # surety threshold: charge at maximum below it, then resume the
+            # ordinary DP above it.
             planner = self._make_shadow_planner(
                 discharge_floor_percent=floor,
                 max_charge_below_percent=target_soc,
             )
-            result = planner.plan(phase_two, planner_input.initial_soc)
-            info["floor"] = floor
+            result = planner.plan(
+                phase_two, planner_input.initial_soc
+            )
+            self._last_plan_policy_cells = self._policy_cells_by_slot(
+                planner, phase_two, planner_input.initial_soc
+            )
             info["post_deadline"] = True
             info["relaxed"] = bool(
                 result.relaxed
@@ -2617,37 +2942,69 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 result,
                 info,
             )
-        planner_one = self._make_shadow_planner(
-            target_soc_percent=target_soc
-        )
-        result_one = planner_one.plan(
-            phase_one, planner_input.initial_soc
-        )
-        if not phase_two:
-            info["relaxed"] = bool(result_one.relaxed)
-            return (
-                replace(
-                    planner_input,
-                    slots=phase_one,
-                    target_soc=None,
-                ),
-                result_one,
-                info,
+
+        results = []
+        policy_cells = {}
+        current_soc = float(planner_input.initial_soc)
+
+        if phase_one:
+            # Approach phase.  The target is not a floor yet: the plan may
+            # discharge below it if that is worthwhile, provided it can still
+            # reach the target by the start of the guard window.
+            planner_one = self._make_shadow_planner(
+                target_soc_percent=target_soc
             )
-        floor = max(self._normal_discharge_floor(), target_soc)
-        planner_two = self._make_shadow_planner(
-            discharge_floor_percent=floor,
-            max_charge_below_percent=target_soc,
-        )
-        result_two = planner_two.plan(
-            phase_two, result_one.final_soc
-        )
-        info["floor"] = floor
-        info["relaxed"] = bool(
-            result_one.relaxed or result_two.relaxed
-        )
+            result_one = planner_one.plan(
+                phase_one, current_soc
+            )
+            results.append(result_one)
+            cells = self._policy_cells_by_slot(
+                planner_one, phase_one, current_soc
+            )
+            if cells:
+                policy_cells.update(cells)
+            current_soc = result_one.final_soc
+
+        if phase_guard:
+            # Guard phase.  Keep the readiness target as the terminal target,
+            # but raise the discharge floor by 0.5 pp so the plan does not
+            # land exactly on the target and then need a corrective charge.
+            planner_guard = self._make_shadow_planner(
+                target_soc_percent=target_soc,
+                discharge_floor_percent=floor,
+            )
+            result_guard = planner_guard.plan(
+                phase_guard, current_soc
+            )
+            results.append(result_guard)
+            cells = self._policy_cells_by_slot(
+                planner_guard, phase_guard, current_soc
+            )
+            if cells:
+                policy_cells.update(cells)
+            current_soc = result_guard.final_soc
+
+        if phase_two:
+            planner_two = self._make_shadow_planner(
+                discharge_floor_percent=floor,
+                max_charge_below_percent=target_soc,
+            )
+            result_two = planner_two.plan(
+                phase_two, current_soc
+            )
+            results.append(result_two)
+            cells = self._policy_cells_by_slot(
+                planner_two, phase_two, current_soc
+            )
+            if cells:
+                policy_cells.update(cells)
+
+        self._last_plan_policy_cells = policy_cells or None
+
+        relaxed = any(result.relaxed for result in results)
+        success = all(result.success for result in results)
         message = "Optimal plan"
-        if result_one.relaxed:
+        if relaxed:
             message = (
                 f"Target {target_soc:.1f}% by "
                 f"{target.ready_by:%a %H:%M} was not reachable; "
@@ -2655,22 +3012,27 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 "reaching it"
             )
         combined = PlanResult(
-            actions=result_one.actions + result_two.actions,
-            final_soc=result_two.final_soc,
-            total_cost_p=(
-                result_one.total_cost_p + result_two.total_cost_p
+            actions=tuple(
+                action
+                for result in results
+                for action in result.actions
             ),
-            success=result_one.success and result_two.success,
-            relaxed=result_one.relaxed or result_two.relaxed,
+            final_soc=results[-1].final_soc,
+            total_cost_p=sum(
+                result.total_cost_p for result in results
+            ),
+            success=success,
+            relaxed=relaxed,
             message=message,
-            comfort_cost_p=(
-                result_one.comfort_cost_p + result_two.comfort_cost_p
+            comfort_cost_p=sum(
+                result.comfort_cost_p for result in results
             ),
         )
+        info["relaxed"] = relaxed
         return (
             replace(
                 planner_input,
-                slots=phase_one + phase_two,
+                slots=phase_one + phase_guard + phase_two,
                 target_soc=None,
             ),
             combined,
@@ -2681,16 +3043,21 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self, planner_input, target, *, charge_cap_percent=None
     ):
         """Plan an input, applying an active readiness target when present."""
+        self._last_plan_policy_cells = None
         if target is not None:
             planned_input, result, info = self._readiness_plan(
                 planner_input, target
             )
             if result is not None:
                 return planned_input, result, info
-        result = self._make_shadow_planner(
+        planner = self._make_shadow_planner(
             charge_cap_percent=charge_cap_percent
-        ).plan(
+        )
+        result = planner.plan(
             planner_input.slots, planner_input.initial_soc
+        )
+        self._last_plan_policy_cells = self._policy_cells_by_slot(
+            planner, planner_input.slots, planner_input.initial_soc
         )
         return planner_input, result, {}
 
@@ -2700,14 +3067,49 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             float(self.charge_cap_percent()),
         )
 
+    def _readiness_soc_stale(self, now) -> bool:
+        """Whether the latest BMS SoC report is too old for discharge."""
+        estimator = self._soc_estimator
+        if estimator is None:
+            return False
+        stamp = (
+            estimator.state.last_report_at
+            or estimator.state.last_observation
+        )
+        if stamp is None:
+            return False
+        return (
+            now - stamp
+        ).total_seconds() > self.READINESS_STALE_SOC_SECONDS
+
+    def _readiness_soc(self, state) -> Optional[float]:
+        """The SoC the readiness guards should use.
+
+        Prefer the continuous estimate, matching the planner.  Fall back to
+        the raw BMS value when the estimator has not been initialised.
+        """
+        if self._soc_estimator is not None:
+            return float(self._soc_estimator.soc_percent)
+        battery = getattr(state, "battery_level", -1)
+        if battery is None or float(battery) < 0:
+            return None
+        return float(battery)
+
     def _readiness_charge_override(self, state, now):
         """Force charge when the readiness target is due or at risk."""
         target = ev_readiness_store.active()
         if target is None:
             return None
-        battery = getattr(state, "battery_level", -1)
-        if battery is None or battery < 0:
+        battery = self._readiness_soc(state)
+        if battery is None:
             return None
+        if (
+            self._soc_estimator is not None
+            and self._readiness_soc_stale(now)
+        ):
+            # During a telemetry gap, use the conservative lower bound so a
+            # missed report cannot leave us short at the target time.
+            battery = self._soc_estimator.lower_bound()
         target_soc = self._readiness_target_soc(target)
         if now >= target.ready_by:
             if battery < target_soc:
@@ -2718,12 +3120,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     f"EV readiness: charge to {target_soc:.0f}%",
                 )
             return None
-        remaining_slots = max(
-            0,
-            int(
-                (target.ready_by - now).total_seconds()
-                // (SLOT_MINUTES * 60)
-            ),
+        remaining_hours = max(
+            0.0,
+            (target.ready_by - now).total_seconds() / 3600.0,
         )
         max_ac_kw = self.EFFICIENCY_MODEL.charge_ac_power_kw(
             self.MAX_CHARGE_CURRENT
@@ -2732,9 +3131,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             self.MAX_CHARGE_CURRENT
         )
         max_gain = (
-            remaining_slots
+            remaining_hours
             * max_ac_kw
-            * 0.5
             * efficiency
             / self.SOC_CAPACITY_KWH
             * 100.0
@@ -2749,21 +3147,43 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         return None
 
     def _readiness_floor_blocks(self, state, now, result) -> bool:
-        """True when a discharge would cross the post-ready floor."""
+        """True when a discharge would cross the readiness floor.
+
+        The floor rises by 0.5 pp only for the guard slots immediately before
+        the ready-by time and afterwards.  Earlier in the approach the plan is
+        allowed below the target so it can take advantage of cheap recharge
+        opportunities.
+        """
         target = ev_readiness_store.active()
-        if target is None or now < target.ready_by:
-            return False
-        battery = getattr(state, "battery_level", -1)
-        if battery is None or battery < 0:
-            return False
-        target_soc = self._readiness_target_soc(target)
-        if battery > target_soc + 0.5:
+        if target is None:
             return False
         control_state = result[0] if result else None
-        return control_state in (
+        if control_state not in (
             ControlState.DISCHARGE,
             ControlState.LOAD_FOLLOW_DISCHARGE,
+        ):
+            return False
+        deadline = floor_to_slot(target.ready_by)
+        guard_slots = max(1, int(config.READINESS_GUARD_SLOTS))
+        guard_start = deadline - timedelta(
+            minutes=SLOT_MINUTES * guard_slots
         )
+        if now < guard_start:
+            return False
+        if self._readiness_soc_stale(now):
+            # Without a fresh report we cannot know whether discharge would
+            # cross the target floor.  Stop exporting rather than guess.
+            return True
+        battery = self._readiness_soc(state)
+        if battery is None:
+            # A target is active and we do not know the SoC: do not discharge.
+            return True
+        target_soc = self._readiness_target_soc(target)
+        floor = min(
+            float(self.charge_cap_percent()),
+            target_soc + 0.5,
+        )
+        return float(battery) <= floor + 1e-9
 
     @staticmethod
     def _apply_readiness_target_to_run(run, readiness_info) -> None:
@@ -2802,22 +3222,69 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         """Run the DP as an observer and record its plan.  Never actuate it."""
         if not self._shadow_enabled:
             return
+        evse_state = getattr(
+            state,
+            "effective_state",
+            getattr(state, "evse_state", None),
+        )
+        if evse_state in DISCONNECTED_STATES:
+            if ocpp_transition_masks_disconnect(
+                disconnected=True,
+                ocpp_transition_active=_ocpp_transition_blanking(),
+            ):
+                debug(
+                    "IOCTGO_AGILEOUT: ignoring phantom disconnect for "
+                    "planning during OCPP transition"
+                )
+            else:
+                # There is no EV to plan for.  The pre-trip estimate has been
+                # cleared and the next connected report will seed a new plan.
+                return
         battery = getattr(state, "battery_level", -1)
         if battery is None or battery < 0 or current_slot > 47:
             return
+        active_target = ev_readiness_store.active()
+        target_signature = (
+            None
+            if active_target is None
+            else (
+                active_target.id,
+                active_target.ready_by,
+                active_target.status,
+            )
+        )
         if (
             not self._shadow_force_replan
+            and self._last_shadow_run is not None
             and self._last_shadow_slot == current_slot
-            and self._last_shadow_soc is not None
-            and abs(self._last_shadow_soc - battery) <= 3
+            and target_signature == self._last_target_signature
         ):
+            # The policy surface is the feedback law within a slot.  A SoC
+            # change is a different state lookup, not a reason to re-solve.
             return
+        if self._last_shadow_run is None:
+            trigger = "initial"
+        elif self._shadow_force_replan:
+            trigger = "forced"
+        elif target_signature != self._last_target_signature:
+            trigger = "target"
+        else:
+            trigger = "slot"
         self._shadow_force_replan = False
         # Keep the previous component run until the new one succeeds.  A
         # transient model/weather failure must not drop control to the
         # heuristic and cause an OCPP off/on at a slot boundary.
 
         try:
+            plan_started = time_module.perf_counter()
+            slot_start = now.replace(
+                minute=0 if current_slot % 2 == 0 else 30,
+                second=0,
+                microsecond=0,
+            )
+            slot_lag_seconds = max(
+                0.0, (now - slot_start).total_seconds()
+            )
             source = TariffSourceAdapter(self)
             initial_soc = (
                 self._soc_estimator.soc_percent
@@ -2886,6 +3353,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     planner_input = self._with_follow_gates(
                         planner_input, hybrid_floors=hybrid_floors
                     )
+            prep_seconds = time_module.perf_counter() - plan_started
             dp_charge_cap = (
                 self.charge_cap_percent()
                 if any(
@@ -2894,13 +3362,27 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 )
                 else None
             )
+            self._plan_policy_seconds = 0.0
+            baseline_started = time_module.perf_counter()
             planner_input, result, readiness_info = self._plan_input(
                 planner_input, target, charge_cap_percent=dp_charge_cap
             )
+            baseline_seconds = (
+                time_module.perf_counter() - baseline_started
+            )
+            baseline_policy_seconds = self._plan_policy_seconds
+            self._live_policy_cells = self._last_plan_policy_cells
+            self._live_policy_at = now
             recorded_cap = self._planned_charge_cap(
                 target, planner_input.slots
             )
+            component_input_started = time_module.perf_counter()
             component_input = self._component_planner_input(planner_input)
+            component_input_seconds = (
+                time_module.perf_counter() - component_input_started
+            )
+            component_seconds = 0.0
+            component_policy_seconds = 0.0
             run = self._shadow_run_dict(
                 now,
                 current_slot,
@@ -2918,6 +3400,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     else "preview"
                 )
             )
+            run["trigger"] = trigger
             run["load_source"] = "recorded"
             if readiness_info:
                 run["readiness"] = readiness_info
@@ -2926,8 +3409,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             self._last_shadow_run = run
             self._last_shadow_slot = current_slot
             self._last_shadow_soc = battery
+            self._last_target_signature = target_signature
             if component_input is not None:
                 try:
+                    self._plan_policy_seconds = 0.0
+                    component_started = time_module.perf_counter()
                     (
                         component_input,
                         component_result,
@@ -2936,6 +3422,15 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                         component_input,
                         target,
                         charge_cap_percent=dp_charge_cap,
+                    )
+                    component_seconds = (
+                        time_module.perf_counter() - component_started
+                    )
+                    component_policy_seconds = (
+                        self._plan_policy_seconds
+                    )
+                    self._component_live_policy_cells = (
+                        self._last_plan_policy_cells
                     )
                     component_run = self._shadow_run_dict(
                         now,
@@ -2950,6 +3445,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                         if self._learning_mode == "control_comp"
                         else "preview-component"
                     )
+                    component_run["trigger"] = trigger
                     component_run["load_source"] = "component"
                     if component_readiness:
                         component_run["readiness"] = component_readiness
@@ -2970,6 +3466,27 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                         "IOCTGO_AGILEOUT: Component preview plan failed: "
                         f"{exc}"
                     )
+            baseline_plan_seconds = max(
+                0.0, baseline_seconds - baseline_policy_seconds
+            )
+            component_plan_seconds = max(
+                0.0, component_seconds - component_policy_seconds
+            )
+            debug(
+                "IOCTGO_AGILEOUT: DP TIMING "
+                f"slot={current_slot} trigger={trigger} "
+                f"mode={self._learning_mode} "
+                f"lag={slot_lag_seconds:.2f}s "
+                f"total={time_module.perf_counter() - plan_started:.2f}s "
+                f"prep={prep_seconds:.2f}s "
+                f"baseline={baseline_seconds:.2f}s "
+                f"(plan={baseline_plan_seconds:.2f}s "
+                f"policy={baseline_policy_seconds:.2f}s) "
+                f"component_input={component_input_seconds:.2f}s "
+                f"component={component_seconds:.2f}s "
+                f"(plan={component_plan_seconds:.2f}s "
+                f"policy={component_policy_seconds:.2f}s)"
+            )
             debug(
                 f"IOCTGO_AGILEOUT: Shadow DP plan for slot {current_slot}: "
                 f"SoC {result.final_soc:.1f}%, cost {result.total_cost_p:.1f}p, "
@@ -9769,6 +10286,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             target is not None
             and now >= target.ready_by
             and getattr(state, "evse_state", None) in DISCONNECTED_STATES
+            and not ocpp_transition_masks_disconnect(
+                disconnected=True,
+                ocpp_transition_active=_ocpp_transition_blanking(),
+            )
         ):
             ev_readiness_store.complete(target.id)
         override = self._readiness_charge_override(state, now)

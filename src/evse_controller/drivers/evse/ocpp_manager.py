@@ -141,6 +141,15 @@ class OCPPManager:
         }
         self.request_queue.put(job)
 
+    def in_switch_blanking(self, now: Optional[float] = None) -> bool:
+        """Whether an OCPP on/off switch is still settling.
+
+        The Wallbox can report disconnected or error states while it applies
+        the configuration change.  Callers use the same window the dashboard
+        uses to mask those transitional states.
+        """
+        return self.transition_status(now=now) is not None
+
     def transition_status(
         self, now: Optional[float] = None
     ) -> Optional[tuple[str, float]]:
@@ -430,3 +439,11 @@ class OCPPManager:
 
 # Global instance for easy access
 ocpp_manager = OCPPManager()
+
+
+def ocpp_switch_blanking(now: Optional[float] = None) -> bool:
+    """Whether the shared OCPP manager is inside a switch blanking window."""
+    try:
+        return ocpp_manager.in_switch_blanking(now=now)
+    except Exception:
+        return False

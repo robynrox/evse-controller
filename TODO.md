@@ -21,6 +21,20 @@
       lazily per write.
 - [ ] Document the "external controller / backend" setup path (learning mode
       off, MQTT/REST command contract, and what the scheduler may still do)
+- [ ] Add partial-slot maximum-power charge and discharge arcs so the DP can
+      charge/discharge at maximum until a target, cap or floor and then idle,
+      instead of approximating a partial slot with a lower constant current.
+      Design note: [`reports/dp/PARTIAL_MAX_ARCS.md`](reports/dp/PARTIAL_MAX_ARCS.md)
+- [ ] Plan-versus-actual day view: add a plan-basis selector for the midnight
+      run, latest-in-force plan and slot-start live decision; overlay actual
+      SoC, commanded current and measured current, and add a visited-cell
+      overlay to the policy graph. Design note:
+      [`reports/plan/PLAN_DAY_VIEW.md`](reports/plan/PLAN_DAY_VIEW.md)
+- [ ] Record a compact live DP action history (`live.jsonl`) so the day view
+      can show the action actually selected at each slot and distinguish
+      commanded current from measured current.
+- [ ] Add a per-slot EVSE current summary (average/maximum) to the daily report
+      or a companion history for the actual-current track.
 
 ## Low Priority
 - [ ] Daily graph/data export at the end of each day (HTML, PNG or CSV;
