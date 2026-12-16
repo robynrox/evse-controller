@@ -1674,11 +1674,14 @@ def main():
     # Watch the loop itself.  If a call blocks forever, this dumps every
     # thread's stack so the stall can be diagnosed instead of being lost on
     # the next restart.
-    loop_watchdog = ControlLoopWatchdog(report=error)
+    loop_watchdog = ControlLoopWatchdog(
+        report=error, slow_report=warning
+    )
     loop_watchdog.start()
 
     while not _shutdown_event.is_set():
         loop_watchdog.beat()
+        loop_watchdog.set_phase("loop_start")
         _last_control_tick = time.monotonic()
         try:
             # Get current SoC for conditional event evaluation
@@ -1690,8 +1693,21 @@ def main():
                     current_soc = state.battery_level
             except Exception as e:
                 debug(f"Could not get SoC for scheduler: {e}")
-            
+
+            local_now = time.localtime()
+            loop_watchdog.set_context(
+                slot=(local_now.tm_hour * 60 + local_now.tm_min) // 30,
+                soc=current_soc,
+                exec_state=getattr(execState, "name", str(execState)),
+                override=(
+                    getattr(active_override.mode, "name", None)
+                    if active_override is not None
+                    else None
+                ),
+            )
+
             # Check for scheduled events
+            loop_watchdog.set_phase("scheduler")
             try:
                 due_events = scheduler.get_due_events(current_soc=current_soc)
             except Exception as exc:
@@ -1702,7 +1718,9 @@ def main():
                 execQueue.put(event.state)
 
             # Command handling
+            loop_watchdog.set_phase("command_wait")
             command = execQueue.get(True, 1)
+            loop_watchdog.set_phase("command")
             info(f"Executing command {command} from queue")
             match command.lower():
                 case "p" | "pause":
@@ -1853,18 +1871,22 @@ def main():
         # Watch unplug/reconnect once a second.  A short unplug can fall
         # entirely between two 20-second control ticks.  Either watcher
         # failing must not stop the control loop.
+        loop_watchdog.set_phase("evse_transition")
         try:
             _check_evse_transition()
         except Exception as exc:
             error(f"CONTROL: EVSE transition check failed: {exc}")
+        loop_watchdog.set_phase("idle_ocpp")
         try:
             _check_idle_ocpp()
         except Exception as exc:
             error(f"CONTROL: idle OCPP check failed: {exc}")
 
+        loop_watchdog.set_phase("timed_checks")
         now = time.localtime()
         nowInSeconds = time.time()
         if nowInSeconds >= nextStateCheck:
+            loop_watchdog.set_phase("control_tick")
             nextStateCheck = math.ceil((nowInSeconds + 1) / 20) * 20
             dayMinute = now.tm_hour * 60 + now.tm_min
 
@@ -1972,6 +1994,8 @@ def main():
                 )
                 if new_exec_state != execState:
                     _set_exec_state(new_exec_state, new_previous_state)
+
+        loop_watchdog.set_phase("idle")
 
 if __name__ == '__main__':
     main()

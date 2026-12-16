@@ -15,6 +15,7 @@ next to the control messages.
 
 from __future__ import annotations
 
+from collections import deque
 import sys
 import threading
 import time
@@ -27,6 +28,10 @@ STALL_SECONDS = 120.0
 STALL_REPEAT_SECONDS = 300.0
 #: How often the watchdog checks the heartbeat.
 CHECK_INTERVAL_SECONDS = 5.0
+#: Warn when one named phase takes at least this long.
+SLOW_PHASE_SECONDS = 5.0
+#: Number of completed phase timings kept for the stall report.
+PHASE_HISTORY = 24
 
 
 def thread_stack_dump(
@@ -59,29 +64,113 @@ class ControlLoopWatchdog(threading.Thread):
         stall_seconds: float = STALL_SECONDS,
         repeat_seconds: float = STALL_REPEAT_SECONDS,
         interval: float = CHECK_INTERVAL_SECONDS,
+        slow_phase_seconds: float = SLOW_PHASE_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         report: Optional[Callable[[str], None]] = None,
+        slow_report: Optional[Callable[[str], None]] = None,
     ) -> None:
         super().__init__(name="ControlLoopWatchdog", daemon=True)
         self.stall_seconds = max(1.0, float(stall_seconds))
         self.repeat_seconds = max(self.stall_seconds, float(repeat_seconds))
         self.interval = max(0.1, float(interval))
+        self.slow_phase_seconds = max(0.0, float(slow_phase_seconds))
         self.clock = clock
         self.report = report or (lambda text: print(text, file=sys.stderr))
+        self.slow_report = slow_report or self.report
         self._stop = threading.Event()
         self._last_beat = clock()
         self._last_report_at: Optional[float] = None
+        self._phase_name: Optional[str] = None
+        self._phase_started: Optional[float] = None
+        self._phase_history: deque[
+            tuple[str, float, float, float]
+        ] = deque(maxlen=PHASE_HISTORY)
+        self._context: dict[str, object] = {}
+        self._lock = threading.Lock()
 
-    # -- heartbeat -------------------------------------------------------
+    # -- heartbeat and phase context ------------------------------------
 
     def beat(self) -> None:
         """Mark that the loop completed a pass."""
-        self._last_beat = self.clock()
-        self._last_report_at = None
+        with self._lock:
+            self._last_beat = self.clock()
+            self._last_report_at = None
 
     def stalled_for(self) -> float:
         """Seconds since the last heartbeat."""
-        return max(0.0, self.clock() - self._last_beat)
+        with self._lock:
+            return max(0.0, self.clock() - self._last_beat)
+
+    def set_phase(self, name: str) -> None:
+        """Name the control-loop phase that is about to run.
+
+        Ends the previous phase and records its duration for the next stall
+        report.  The clock is monotonic; the log line supplies wall time.
+        """
+        now = self.clock()
+        slow_text = None
+        with self._lock:
+            if (
+                self._phase_name is not None
+                and self._phase_started is not None
+            ):
+                duration = max(0.0, now - self._phase_started)
+                self._phase_history.append(
+                    (
+                        self._phase_name,
+                        self._phase_started,
+                        now,
+                        duration,
+                    )
+                )
+                if duration >= self.slow_phase_seconds:
+                    slow_text = (
+                        "CONTROL LOOP SLOW PHASE: "
+                        f"{self._phase_name} took {duration:.1f}s"
+                    )
+            self._phase_name = str(name)
+            self._phase_started = now
+        if slow_text is not None:
+            self.slow_report(slow_text)
+
+    def set_context(self, **values: object) -> None:
+        """Attach current slot/SoC/state values to a future stall report."""
+        with self._lock:
+            self._context.update(
+                {str(key): value for key, value in values.items()}
+            )
+
+    def _report_details(self, now: float) -> str:
+        with self._lock:
+            phase_name = self._phase_name
+            phase_started = self._phase_started
+            history = list(self._phase_history)[-8:]
+            context = dict(self._context)
+        lines = []
+        if phase_name is not None and phase_started is not None:
+            age = max(0.0, now - phase_started)
+            lines.append(
+                f"current phase: {phase_name} "
+                f"(started {age:.1f}s ago)"
+            )
+        else:
+            lines.append("current phase: not set")
+        if history:
+            lines.append("recent phases:")
+            for name, _started, ended, duration in reversed(history):
+                lines.append(
+                    f"  {max(0.0, now - ended):.1f}s ago  "
+                    f"{name}  {duration:.2f}s"
+                )
+        if context:
+            lines.append(
+                "context: "
+                + ", ".join(
+                    f"{key}={value}"
+                    for key, value in sorted(context.items())
+                )
+            )
+        return "\n".join(lines)
 
     # -- lifecycle -------------------------------------------------------
 
@@ -96,17 +185,22 @@ class ControlLoopWatchdog(threading.Thread):
         """
         stalled = self.stalled_for()
         if stalled < self.stall_seconds:
-            self._last_report_at = None
+            with self._lock:
+                self._last_report_at = None
             return None
-        if (
-            self._last_report_at is not None
-            and stalled - self._last_report_at < self.repeat_seconds
-        ):
-            return None
-        self._last_report_at = stalled
+        with self._lock:
+            if (
+                self._last_report_at is not None
+                and stalled - self._last_report_at < self.repeat_seconds
+            ):
+                return None
+            self._last_report_at = stalled
+        details = self._report_details(self.clock())
         return (
             "CONTROL LOOP STALLED for "
-            f"{stalled:.0f}s without a tick; thread stacks follow:\n"
+            f"{stalled:.0f}s without a tick; "
+            "thread stacks follow:\n"
+            f"{details}\n"
             + thread_stack_dump()
         )
 

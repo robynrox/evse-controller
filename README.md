@@ -2231,11 +2231,19 @@ ignored, capture the live state before restarting it:
 ./deploy/capture-stall.sh
 ```
 
-Run it with `sudo` if you also want the kernel stack and `dmesg`; otherwise it
+Run it with `sudo` if you also want the kernel stacks and `dmesg`; otherwise it
 still collects the watchdog output (`stall-markers.txt`), the complete
-`evse.log*` set, process/CPU state, memory and disk pressure, and network
-sockets. It writes a timestamped `stall-capture-*.tar.gz` in the project root;
-copy that to the development machine for analysis.
+`evse.log*` set, process/CPU state, memory and disk pressure, network sockets,
+container/service state, and external Python stacks when `py-spy` is
+available. It writes a timestamped `stall-capture-*.tar.gz` in the project
+root; copy that to the development machine for analysis.
+
+The watchdog also records the current control-loop phase and recent phase
+timings in memory. A stall report therefore names the phase that was running
+(for example `tariff.get_control_state`) and includes the recent durations,
+current slot, SoC and execution state alongside the thread stacks. Individual
+phases taking more than five seconds are logged as `CONTROL LOOP SLOW PHASE`
+before they become a full stall.
 
 For a container install, run the same script inside the controller container
 with the data directory mounted, or copy the log volume and run the script on
