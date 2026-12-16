@@ -701,6 +701,10 @@ def config_page():
                         "Nominal grid voltage must be between 200 and 260V"
                     )
 
+            config.WALLBOX_START_STOP_HYSTERESIS_ENABLED = (
+                request.form.get('wallbox[start_stop_hysteresis_enabled]')
+                == 'on'
+            )
             start_stop_hysteresis = request.form.get(
                 'wallbox[start_stop_hysteresis_a]'
             )

@@ -185,10 +185,12 @@ class EvseController(PowerMonitorObserver):
         self.maxChargeCurrent = 0
         self.minDischargeActivationPower = 0
         self.minChargeActivationPower = 0
-        # Start/stop deadband for the 0 A <-> active decision.  The tariff's
-        # activation threshold starts the load-following direction; once the
-        # Wallbox is running in that direction, the threshold is eased by
-        # this band so noise around the gate cannot chatter 0 A and 3 A.
+        # Start/stop deadband for the 0 A <-> active decision.  A stopped
+        # direction requires the tariff threshold plus this band before it
+        # starts; once running, it continues until the normal threshold.
+        self.startStopHysteresisEnabled = bool(
+            config.WALLBOX_START_STOP_HYSTERESIS_ENABLED
+        )
         self.startStopHysteresisA = float(
             config.WALLBOX_START_STOP_HYSTERESIS_A
         )
@@ -567,12 +569,15 @@ class EvseController(PowerMonitorObserver):
             info(f"CONTROL Setting home demand levels: {self.homeDemandLevels}")
 
     def _start_stop_hysteresis_w(self, power) -> float:
-        """Power deadband for the current direction's 0 A decision.
+        """Power deadband added to a stopped direction's start threshold.
 
         The band is defined in amps and converted with the measured grid
         voltage, so it follows the same current scale as the activation
-        thresholds.  It is only applied while a direction is already running.
+        thresholds.  It is only applied to the 0 A -> active decision; an
+        already-running direction stops at the unmodified tariff threshold.
         """
+        if not bool(getattr(self, "startStopHysteresisEnabled", True)):
+            return 0.0
         try:
             amps = max(
                 0.0, float(getattr(self, "startStopHysteresisA", 0.0))
@@ -604,23 +609,22 @@ class EvseController(PowerMonitorObserver):
             # Use the new method with configurable parameters
             homeWatts = power.getHomeWatts()
             hysteresis_w = self._start_stop_hysteresis_w(power)
-            discharge_activation_w = self.minDischargeActivationPower
-            charge_activation_w = self.minChargeActivationPower
+            discharge_activation_w = float(self.minDischargeActivationPower)
+            charge_activation_w = float(self.minChargeActivationPower)
             last_current = self.lastTargetCurrent or 0.0
-            if last_current < 0:
-                # Already discharging: hold until import falls below the
-                # start gate by the deadband.  Non-zero current selection is
+            if last_current >= 0:
+                # Not already discharging: require more house import before
+                # starting.  Once running, the unmodified tariff threshold
+                # decides when it stops.  Non-zero current selection is
                 # unchanged.
-                discharge_activation_w = max(
-                    0.0, float(discharge_activation_w) - hysteresis_w
-                )
-            elif last_current > 0:
-                # Already charging: hold until surplus falls below the start
-                # gate by the deadband.  Non-zero current selection is
-                # unchanged.
-                charge_activation_w = max(
-                    0.0, float(charge_activation_w) - hysteresis_w
-                )
+                discharge_activation_w += hysteresis_w
+            if last_current <= 0:
+                # Not already charging: require more solar surplus before
+                # starting.  The signed house power is negative for export,
+                # so raising the magnitude threshold moves the start point
+                # the opposite way in signed power.  Once charging, the
+                # unmodified threshold decides when it stops.
+                charge_activation_w += hysteresis_w
 
             # Calculate the desired current using the new method
             # For this, we can use parameters like min/max discharge/charge currents and biases
