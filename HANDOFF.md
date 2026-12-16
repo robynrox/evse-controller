@@ -364,8 +364,8 @@ completed fixes.
   (0–120 s in, 60–180 s out). The tariff's `idle_ocpp_window()` finds the
   current contiguous planned-idle run: the DP run's actions under
   `control_hist`/`control_comp`, or the heuristic export plan under
-  `off`/`preview`. In DP mode a missing, stale, failed or non-current run
-  returns no window, so a heuristic fallback never hands the car to OCPP.
+  `off`/`preview`. In DP mode a missing, failed or non-covering run returns
+  no window, so a heuristic fallback never hands the car to OCPP.
   Free-import, grid-support, EV-away, off-peak and any planned
   charge/export/follow action break the run, and a control- or hybrid-mode
   change holds the handoff off for five minutes. The one-second controller
@@ -565,18 +565,30 @@ completed fixes.
 - The DP is implemented in `planner/dp.py` (pure Python, integer currents,
   measured current-dependent efficiency) with the input builder in
   `planner/inputs.py`. It is running in **shadow mode** from
-  `IOctGoWithAgileOutgoingTariff.get_control_state`: it re-solves at slot
-  boundaries and on flagged events, then looks up the policy surface for the
-  current estimated SoC within the slot. It never changes the heuristic's
-  control decision. `ENABLE_SHADOW_PLANNER` turns it off globally; tests
-  disable it and enable it per instance.
+  `IOctGoWithAgileOutgoingTariff.get_control_state`: it re-solves only when
+  its inputs change or the recorded plan no longer covers the current slot,
+  then looks up the policy surface for the current estimated SoC. It does
+  not re-solve merely because a new half-hour slot starts or because SoC
+  moved. Input changes that trigger a solve are: first plan; learning or
+  hybrid mode change; fetched import/export rates actually changing; the
+  live component model or weather forecast changing when the component
+  forecast is used (Learn forecast and its preview); an enabled free-import,
+  grid-support or EV-away session changing; an EV readiness target being
+  declared, replaced, completed or cancelled; vehicle departure/return; and
+  the DP solver version changing (`SOLVER_VERSION` differs from the recorded
+  run). Control sessions remain overrides and do not trigger a DP solve. A
+  plan is trusted while it covers the slot; age alone no longer discards it.
+  It never changes the heuristic's control decision.
+  `ENABLE_SHADOW_PLANNER` turns it off globally; tests disable it and enable
+  it per instance.
 - The continuous SoC estimator (`planner/soc_estimator.py`) integrates the
   measured Wallbox AC power through the efficiency model and anchors to the
   coarse Wallbox report with a capped Kalman correction. It is persisted in
   the tariff state for diagnostics but deliberately not restored across a
   restart; the first valid report seeds it. An unplug clears it, a confirmed
   reconnect anchors to the freshest raw/valid report, and a 10 pp or larger
-  report jump while connected re-anchors it and forces a replan.
+  report jump while connected re-anchors it without forcing a DP re-solve;
+  the policy lookup uses the re-anchored estimate.
 - `planner/history.py` appends what the planner saw and chose, one SoC sample
   per slot, and the heuristic mode in force, to
   `data/state/planner_history/YYYY-MM-DD.{runs,soc,decisions}.jsonl`. JSONL was
@@ -718,8 +730,8 @@ completed fixes.
   The choice is saved in `learning.mode`. The heuristic always runs first in
   a control mode so its observer history, SoC samples and export plan stay
   warm, then the DP action replaces the actuator tuple. If the selected run is
-  missing, stale for the slot, or the solver fails, that slot falls back to
-  the heuristic and the dashboard says `heuristic fallback`. The heuristic's
+  missing, does not cover the current slot, or the solver fails, that slot
+  falls back to the heuristic and the dashboard says `heuristic fallback`. The heuristic's
   priority branches (off-peak, free energy, unknown SoC, protection) are still
   evaluated and recorded first. A valid DP action replaces the actuator tuple,
   except when SoC is unknown or the solver fails, where the heuristic result
