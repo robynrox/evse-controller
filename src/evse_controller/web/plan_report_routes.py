@@ -18,7 +18,7 @@ from datetime import date, datetime
 import io
 from typing import Optional
 
-from flask import Response, abort, jsonify, render_template
+from flask import Response, abort, jsonify, render_template, request
 
 from evse_controller.daily_report import daily_log
 from evse_controller.planner.history import PlannerHistory, planner_history
@@ -26,6 +26,12 @@ from evse_controller.planner.history import PlannerHistory, planner_history
 
 SLOTS_PER_DAY = 48
 SLOT_HOURS = 0.5
+BASIS_LABELS = {
+    "latest": "Latest in force",
+    "midnight": "Midnight run",
+    "slot_start": "Slot-start decision",
+}
+DEFAULT_BASIS = "latest"
 
 
 def slot_label(slot: int) -> str:
@@ -50,6 +56,17 @@ def _mode_label(kind: Optional[str]) -> str:
     return {
         "follow_house_conservative": "follow house (conservative)",
         "follow_house_aggressive": "follow house (aggressive)",
+        "follow_house_floor_conservative": (
+            "discharge follow (conservative)"
+        ),
+        "follow_house_floor_aggressive": "discharge follow",
+        "follow_house_floor_balanced": "discharge follow (balanced)",
+        "follow_bidirectional_conservative": (
+            "follow bidirectional (conservative)"
+        ),
+        "follow_bidirectional_aggressive": (
+            "follow bidirectional (aggressive)"
+        ),
         "follow_solar": "follow solar",
     }.get(kind or "", kind or "—")
 
@@ -149,6 +166,49 @@ def _action_day(action: dict):
         return None
 
 
+def _run_ts(run: dict) -> str:
+    return str(run.get("ts") or "")
+
+
+def _run_slot(run: dict):
+    slot = run.get("slot")
+    try:
+        value = int(slot)
+    except (TypeError, ValueError):
+        return None
+    return value if 0 <= value < SLOTS_PER_DAY else None
+
+
+def _controlling_runs(runs: list[dict]) -> list[dict]:
+    """Runs that represent the plan selected for control.
+
+    In control_comp the baseline run is recorded alongside the component run
+    for comparison; the component run is the one selected for the actuator.
+    Old or preview runs without a solver_mode are kept.
+    """
+    non_baseline = [
+        run
+        for run in runs
+        if str(run.get("solver_mode") or "") != "control_comp-baseline"
+    ]
+    return non_baseline or list(runs)
+
+
+def _action_for_slot(run: dict, slot: int, day) -> Optional[dict]:
+    return next(
+        (
+            item
+            for item in run.get("actions") or []
+            if item.get("slot") == slot
+            and (
+                _action_day(item) is None
+                or _action_day(item) == day
+            )
+        ),
+        None,
+    )
+
+
 def _effective_plan(
     runs: list[dict], day
 ) -> dict[int, tuple[dict, dict]]:
@@ -159,10 +219,10 @@ def _effective_plan(
     """
     ordered = []
     for run in runs:
-        slot = run.get("slot")
-        if not isinstance(slot, int):
+        slot = _run_slot(run)
+        if slot is None:
             continue
-        ordered.append((slot, str(run.get("ts") or ""), run))
+        ordered.append((slot, _run_ts(run), run))
     ordered.sort(key=lambda item: (item[0], item[1]))
 
     result: dict[int, tuple[dict, dict]] = {}
@@ -171,21 +231,131 @@ def _effective_plan(
         if not in_force:
             continue
         run = in_force[-1][2]
-        action = next(
-            (
-                item
-                for item in run.get("actions") or []
-                if item.get("slot") == slot
-                and (
-                    _action_day(item) is None
-                    or _action_day(item) == day
-                )
-            ),
-            None,
-        )
+        action = _action_for_slot(run, slot, day)
         if action is not None:
             result[slot] = (run, action)
     return result
+
+
+def _midnight_plan(
+    runs: list[dict], day
+) -> tuple[dict[int, tuple[dict, dict]], dict]:
+    """The plan recorded by the first controlling run of the day.
+
+    Preference is the earliest slot-0 run.  If the controller restarted after
+    midnight and there is no slot-0 run, the earliest controlling run is used
+    and marked as a fallback.
+    """
+    if not runs:
+        return {}, {"fallback": False, "run": None}
+    ordered = sorted(
+        runs,
+        key=lambda run: (
+            _run_slot(run) if _run_slot(run) is not None else 99,
+            _run_ts(run),
+        ),
+    )
+    slot_zero = [run for run in ordered if _run_slot(run) == 0]
+    chosen = slot_zero[0] if slot_zero else ordered[0]
+    fallback = not slot_zero
+    result: dict[int, tuple[dict, dict]] = {}
+    for action in chosen.get("actions") or []:
+        slot = action.get("slot")
+        try:
+            slot = int(slot)
+        except (TypeError, ValueError):
+            continue
+        if not (0 <= slot < SLOTS_PER_DAY):
+            continue
+        if _action_day(action) is not None and _action_day(action) != day:
+            continue
+        result[slot] = (chosen, action)
+    return result, {"fallback": fallback, "run": chosen}
+
+
+def _slot_start_plan(
+    runs: list[dict], day
+) -> tuple[dict[int, tuple[dict, dict]], dict]:
+    """Only actions from a controlling run started in that same slot.
+
+    This is intentionally a staircase: a slot without a newly calculated run
+    stays blank rather than borrowing a later run or carrying a future plan
+    backwards.
+    """
+    by_slot: dict[int, list[dict]] = {}
+    for run in runs:
+        slot = _run_slot(run)
+        if slot is not None:
+            by_slot.setdefault(slot, []).append(run)
+    result: dict[int, tuple[dict, dict]] = {}
+    for slot in range(SLOTS_PER_DAY):
+        candidates = by_slot.get(slot) or []
+        if not candidates:
+            continue
+        run = min(candidates, key=_run_ts)
+        action = _action_for_slot(run, slot, day)
+        if action is not None:
+            result[slot] = (run, action)
+    return result, {"fallback": False, "run": None}
+
+
+def _selected_basis(value: Optional[str]) -> str:
+    return value if value in BASIS_LABELS else DEFAULT_BASIS
+
+
+def _plan_for_basis(
+    runs: list[dict], day, basis: str
+) -> tuple[dict[int, tuple[dict, dict]], dict]:
+    controlling = _controlling_runs(runs)
+    if basis == "midnight":
+        return _midnight_plan(controlling, day)
+    if basis == "slot_start":
+        return _slot_start_plan(controlling, day)
+    return _effective_plan(controlling, day), {
+        "fallback": False,
+        "run": None,
+    }
+
+
+def _basis_note(basis: str, runs: list[dict], meta: dict) -> str:
+    if not _controlling_runs(runs):
+        return "No plan runs recorded for this day."
+    if basis == "midnight":
+        run = meta.get("run") or {}
+        stamp = _run_ts(run)
+        if meta.get("fallback"):
+            return (
+                "No slot-0 run was recorded; showing the earliest "
+                f"controlling run instead ({stamp})."
+            )
+        return (
+            "Showing the first controlling run of the day "
+            f"({stamp}); slots outside its horizon stay blank."
+        )
+    if basis == "slot_start":
+        return (
+            "Each slot shows only an action from a controlling run started "
+            "in that slot; slots without a new run stay blank. The live "
+            "action column shows the policy lookup actually selected."
+        )
+    return (
+        "Each slot uses the latest controlling run that had started by then."
+    )
+
+
+def _live_entries_by_slot(live_actions: list[dict]) -> dict[int, list[dict]]:
+    by_slot: dict[int, list[dict]] = {}
+    for entry in live_actions or ():
+        slot = entry.get("slot")
+        try:
+            slot = int(slot)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= slot < SLOTS_PER_DAY:
+            by_slot.setdefault(slot, []).append(entry)
+    for entries in by_slot.values():
+        entries.sort(key=lambda item: str(item.get("ts") or ""))
+    return by_slot
 
 
 @dataclass(frozen=True)
@@ -214,6 +384,14 @@ class SlotComparison:
     mode_changes: int
     mode_detail: str
     run_ts: Optional[str]
+    live_kind: Optional[str] = None
+    live_current_a: Optional[float] = None
+    live_current_min_a: Optional[float] = None
+    live_current_max_a: Optional[float] = None
+    live_soc: Optional[float] = None
+    live_ts: Optional[str] = None
+    live_changes: int = 0
+    live_detail: str = ""
 
 
 def _actual_kind(charged, discharged, covered: bool) -> Optional[str]:
@@ -234,11 +412,15 @@ def _build_rows(
     history: PlannerHistory,
     log,
     day: date,
+    basis: str = DEFAULT_BASIS,
 ) -> list[SlotComparison]:
-    runs = history.runs_for_day(day)
-    planned = _effective_plan(runs, day)
+    runs = _controlling_runs(history.runs_for_day(day))
+    planned, _meta = _plan_for_basis(runs, day, basis)
     samples = _latest_per_slot(history.soc_samples_for_day(day))
     modes = _decision_per_slot(history.decisions_for_day(day))
+    live_reader = getattr(history, "live_actions_for_day", None)
+    live_actions = live_reader(day) if callable(live_reader) else []
+    live_by_slot = _live_entries_by_slot(live_actions)
     snapshot = log.snapshot_for(day)
     daily_slots = snapshot.get("slots") or []
 
@@ -247,6 +429,8 @@ def _build_rows(
         run, action = planned.get(slot, (None, None))
         sample = samples.get(slot)
         mode = modes.get(slot) or {}
+        live_entries = live_by_slot.get(slot) or []
+        live = live_entries[-1] if live_entries else {}
         daily = daily_slots[slot] if slot < len(daily_slots) else {}
         energy = (daily.get("energy") or {}).get("evse") or {}
         prices = daily.get("prices") or {}
@@ -335,6 +519,34 @@ def _build_rows(
                     for item in mode.get("history") or []
                 ),
                 run_ts=(run or {}).get("ts"),
+                live_kind=live.get("kind"),
+                live_current_a=_number(live.get("current_a")),
+                live_current_min_a=_number(live.get("current_min_a")),
+                live_current_max_a=_number(live.get("current_max_a")),
+                live_soc=_number(live.get("soc")),
+                live_ts=live.get("ts"),
+                live_changes=len(live_entries),
+                live_detail="\n".join(
+                    " · ".join(
+                        part
+                        for part in (
+                            item.get("ts"),
+                            item.get("kind"),
+                            (
+                                f"{_number(item.get('current_a')):.0f} A"
+                                if _number(item.get("current_a")) is not None
+                                else None
+                            ),
+                            (
+                                f"SoC {_number(item.get('soc')):.1f}%"
+                                if _number(item.get("soc")) is not None
+                                else None
+                            ),
+                        )
+                        if part
+                    )
+                    for item in live_entries
+                ),
             )
         )
     return rows
@@ -506,9 +718,17 @@ def _soc_chart(rows: list[SlotComparison]) -> str:
     return "".join(svg)
 
 
-def _render_report(history: PlannerHistory, log, day: date):
-    rows = _build_rows(history, log, day)
-    metrics = _metrics(rows, history.runs_for_day(day))
+def _render_report(
+    history: PlannerHistory,
+    log,
+    day: date,
+    basis: str = DEFAULT_BASIS,
+):
+    raw_runs = history.runs_for_day(day)
+    controlling = _controlling_runs(raw_runs)
+    rows = _build_rows(history, log, day, basis=basis)
+    _planned, meta = _plan_for_basis(raw_runs, day, basis)
+    metrics = _metrics(rows, controlling)
     return render_template(
         "plan_report.html",
         selected_date=day,
@@ -517,6 +737,10 @@ def _render_report(history: PlannerHistory, log, day: date):
         rows=rows,
         metrics=metrics,
         chart=_soc_chart(rows),
+        basis=basis,
+        basis_label=BASIS_LABELS[basis],
+        basis_options=BASIS_LABELS,
+        basis_note=_basis_note(basis, raw_runs, meta),
         fmt_soc=_fmt_soc,
         fmt_current=_fmt_current,
         fmt_plan_current=_fmt_plan_current,
@@ -527,8 +751,13 @@ def _render_report(history: PlannerHistory, log, day: date):
     )
 
 
-def _csv_report(history: PlannerHistory, log, day: date) -> str:
-    rows = _build_rows(history, log, day)
+def _csv_report(
+    history: PlannerHistory,
+    log,
+    day: date,
+    basis: str = DEFAULT_BASIS,
+) -> str:
+    rows = _build_rows(history, log, day, basis=basis)
     output = io.StringIO()
     writer = csv.writer(output)
     writer.writerow(
@@ -549,6 +778,9 @@ def _csv_report(history: PlannerHistory, log, day: date) -> str:
             "Planned cost (p)",
             "Actual net cost (p)",
             "Heuristic mode",
+            "Live action",
+            "Live current (A)",
+            "Live SoC (%)",
         ]
     )
     for row in rows:
@@ -570,6 +802,9 @@ def _csv_report(history: PlannerHistory, log, day: date) -> str:
                 "" if row.planned_cost_p is None else round(row.planned_cost_p, 2),
                 "" if row.actual_net_cost_p is None else round(row.actual_net_cost_p, 2),
                 row.mode or "",
+                row.live_kind or "",
+                "" if row.live_current_a is None else round(row.live_current_a, 2),
+                "" if row.live_soc is None else round(row.live_soc, 2),
             ]
         )
     return output.getvalue()
@@ -582,22 +817,36 @@ def register_plan_report_routes(
 ) -> None:
     """Attach the plan-versus-actual endpoints to *app*."""
 
+    def _request_basis() -> str:
+        return _selected_basis(request.args.get("basis"))
+
     @app.route("/reports/plan")
     def plan_report_today():
-        return _render_report(history, log, datetime.now().date())
+        return _render_report(
+            history, log, datetime.now().date(), basis=_request_basis()
+        )
 
     @app.route("/reports/plan/<date_str>")
     def plan_report_page(date_str):
         day = _date_or_404(date_str)
-        return _render_report(history, log, day)
+        return _render_report(
+            history, log, day, basis=_request_basis()
+        )
 
     @app.route("/api/reports/plan/<date_str>")
     def plan_report_api(date_str):
         day = _date_or_404(date_str)
-        rows = _build_rows(history, log, day)
+        basis = _request_basis()
+        raw_runs = history.runs_for_day(day)
+        controlling = _controlling_runs(raw_runs)
+        rows = _build_rows(history, log, day, basis=basis)
+        _planned, meta = _plan_for_basis(raw_runs, day, basis)
         return jsonify(
             {
                 "date": day.isoformat(),
+                "basis": basis,
+                "basis_label": BASIS_LABELS[basis],
+                "basis_note": _basis_note(basis, raw_runs, meta),
                 "rows": [
                     {
                         "slot": row.slot,
@@ -621,12 +870,17 @@ def register_plan_report_routes(
                         "control_state": row.control_state,
                         "mode_changes": row.mode_changes,
                         "run_ts": row.run_ts,
+                        "live_kind": row.live_kind,
+                        "live_current_a": row.live_current_a,
+                        "live_current_min_a": row.live_current_min_a,
+                        "live_current_max_a": row.live_current_max_a,
+                        "live_soc": row.live_soc,
+                        "live_ts": row.live_ts,
+                        "live_changes": row.live_changes,
                     }
                     for row in rows
                 ],
-                "metrics": _metrics(
-                    rows, history.runs_for_day(day)
-                ),
+                "metrics": _metrics(rows, controlling),
             }
         )
 
@@ -634,7 +888,7 @@ def register_plan_report_routes(
     def plan_report_csv(date_str):
         day = _date_or_404(date_str)
         return Response(
-            _csv_report(history, log, day),
+            _csv_report(history, log, day, basis=_request_basis()),
             mimetype="text/csv",
             headers={
                 "Content-Disposition": (

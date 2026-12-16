@@ -1,6 +1,8 @@
 # Plan-versus-actual day view
 
-**Status:** proposed, not implemented. UI/reporting work, not part of 1.1.0.
+**Status:** phases 1–2 implemented on `feature/plan-day-view` (plan-basis
+selector and `live.jsonl` commanded-action history). Phases 3–4 (measured
+per-slot current and policy-graph visited cells) remain proposed.
 
 ## Purpose
 
@@ -133,8 +135,9 @@ is useful evidence when judging whether a policy surface is plausible.
 ## Implementation order
 
 1. **UI-only:** add the midnight/latest/slot-start basis selector using the
-   existing `runs.jsonl`.  No planner or history changes.
+   existing `runs.jsonl`.  No planner or history changes. **Done.**
 2. **Live action history:** add `live.jsonl` and show commanded current.
+   **Done.**
 3. **Measured current:** add a per-slot average/maximum EVSE current summary.
 4. **Policy graph:** add visited-cell and selected-action overlays.
 

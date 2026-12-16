@@ -661,12 +661,15 @@ completed fixes.
   clearing the SoC estimate and the retained DP run, falling back to the
   heuristic and releasing the idle OCPP handoff.
 - `planner/history.py` appends what the planner saw and chose, one SoC sample
-  per slot, and the heuristic mode in force, to
-  `data/state/planner_history/YYYY-MM-DD.{runs,soc,decisions}.jsonl`. JSONL was
-  chosen over SQLite for the first slice so files stay inspectable and need no
-  migration. Runs now store the planner parameters and the efficiency model
-  table so the policy can be replayed exactly; decision records store the
-  actual returned `ControlState` and message.
+  per slot, the heuristic mode in force, and the selected live DP action, to
+  `data/state/planner_history/YYYY-MM-DD.{runs,soc,decisions,vehicle,live}.jsonl`.
+  JSONL was chosen over SQLite for the first slice so files stay inspectable
+  and need no migration. Runs now store the planner parameters and the
+  efficiency model table so the policy can be replayed exactly; decision
+  records store the actual returned `ControlState` and message. Live actions
+  are appended when the selected DP action changes or a new slot begins, so
+  the plan report shows commanded policy actions separately from the recorded
+  path.
 - **Planner-history compression (branch
   `feature/planner-history-compression`).** Completed history through the day
   before yesterday is compressed with xz preset 6 to
@@ -688,11 +691,11 @@ completed fixes.
 - `web/plan_report_routes.py` serves `/reports/plan`: planned versus estimated
   versus reported SoC, actual EVSE energy, heuristic mode, prices and sessions,
   SoC MAE/bias/worst error, planned versus actual cost and energy, CSV and JSON.
-  It uses the latest plan run that had started by each slot, so the page shows
-  what was believed at the time rather than a hindsight fit. Proposed
-  midnight/latest/slot-start bases, actual-current tracking and visited-cell
-  policy overlays are recorded in
-  [`reports/plan/PLAN_DAY_VIEW.md`](reports/plan/PLAN_DAY_VIEW.md).
+  The plan-basis selector supports latest-in-force (default), midnight run and
+  slot-start decision; baseline comparison runs are filtered out of
+  control_comp and the live DP action is shown in separate columns from
+  `live.jsonl`. Remaining actual-current tracking and visited-cell overlays are
+  recorded in [`reports/plan/PLAN_DAY_VIEW.md`](reports/plan/PLAN_DAY_VIEW.md).
 - `web/value_report_routes.py` serves `/reports/value`: measured battery
   throughput, equivalent full cycles, charge/discharge/round-trip efficiency,
   SoC range, money and saving per cycle over 7/30/90 days, with CSV and JSON.

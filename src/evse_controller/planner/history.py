@@ -10,11 +10,13 @@ The format is one JSON object per line, one file per local day:
     data/state/planner_history/YYYY-MM-DD.soc.jsonl
     data/state/planner_history/YYYY-MM-DD.decisions.jsonl
     data/state/planner_history/YYYY-MM-DD.vehicle.jsonl
+    data/state/planner_history/YYYY-MM-DD.live.jsonl
 
 JSONL is deliberate for the first slice: it is append-only, trivially
 inspectable, and needs no schema migration.  A run is stored once per plan
-rather than once per control cycle, SoC samples are stored once per slot, and
-decisions are stored only when the slot or mode changes.
+rather than once per control cycle, SoC samples are stored once per slot,
+decisions are stored only when the slot or mode changes, and live DP actions
+are stored only when the selected action or slot changes.
 
 Completed days up to the day before yesterday are compressed to
 ``YYYY-MM-DD.<kind>.jsonl.xz`` with xz preset 6.  Yesterday and today stay
@@ -108,6 +110,10 @@ class PlannerHistory:
         """Record a disconnect or reconnect event with the measured SoC."""
         self._append(self._path(day, "vehicle"), event)
 
+    def record_live_action(self, day: date, action: dict) -> None:
+        """Record the DP action actually selected for the actuator."""
+        self._append(self._path(day, "live"), action)
+
     def runs_for_day(self, day: date) -> list[dict]:
         return self._read(self._path(day, "runs"))
 
@@ -119,6 +125,9 @@ class PlannerHistory:
 
     def vehicle_events_for_day(self, day: date) -> list[dict]:
         return self._read(self._path(day, "vehicle"))
+
+    def live_actions_for_day(self, day: date) -> list[dict]:
+        return self._read(self._path(day, "live"))
 
     def available_days(self) -> list[date]:
         days = []

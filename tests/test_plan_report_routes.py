@@ -301,3 +301,142 @@ def test_empty_history_still_renders(tmp_path):
 
     assert response.status_code == 200
     assert "No plan or SoC history" in response.get_data(as_text=True)
+
+
+
+def test_plan_basis_midnight_uses_first_slot_zero_run(tmp_path):
+    store = PlannerHistory(tmp_path / "history")
+    first_actions = [
+        _action(24, "charge", 10, 2.3, 63.0, -12.0),
+        _action(25, "idle", soc=64.0),
+    ]
+    first = _run(0, first_actions)
+    first["ts"] = "2026-11-07T00:00:00"
+    store.record_run(DAY, first)
+    later_actions = [
+        _action(24, "discharge", 6, -1.4, 60.0, 9.0),
+        _action(25, "discharge", 6, -1.4, 58.0, 9.0),
+    ]
+    later = _run(24, later_actions)
+    later["ts"] = "2026-11-07T12:30:00"
+    store.record_run(DAY, later)
+    app = Flask(__name__, template_folder=str(TEMPLATES))
+    register_plan_report_routes(app, history=store, log=FakeLog({DAY: _daily_day(DAY)}))
+    app.config.update(TESTING=True)
+    client = app.test_client()
+
+    payload = client.get(
+        f"/api/reports/plan/{DAY.isoformat()}?basis=midnight"
+    ).get_json()
+    rows = {row["slot"]: row for row in payload["rows"]}
+    assert payload["basis"] == "midnight"
+    assert rows[24]["planned_kind"] == "charge"
+    assert rows[25]["planned_kind"] == "idle"
+    assert "first controlling run" in payload["basis_note"]
+
+
+def test_plan_basis_midnight_labels_restart_fallback(tmp_path):
+    store = PlannerHistory(tmp_path / "history")
+    store.record_run(
+        DAY,
+        _run(30, [_action(30, "idle", soc=60.0)]),
+    )
+    app = Flask(__name__, template_folder=str(TEMPLATES))
+    register_plan_report_routes(app, history=store, log=FakeLog({DAY: _daily_day(DAY)}))
+    app.config.update(TESTING=True)
+    client = app.test_client()
+
+    payload = client.get(
+        f"/api/reports/plan/{DAY.isoformat()}?basis=midnight"
+    ).get_json()
+    rows = {row["slot"]: row for row in payload["rows"]}
+
+    assert rows[30]["planned_kind"] == "idle"
+    assert rows[24]["planned_kind"] is None
+    assert "No slot-0 run" in payload["basis_note"]
+
+
+def test_plan_basis_slot_start_is_a_staircase_without_carry_forward(client):
+    payload = client.get(
+        f"/api/reports/plan/{DAY.isoformat()}?basis=slot_start"
+    ).get_json()
+    rows = {row["slot"]: row for row in payload["rows"]}
+
+    assert rows[24]["planned_kind"] == "charge"
+    assert rows[25]["planned_kind"] is None
+    assert rows[29]["planned_kind"] is None
+    assert rows[30]["planned_kind"] == "discharge"
+    assert rows[31]["planned_kind"] is None
+
+
+def test_component_run_supersedes_control_comp_baseline(tmp_path):
+    store = PlannerHistory(tmp_path / "history")
+    baseline = _run(24, [_action(24, "charge", 5, 1.0, 61.0)])
+    baseline["ts"] = "2026-11-07T12:00:00"
+    baseline["solver_mode"] = "control_comp-baseline"
+    component = _run(24, [_action(24, "charge", 10, 2.3, 63.0)])
+    component["ts"] = "2026-11-07T12:00:00"
+    component["solver_mode"] = "control_comp"
+    store.record_run(DAY, baseline)
+    store.record_run(DAY, component)
+    app = Flask(__name__, template_folder=str(TEMPLATES))
+    register_plan_report_routes(app, history=store, log=FakeLog({DAY: _daily_day(DAY)}))
+    app.config.update(TESTING=True)
+    client = app.test_client()
+
+    payload = client.get(
+        f"/api/reports/plan/{DAY.isoformat()}"
+    ).get_json()
+    rows = {row["slot"]: row for row in payload["rows"]}
+
+    assert rows[24]["planned_kind"] == "charge"
+    assert rows[24]["planned_current_a"] == 10.0
+    assert payload["metrics"]["plan_runs"] == 1
+
+
+def test_live_action_is_joined_into_api_page_and_csv(client, history):
+    history.record_live_action(
+        DAY,
+        {
+            "ts": "2026-11-07T12:05:00",
+            "day": DAY.isoformat(),
+            "slot": 24,
+            "kind": "follow_bidirectional_conservative",
+            "current_a": -2.0,
+            "current_min_a": 3.0,
+            "current_max_a": 16.0,
+            "soc": 71.8,
+        },
+    )
+    history.record_live_action(
+        DAY,
+        {
+            "ts": "2026-11-07T12:20:00",
+            "day": DAY.isoformat(),
+            "slot": 24,
+            "kind": "follow_bidirectional_aggressive",
+            "current_a": 0.0,
+            "current_min_a": 3.0,
+            "current_max_a": 16.0,
+            "soc": 71.9,
+        },
+    )
+
+    payload = client.get(
+        f"/api/reports/plan/{DAY.isoformat()}"
+    ).get_json()
+    rows = {row["slot"]: row for row in payload["rows"]}
+    assert rows[24]["live_kind"] == "follow_bidirectional_aggressive"
+    assert rows[24]["live_changes"] == 2
+    assert rows[24]["live_soc"] == pytest.approx(71.9)
+
+    page = client.get(f"/reports/plan/{DAY.isoformat()}").get_data(as_text=True)
+    assert "Plan basis" in page
+    assert "Live action" in page
+    assert "follow bidirectional (aggressive)" in page
+
+    csv_body = client.get(
+        f"/reports/plan/{DAY.isoformat()}.csv"
+    ).get_data(as_text=True)
+    assert "Live action" in csv_body.splitlines()[0]
+    assert "Live current (A)" in csv_body.splitlines()[0]

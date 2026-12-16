@@ -731,6 +731,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._last_estimator_at = None
         self._last_soc_history_slot = -1
         self._last_decision_history_key = None
+        self._last_live_action_key = None
         self._last_shadow_slot = -1
         self._last_shadow_soc = None
         self._last_shadow_run = None
@@ -2701,6 +2702,102 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         except Exception as exc:  # history must not break control
             warning(
                 f"IOCTGO_AGILEOUT: Could not record decision history: {exc}"
+            )
+
+    def _record_live_action(self, state, day_minute: int) -> None:
+        """Record the selected DP action when it changes for the actuator.
+
+        ``runs.jsonl`` stores the planned path; within a slot the controller
+        can follow a different policy cell as the SoC estimate moves.  This
+        compact live history captures what was actually selected for the
+        actuator, once per slot or action change rather than every tick.
+        """
+        if not self._shadow_enabled:
+            return
+        action = self._last_dp_action
+        if not isinstance(action, Mapping):
+            return
+        current_slot = int(day_minute) // 30
+        if action.get("slot") != current_slot:
+            return
+        now = self.get_current_datetime()
+
+        def rounded(value):
+            try:
+                return round(float(value), 3)
+            except (TypeError, ValueError):
+                return None
+
+        soc = None
+        if self._soc_estimator is not None:
+            try:
+                soc = round(float(self._soc_estimator.soc_percent), 3)
+            except (TypeError, ValueError):
+                soc = None
+        if soc is None:
+            try:
+                battery = float(getattr(state, "battery_level", -1))
+            except (TypeError, ValueError):
+                battery = -1.0
+            if battery >= 0:
+                soc = round(battery, 3)
+
+        target = ev_readiness_store.active()
+        target_soc = None
+        readiness_phase = None
+        if target is not None:
+            try:
+                target_soc = float(target.target_soc_percent)
+                if now >= target.ready_by:
+                    readiness_phase = "post_deadline"
+                else:
+                    guard_start = target.ready_by - timedelta(
+                        minutes=SLOT_MINUTES
+                        * max(1, int(config.READINESS_GUARD_SLOTS))
+                    )
+                    readiness_phase = (
+                        "guard" if now >= guard_start else "approach"
+                    )
+            except (AttributeError, TypeError, ValueError):
+                target_soc = None
+                readiness_phase = None
+
+        key = (
+            now.date().isoformat(),
+            current_slot,
+            str(action.get("kind") or ""),
+            rounded(action.get("current_a")),
+            rounded(action.get("current_min_a")),
+            rounded(action.get("current_max_a")),
+            bool(action.get("follow")),
+            rounded(action.get("floor_current_a")),
+            rounded(action.get("gate_w")),
+            readiness_phase,
+        )
+        if key == getattr(self, "_last_live_action_key", None):
+            return
+        entry = {
+            "ts": now.isoformat(),
+            "day": now.date().isoformat(),
+            "slot": current_slot,
+            "kind": action.get("kind"),
+            "current_a": rounded(action.get("current_a")),
+            "current_min_a": rounded(action.get("current_min_a")),
+            "current_max_a": rounded(action.get("current_max_a")),
+            "follow": bool(action.get("follow")),
+            "floor_current_a": rounded(action.get("floor_current_a")),
+            "gate_w": rounded(action.get("gate_w")),
+            "soc": soc,
+            "target_soc": target_soc,
+            "readiness_phase": readiness_phase,
+            "reason": None,
+        }
+        try:
+            self._history.record_live_action(now.date(), entry)
+            self._last_live_action_key = key
+        except Exception as exc:  # history must not break control
+            warning(
+                f"IOCTGO_AGILEOUT: Could not record live action: {exc}"
             )
 
     @staticmethod
@@ -11971,6 +12068,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             if self._apply_dp_home_demand_levels(
                 evseController, state, dayMinute
             ):
+                self._record_live_action(state, dayMinute)
                 return
 
         battery_level = state.battery_level

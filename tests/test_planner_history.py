@@ -256,3 +256,33 @@ def test_archive_tool_compresses_through_requested_date(
     assert (tmp_path / "2026-12-15.runs.jsonl.xz").exists()
     assert (tmp_path / "2026-12-16.runs.jsonl").exists()
     assert "2 compressed" in capsys.readouterr().out
+
+
+def test_live_actions_round_trip(tmp_path):
+    history = PlannerHistory(tmp_path)
+
+    history.record_live_action(
+        DAY,
+        {
+            "ts": "2026-11-07T12:00:00",
+            "day": DAY.isoformat(),
+            "slot": 24,
+            "kind": "follow_bidirectional_conservative",
+            "current_a": -2.0,
+            "soc": 71.8,
+        },
+    )
+
+    actions = history.live_actions_for_day(DAY)
+
+    assert actions == [
+        {
+            "ts": "2026-11-07T12:00:00",
+            "day": DAY.isoformat(),
+            "slot": 24,
+            "kind": "follow_bidirectional_conservative",
+            "current_a": -2.0,
+            "soc": 71.8,
+        }
+    ]
+    assert (tmp_path / f"{DAY.isoformat()}.live.jsonl").exists()
