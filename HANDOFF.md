@@ -781,7 +781,11 @@ completed fixes.
   baseline stays clean. `SOLVER_VERSION` in `planner/version.py` must be
   bumped whenever a planner change can alter an action or its cost. The
   policy and backtest pages show the version.
-- The shadow planner uses a **0.1% SoC grid** (`SHADOW_SOC_STEP_PERCENT`).
+- The shadow planner uses a configurable **0.5% or 1% SoC grid**
+  (`planner.soc_step_percent`, default 0.5% = 201 states per slot; 1% = 101),
+  matching the policy report's display resolutions.  The earlier 0.1% grid
+  reduced integer-current rounding artefacts but was more expensive than
+  needed.
   Forecasts use measured days only, up to 28 days; missing days are not
   synthesised as zero or as a base-load prior. One measured day is used
   directly, and the measured-day count is the confidence signal: fourteen or

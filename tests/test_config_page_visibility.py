@@ -259,3 +259,15 @@ def test_readiness_guard_is_a_hidden_advanced_setting(app):
     assert 'name="planner.readiness[guard_slots]"' in body
     assert 'min="1"' in body
     assert 'step="1"' in body
+
+
+def test_planner_soc_step_resolution_is_an_advanced_select(app):
+    body = _render(app, "iog_agile")
+
+    assert "Advanced: DP SoC grid resolution" in body
+    assert 'id="planner_soc_step_percent"' in body
+    assert 'name="planner[soc_step_percent]"' in body
+    assert 'value="0.5"' in body
+    assert 'value="1"' in body
+    assert "201 states per slot" in body
+    assert "101 states per slot" in body

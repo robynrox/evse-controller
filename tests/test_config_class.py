@@ -1217,6 +1217,25 @@ class TestExplicitSocFloors:
         config.READINESS_GUARD_SLOTS = 2.6
         assert config.READINESS_GUARD_SLOTS == 3
 
+    def test_planner_soc_step_defaults_to_half_a_percent_and_accepts_one(
+        self,
+    ):
+        config = self._config()
+
+        assert config.PLANNER_SOC_STEP_PERCENT == 0.5
+        assert (
+            config.as_dict()["planner"]["soc_step_percent"] == 0.5
+        )
+
+        config.PLANNER_SOC_STEP_PERCENT = 1
+        assert config.PLANNER_SOC_STEP_PERCENT == 1.0
+
+        config.PLANNER_SOC_STEP_PERCENT = 0.1
+        assert config.PLANNER_SOC_STEP_PERCENT == 0.5
+
+        config.PLANNER_SOC_STEP_PERCENT = 0.5
+        assert config.PLANNER_SOC_STEP_PERCENT == 0.5
+
 
 class TestWeatherConfig:
     """Weather geometry is optional and has no hidden defaults."""
