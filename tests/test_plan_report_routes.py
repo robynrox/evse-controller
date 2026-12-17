@@ -356,17 +356,20 @@ def test_plan_basis_midnight_labels_restart_fallback(tmp_path):
     assert "No slot-0 run" in payload["basis_note"]
 
 
-def test_plan_basis_slot_start_is_a_staircase_without_carry_forward(client):
+def test_removed_slot_start_basis_falls_back_to_latest(client):
     payload = client.get(
         f"/api/reports/plan/{DAY.isoformat()}?basis=slot_start"
     ).get_json()
     rows = {row["slot"]: row for row in payload["rows"]}
 
+    assert payload["basis"] == "latest"
     assert rows[24]["planned_kind"] == "charge"
-    assert rows[25]["planned_kind"] is None
-    assert rows[29]["planned_kind"] is None
+    assert rows[29]["planned_kind"] == "idle"
     assert rows[30]["planned_kind"] == "discharge"
-    assert rows[31]["planned_kind"] is None
+    page = client.get(f"/reports/plan/{DAY.isoformat()}").get_data(as_text=True)
+    assert "Slot-start decision" not in page
+    assert "Midnight run" in page
+    assert "Latest in force" in page
 
 
 def test_component_run_supersedes_control_comp_baseline(tmp_path):

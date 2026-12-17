@@ -613,11 +613,13 @@ completed fixes.
 - `web/plan_report_routes.py` serves `/reports/plan`: planned versus estimated
   versus reported SoC, actual EVSE energy, heuristic mode, prices and sessions,
   SoC MAE/bias/worst error, planned versus actual cost and energy, CSV and JSON.
-  The plan-basis selector supports latest-in-force (default), midnight run and
-  slot-start decision; baseline comparison runs are filtered out of
-  control_comp and the live DP action is shown in separate columns from
-  `live.jsonl`. Remaining actual-current tracking and visited-cell overlays are
-  recorded in [`reports/plan/PLAN_DAY_VIEW.md`](reports/plan/PLAN_DAY_VIEW.md).
+  The plan-basis selector supports latest-in-force (default) and midnight run;
+  baseline comparison runs are filtered out of control_comp and the live DP
+  action is shown in separate columns from `live.jsonl`. The earlier
+  slot-start decision basis was dropped because 1.2.0 no longer solves at
+  every slot boundary, leaving most slots blank. Remaining actual-current
+  tracking and visited-cell overlays are recorded in
+  [`reports/plan/PLAN_DAY_VIEW.md`](reports/plan/PLAN_DAY_VIEW.md).
 - `web/value_report_routes.py` serves `/reports/value`: measured battery
   throughput, equivalent full cycles, charge/discharge/round-trip efficiency,
   SoC range, money and saving per cycle over 7/30/90 days, with CSV and JSON.

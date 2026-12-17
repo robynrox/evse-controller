@@ -29,7 +29,6 @@ SLOT_HOURS = 0.5
 BASIS_LABELS = {
     "latest": "Latest in force",
     "midnight": "Midnight run",
-    "slot_start": "Slot-start decision",
 }
 DEFAULT_BASIS = "latest"
 
@@ -273,32 +272,6 @@ def _midnight_plan(
     return result, {"fallback": fallback, "run": chosen}
 
 
-def _slot_start_plan(
-    runs: list[dict], day
-) -> tuple[dict[int, tuple[dict, dict]], dict]:
-    """Only actions from a controlling run started in that same slot.
-
-    This is intentionally a staircase: a slot without a newly calculated run
-    stays blank rather than borrowing a later run or carrying a future plan
-    backwards.
-    """
-    by_slot: dict[int, list[dict]] = {}
-    for run in runs:
-        slot = _run_slot(run)
-        if slot is not None:
-            by_slot.setdefault(slot, []).append(run)
-    result: dict[int, tuple[dict, dict]] = {}
-    for slot in range(SLOTS_PER_DAY):
-        candidates = by_slot.get(slot) or []
-        if not candidates:
-            continue
-        run = min(candidates, key=_run_ts)
-        action = _action_for_slot(run, slot, day)
-        if action is not None:
-            result[slot] = (run, action)
-    return result, {"fallback": False, "run": None}
-
-
 def _selected_basis(value: Optional[str]) -> str:
     return value if value in BASIS_LABELS else DEFAULT_BASIS
 
@@ -309,8 +282,6 @@ def _plan_for_basis(
     controlling = _controlling_runs(runs)
     if basis == "midnight":
         return _midnight_plan(controlling, day)
-    if basis == "slot_start":
-        return _slot_start_plan(controlling, day)
     return _effective_plan(controlling, day), {
         "fallback": False,
         "run": None,
@@ -331,12 +302,6 @@ def _basis_note(basis: str, runs: list[dict], meta: dict) -> str:
         return (
             "Showing the first controlling run of the day "
             f"({stamp}); slots outside its horizon stay blank."
-        )
-    if basis == "slot_start":
-        return (
-            "Each slot shows only an action from a controlling run started "
-            "in that slot; slots without a new run stay blank. The live "
-            "action column shows the policy lookup actually selected."
         )
     return (
         "Each slot uses the latest controlling run that had started by then."
