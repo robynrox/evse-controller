@@ -80,8 +80,12 @@ class PlannerSlot:
     load_days: int = 0
     #: Synthetic hedge samples added to ``load_samples`` for a direction the
     #: measured history has never seen, as ``(load_kw, weight)``.  Empty when
-    #: no hedge was needed.
+    #: no direction hedge was needed.
     load_hedge: tuple[tuple[float, float], ...] = ()
+    #: Synthetic extreme-tail samples at the configured maximum charge and
+    #: discharge currents, used to compare fixed and follow arcs at full
+    #: output.  Empty when no tail hedge was added.
+    load_tail: tuple[tuple[float, float], ...] = ()
     #: House-import gates from the heuristic's conservative/aggressive
     #: discharge calculation.  ``None`` disables that follow arc.
     follow_conservative_gate_w: Optional[float] = None

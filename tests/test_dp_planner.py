@@ -409,6 +409,57 @@ def test_hybrid_floor_arc_follows_above_the_floor():
     assert hybrid.follow
 
 
+def test_max_current_import_tail_distinguishes_fixed_and_follow():
+    sample_slot = replace(
+        slot(
+            0,
+            import_p=32.26,
+            export_p=23.95,
+            load_kw=0.925,
+            max_discharge=16.0,
+        ),
+        load_samples=((0.925, 0.99), (3.84, 0.01)),
+        follow_aggressive_floor_percent=30.0,
+        follow_hybrid_floors=((14.0, None, 0.0),),
+    )
+
+    templates = planner(
+        hybrid_unconditional=True
+    )._action_templates(sample_slot)
+    hybrid = next(
+        template
+        for template in templates
+        if template.kind == "follow_house_floor_aggressive"
+    )
+    fixed = next(
+        template
+        for template in templates
+        if template.kind == "discharge"
+        and template.current_a == 14.0
+    )
+
+    assert hybrid.current_min_a == 14.0
+    assert hybrid.current_max_a == 16.0
+    assert hybrid.current_a > 14.0
+    assert hybrid.cost_p < fixed.cost_p
+
+
+def test_max_current_surplus_tail_reaches_the_charge_limit():
+    sample_slot = replace(
+        slot(0, import_p=20.0, export_p=5.0, load_kw=0.5, max_charge=10.0),
+        load_samples=((0.5, 0.99), (-2.4, 0.01)),
+    )
+
+    template = next(
+        template
+        for template in planner()._action_templates(sample_slot)
+        if template.kind == "follow_solar"
+    )
+
+    assert template.current_a == pytest.approx(10.0)
+    assert template.current_max_a == 10.0
+
+
 def test_options_expose_follow_gates():
     sample_slot = replace(
         slot(0, import_p=25.0, export_p=10.0, load_kw=0.5),

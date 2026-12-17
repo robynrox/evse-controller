@@ -913,6 +913,12 @@ def _historical_cases(
                             if isinstance(entry, (list, tuple))
                             and len(entry) == 2
                         ),
+                        load_tail=tuple(
+                            (float(entry[0]), float(entry[1]))
+                            for entry in (item.get("load_tail") or [])
+                            if isinstance(entry, (list, tuple))
+                            and len(entry) == 2
+                        ),
                         max_charge_current_a=float(
                             config.WALLBOX_MAX_CHARGE_CURRENT
                         ),

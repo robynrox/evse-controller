@@ -84,6 +84,12 @@ def slots_from_run(
                     if isinstance(entry, (list, tuple))
                     and len(entry) == 2
                 ),
+                load_tail=tuple(
+                    (float(entry[0]), float(entry[1]))
+                    for entry in (item.get("load_tail") or [])
+                    if isinstance(entry, (list, tuple))
+                    and len(entry) == 2
+                ),
                 follow_conservative_gate_w=_number(
                     item.get("follow_conservative_gate_w")
                 ),

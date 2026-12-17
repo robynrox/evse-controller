@@ -6888,15 +6888,39 @@ class TestShadowPlannerAndEstimator:
         assert hedged.load_hedge[1][0] == pytest.approx(0.5)
         expected = 0.5 / (14 + 1) / 2
         assert hedged.load_hedge[0][1] == pytest.approx(expected)
+        assert len(hedged.load_tail) == 2
+        assert hedged.load_tail[0][0] == pytest.approx(7.68)
+        assert hedged.load_tail[1][0] == pytest.approx(-7.68)
+        assert hedged.load_tail[0][1] == pytest.approx(0.01)
+        assert hedged.load_tail[1][1] == pytest.approx(0.01)
         assert sum(
             weight for _, weight in hedged.load_samples
         ) == pytest.approx(1.0)
 
-    def test_direction_hedge_leaves_a_two_sided_forecast_alone(self):
+    def test_direction_hedge_leaves_a_two_sided_forecast_alone(
+        self, monkeypatch
+    ):
+        from types import SimpleNamespace
+
         from evse_controller.planner.dp import PlannerSlot
         from evse_controller.planner.inputs import PlannerInput
+        from evse_controller.tariffs.octopus import (
+            ioctgo_with_agile_outgoing as module,
+        )
 
         tariff = _build_tariff()
+        monkeypatch.setattr(
+            module,
+            "config",
+            SimpleNamespace(
+                SOLAR_AVAILABLE=True,
+                SOLAR_MODEL_CONFIGURED=True,
+                WEATHER_LATITUDE=51.5,
+                WEATHER_LONGITUDE=-0.1,
+                WALLBOX_NOMINAL_VOLTAGE=240.0,
+            ),
+        )
+        tariff._follow_gate_voltage = 240.0
         start = datetime(2026, 6, 21, 12, 0, tzinfo=timezone.utc)
         slot = PlannerSlot(
             start=start,
@@ -6906,6 +6930,8 @@ class TestShadowPlannerAndEstimator:
             load_kw=0.2,
             load_samples=((-0.8, 0.5), (0.6, 0.5)),
             load_days=14,
+            max_charge_current_a=16.0,
+            max_discharge_current_a=16.0,
             follow_aggressive_gate_w=500.0,
             follow_aggressive_floor_percent=50.0,
         )
@@ -6919,8 +6945,65 @@ class TestShadowPlannerAndEstimator:
 
         hedged = tariff._with_direction_hedge(planner_input).slots[0]
 
+        # No direction hedge is needed, but the extreme tails are still
+        # tested in both directions.
         assert hedged.load_hedge == ()
-        assert hedged.load_samples == slot.load_samples
+        assert hedged.load_tail[0][0] == pytest.approx(3.84)
+        assert hedged.load_tail[1][0] == pytest.approx(-3.84)
+        assert sum(
+            weight for _, weight in hedged.load_samples
+        ) == pytest.approx(1.0)
+
+    def test_tail_hedge_adds_only_max_import_outside_daylight(
+        self, monkeypatch
+    ):
+        from types import SimpleNamespace
+
+        from evse_controller.planner.dp import PlannerSlot
+        from evse_controller.planner.inputs import PlannerInput
+        from evse_controller.tariffs.octopus import (
+            ioctgo_with_agile_outgoing as module,
+        )
+
+        tariff = _build_tariff()
+        monkeypatch.setattr(
+            module,
+            "config",
+            SimpleNamespace(
+                SOLAR_AVAILABLE=True,
+                SOLAR_MODEL_CONFIGURED=True,
+                WEATHER_LATITUDE=51.5,
+                WEATHER_LONGITUDE=-0.1,
+                WALLBOX_NOMINAL_VOLTAGE=240.0,
+            ),
+        )
+        tariff._follow_gate_voltage = 240.0
+        start = datetime(2026, 12, 17, 18, 0, tzinfo=timezone.utc)
+        slot = PlannerSlot(
+            start=start,
+            slot=33,
+            import_p=20.0,
+            export_p=5.0,
+            load_kw=0.2,
+            load_samples=((0.2, 1.0),),
+            load_days=14,
+            max_charge_current_a=16.0,
+            max_discharge_current_a=16.0,
+            follow_aggressive_gate_w=0.0,
+        )
+        planner_input = PlannerInput(
+            day=start.date(),
+            slots=(slot,),
+            initial_soc=60.0,
+            target_soc=None,
+            source_name="test",
+        )
+
+        hedged = tariff._with_direction_hedge(planner_input).slots[0]
+
+        assert len(hedged.load_tail) == 1
+        assert hedged.load_tail[0][0] == pytest.approx(3.84)
+        assert hedged.load_tail[0][1] == pytest.approx(0.01)
 
     def test_direction_hedge_skips_forced_slots(self):
         from evse_controller.planner.dp import PlannerSlot
@@ -6950,6 +7033,7 @@ class TestShadowPlannerAndEstimator:
         hedged = tariff._with_direction_hedge(planner_input).slots[0]
 
         assert hedged.load_hedge == ()
+        assert hedged.load_tail == ()
         assert hedged.load_samples == slot.load_samples
 
     def test_unconditional_hybrid_uses_fixed_floor_below_its_output(

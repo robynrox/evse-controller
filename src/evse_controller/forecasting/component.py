@@ -175,6 +175,7 @@ def apply_component_load_to_run(
         ]
         updated["load_source"] = "component"
         updated["load_hedge"] = []
+        updated["load_tail"] = []
         inputs.append(updated)
     result = dict(run)
     result["inputs"] = inputs
@@ -199,6 +200,7 @@ def apply_component_load_to_slots(
                 ),
                 load_source="component",
                 load_hedge=(),
+                load_tail=(),
             )
         )
     return tuple(updated)

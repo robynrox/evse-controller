@@ -323,6 +323,12 @@ def _build_context(run: dict) -> RunContext:
                     if isinstance(entry, (list, tuple))
                     and len(entry) == 2
                 ),
+                load_tail=tuple(
+                    (float(entry[0]), float(entry[1]))
+                    for entry in (item.get("load_tail") or [])
+                    if isinstance(entry, (list, tuple))
+                    and len(entry) == 2
+                ),
                 follow_conservative_gate_w=_number(
                     item.get("follow_conservative_gate_w")
                 ),
@@ -1258,6 +1264,29 @@ def _hedge_note(slot) -> str:
     )
 
 
+def _tail_note(slot) -> str:
+    """Explain the synthetic maximum-current tail samples in a slot, if any."""
+    if slot is None or not slot.load_tail:
+        return ""
+    labels = []
+    for load_kw, _ in slot.load_tail:
+        if load_kw < 0:
+            labels.append(f"maximum-surplus {load_kw:+.2f} kW")
+        else:
+            labels.append(f"maximum-import {load_kw:+.2f} kW")
+    weights = {round(weight, 6) for _, weight in slot.load_tail}
+    weight = max(weights)
+    each = " each" if len(labels) > 1 else ""
+    return (
+        "Extreme tail "
+        + ("samples" if len(labels) > 1 else "sample")
+        + " at "
+        + " and ".join(labels)
+        + f" ({weight:.1%}{each}) let the planner compare fixed and "
+        "follow arcs when full output is needed."
+    )
+
+
 def _follow_notes(slot, options) -> list[str]:
     """Explain follow arcs that are absent from this slot's option list."""
     if slot is None:
@@ -1523,6 +1552,14 @@ def _render(history: PlannerHistory):
         (item.get("load_source") in ("prior", "blended"))
         for item in run.get("inputs") or []
     )
+    hedge_note = " ".join(
+        note
+        for note in (
+            _hedge_note(ctx.slots[slot_index]),
+            _tail_note(ctx.slots[slot_index]),
+        )
+        if note
+    )
     return render_template(
         "policy_report.html",
         selected_date=day,
@@ -1539,7 +1576,7 @@ def _render(history: PlannerHistory):
         options=options,
         path_rows=_path_rows(ctx),
         follow_notes=follow_notes,
-        hedge_note=_hedge_note(ctx.slots[slot_index]),
+        hedge_note=hedge_note,
         selected_slot=ctx.slots[slot_index],
         selected_cell=cell,
         selected_state=state_index,

@@ -364,6 +364,12 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
     #: zero would make exports look free and is not a safe planning default.
     SHADOW_LOAD_FALLBACK_KW = 0.72
 
+    #: Weight of each synthetic extreme-tail sample at the configured maximum
+    #: charge/discharge currents.  Small enough not to dominate the measured
+    #: forecast, large enough to let the DP distinguish fixed and follow arcs
+    #: when full output would be useful.
+    TAIL_HEDGE_WEIGHT = 0.01
+
     # Agile Outgoing tariff codes by region
     AGILE_TARIFF_CODES = {
         'A': 'AGILE-OUTGOING-19-05-13',
@@ -2448,7 +2454,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         return replace(planner_input, slots=tuple(slots))
 
     def _with_direction_hedge(self, planner_input):
-        """Add a small prior for a direction the measured history never saw.
+        """Add small priors for an unseen direction and extreme tails.
 
         A persistence forecast with no surplus in the window is not evidence
         that surplus is impossible, and the converse is equally true.  For
@@ -2457,9 +2463,19 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         half a pseudo-day (a Jeffreys prior).  The existing samples are scaled
         down so the weights still sum to one.
 
+        Every eligible slot also gets one extreme tail sample at the configured
+        maximum discharge current (positive net load) and, while solar is
+        possible and the sun is up, one at the configured maximum charge
+        current (negative net load).  Each carries ``TAIL_HEDGE_WEIGHT``.  The
+        tails let the DP compare fixed and follow arcs when full output would
+        be valuable without assuming a rare kettle/oven or solar burst is
+        likely; they are not a claim about how often those events occur.
+
         The hedge is deliberately small: it gives the DP a priced option to
-        choose a bidirectional follow arc, rather than forcing one.  A slot
-        that has a real sample in both directions is left untouched.
+        choose a follow arc, rather than forcing one.  A slot that has a real
+        sample in both directions is still given the tail samples, because the
+        tails test magnitude rather than direction.  Forced/session slots and
+        slots without measured history are left untouched.
         """
         voltage = float(
             getattr(
@@ -2471,6 +2487,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         min_surplus_kw = (
             float(self.MIN_DISCHARGE_CURRENT) * voltage / 1000.0
         )
+        tail_weight = float(self.TAIL_HEDGE_WEIGHT)
         solar_possible = bool(
             config.SOLAR_AVAILABLE or config.SOLAR_MODEL_CONFIGURED
         )
@@ -2507,22 +2524,53 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 gate_kw = float(gate) / 1000.0
                 if not any(kw >= gate_kw - 1e-9 for kw, _ in samples):
                     missing.append(gate_kw)
-            if not missing:
+            tail = []
+            if not slot.load_tail:
+                max_discharge_kw = (
+                    float(slot.max_discharge_current_a)
+                    * voltage
+                    / 1000.0
+                )
+                if max_discharge_kw > 0.0:
+                    tail.append((max_discharge_kw, tail_weight))
+                if solar_possible and sun_up:
+                    max_charge_kw = (
+                        float(slot.max_charge_current_a) * voltage
+                    )
+                    if max_charge_kw > 0.0:
+                        # A hair above the limit so the integer floor in the
+                        # follow template still reaches the maximum current.
+                        tail.append(
+                            (
+                                -(max_charge_kw + 1e-6) / 1000.0,
+                                tail_weight,
+                            )
+                        )
+            if not missing and not tail:
                 slots.append(slot)
                 continue
-            prior_mass = 0.5 / (float(slot.load_days) + 1.0)
-            hedge_weight = prior_mass / len(missing)
-            scale = 1.0 - prior_mass
+            direction_mass = (
+                0.5 / (float(slot.load_days) + 1.0)
+                if missing
+                else 0.0
+            )
+            direction_entries = []
+            if missing:
+                per_direction = direction_mass / len(missing)
+                direction_entries = [
+                    (kw, per_direction) for kw in missing
+                ]
+            hedge_mass = direction_mass + tail_weight * len(tail)
+            scale = max(0.0, 1.0 - hedge_mass)
             hedged = tuple(
                 (kw, weight * scale) for kw, weight in samples
-            ) + tuple((kw, hedge_weight) for kw in missing)
+            ) + tuple(direction_entries) + tuple(tail)
             slots.append(
                 replace(
                     slot,
                     load_samples=hedged,
-                    load_hedge=tuple(
-                        (kw, hedge_weight) for kw in missing
-                    ),
+                    load_hedge=tuple(direction_entries),
+                    load_tail=tuple(tail),
                 )
             )
         return replace(planner_input, slots=tuple(slots))
@@ -3797,6 +3845,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     "load_hedge": [
                         [round(kw, 6), round(weight, 6)]
                         for kw, weight in slot.load_hedge
+                    ],
+                    "load_tail": [
+                        [round(kw, 6), round(weight, 6)]
+                        for kw, weight in slot.load_tail
                     ],
                     "hybrid_unconditional": (
                         self._hybrid_discharge_mode == "aggressive"
