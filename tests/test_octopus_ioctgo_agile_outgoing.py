@@ -7356,6 +7356,103 @@ class TestShadowPlannerAndEstimator:
         assert result[1] == 7
         assert result[3] == "DP: Charge 7A"
 
+    def test_learning_mode_change_retains_the_previous_plan(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_comp")
+        today = tariff.get_current_datetime().date().isoformat()
+        baseline = {
+            "day": today,
+            "slot": 24,
+            "actions": [
+                {
+                    "slot": 24,
+                    "kind": "charge",
+                    "current_a": 7.0,
+                    "commanded_current_a": 7,
+                }
+            ],
+            "inputs": [{"slot": 24}],
+        }
+        component = {
+            "day": today,
+            "slot": 24,
+            "actions": [
+                {
+                    "slot": 24,
+                    "kind": "discharge",
+                    "current_a": -5.0,
+                    "commanded_current_a": 5,
+                }
+            ],
+            "inputs": [{"slot": 24}],
+        }
+        tariff._last_shadow_run = baseline
+        tariff._last_component_shadow_run = component
+        tariff._live_policy_cells = {"old": "baseline"}
+        tariff._component_live_policy_cells = {"old": "component"}
+
+        tariff.set_learning_mode("control_hist")
+
+        # The old runs stay in force until the new mode has been solved; a
+        # pending solve must not create a heuristic-fallback gap.
+        assert tariff._last_shadow_run is baseline
+        assert tariff._last_component_shadow_run is component
+        assert tariff._live_policy_cells == {"old": "baseline"}
+        assert tariff._component_live_policy_cells == {"old": "component"}
+        assert tariff._shadow_force_replan is True
+        monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
+
+        result = tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        assert result[3] == "DP: Charge 7A"
+
+    def test_hybrid_mode_change_retains_the_previous_plan(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_hist")
+        today = tariff.get_current_datetime().date().isoformat()
+        old_run = {
+            "day": today,
+            "slot": 24,
+            "actions": [
+                {
+                    "slot": 24,
+                    "kind": "charge",
+                    "current_a": 7.0,
+                    "commanded_current_a": 7,
+                }
+            ],
+            "inputs": [{"slot": 24}],
+        }
+        tariff._last_shadow_run = old_run
+        tariff._live_policy_cells = {"old": "surface"}
+
+        tariff.set_hybrid_discharge_mode("aggressive")
+
+        assert tariff._last_shadow_run is old_run
+        assert tariff._live_policy_cells == {"old": "surface"}
+        assert tariff._shadow_force_replan is True
+        monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
+
+        result = tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        assert result[3] == "DP: Charge 7A"
+
     def test_control_mode_uses_an_old_plan_that_still_covers_the_slot(
         self, tmp_path, monkeypatch
     ):
@@ -8871,6 +8968,9 @@ class TestVehicleReturn:
         agile_tariff._last_plan_soc = 28
         agile_tariff._prev_battery_level = 28
         agile_tariff._last_dp_action = {"kind": "idle"}
+        old_run = {"slot": 24, "actions": [{"slot": 24, "kind": "idle"}]}
+        agile_tariff._last_shadow_run = old_run
+        agile_tariff._live_policy_cells = {"old": "surface"}
 
         agile_tariff.note_vehicle_returned()
 
@@ -8881,6 +8981,10 @@ class TestVehicleReturn:
         assert agile_tariff._last_plan_soc == -1
         assert agile_tariff._prev_battery_level == -1
         assert agile_tariff._last_dp_action is None
+        # Keep the old run in force until the re-anchored replacement is
+        # solved; a pending replan must not cause a heuristic-fallback gap.
+        assert agile_tariff._last_shadow_run is old_run
+        assert agile_tariff._live_policy_cells == {"old": "surface"}
 
     def test_departure_clears_the_soc_estimate(self, agile_tariff):
         from evse_controller.planner.soc_estimator import SocEstimator

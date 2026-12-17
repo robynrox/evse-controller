@@ -585,7 +585,10 @@ completed fixes.
   the DP solver version changing (`SOLVER_VERSION` differs from the recorded
   run). Control sessions remain overrides and do not trigger a DP solve. A
   plan is trusted while it covers the slot; age alone no longer discards it.
-  It never changes the heuristic's control decision.
+  A forced replan (including a learning/hybrid mode change or an EV return)
+  keeps the previous run and policy surface in force until the replacement
+  succeeds; only a real EV departure clears them. It never changes the
+  heuristic's control decision.
   `ENABLE_SHADOW_PLANNER` turns it off globally; tests disable it and enable
   it per instance.
 - The continuous SoC estimator (`planner/soc_estimator.py`) integrates the

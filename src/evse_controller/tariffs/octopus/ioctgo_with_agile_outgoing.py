@@ -858,10 +858,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             self._last_shadow_slot = -1
             self._last_shadow_soc = None
             self._shadow_force_replan = True
-            self._last_shadow_run = None
-            self._last_component_shadow_run = None
-            self._live_policy_cells = None
-            self._component_live_policy_cells = None
+            # Keep the previous run and policy surface in force until the
+            # next solve succeeds.  The plan signature mismatch forces a new
+            # solve; it must not leave a heuristic-fallback gap meanwhile.
             self._last_dp_action = None
             self._last_dp_mode = None
             self._last_dp_mode_at = None
@@ -914,10 +913,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             self._last_shadow_slot = -1
             self._last_shadow_soc = None
             self._shadow_force_replan = True
-            self._last_shadow_run = None
-            self._last_component_shadow_run = None
-            self._live_policy_cells = None
-            self._component_live_policy_cells = None
+            # Retain the previous runs and policy cells until the new mode's
+            # solve succeeds, rather than falling back to the heuristic while
+            # the replacement is being computed.
             self._last_dp_mode = None
             self._last_dp_mode_at = None
             self._last_dp_mode_slot = None
@@ -964,8 +962,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         """Rebuild the plan for a car that has come back before its window ends.
 
         The measured reconnect SoC is the new anchor, so the next control pass
-        must discard the old export plan and shadow run rather than spend the
-        remaining away estimate or plan against the pre-trip SoC.
+        must replace the old export plan and shadow run rather than spend the
+        remaining away estimate or plan against the pre-trip starting SoC.
+        Keep any previous DP run in force until that replacement succeeds; the
+        policy surface is keyed by SoC, so the new anchor selects the right
+        cell in the meantime.
         """
         self._shadow_force_replan = True
         self._last_shadow_slot = -1
@@ -984,11 +985,6 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._last_reported_soc = None
         self._last_estimator_at = None
         self._last_soc_history_slot = -1
-        # Do not retain a pre-trip DP run for this forced replan.
-        self._last_shadow_run = None
-        self._last_component_shadow_run = None
-        self._live_policy_cells = None
-        self._component_live_policy_cells = None
         if soc is not None:
             try:
                 value = float(soc)
