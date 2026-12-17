@@ -263,20 +263,23 @@ def unplug_settle_active(
     return deadline is not None and now < deadline
 
 
-def ocpp_transition_masks_disconnect(
+def ocpp_masks_disconnect(
     *,
     disconnected: bool,
-    ocpp_transition_active: bool,
+    ocpp_active: bool,
 ) -> bool:
-    """Whether a disconnected reading is a phantom from an OCPP switch.
+    """Whether a disconnected reading is a phantom from OCPP control.
 
-    The Wallbox can briefly report DISCONNECTED (raw 0) while it applies an
-    OCPP on/off configuration change.  Readings inside the existing switch
-    blanking window must not look like a cable event: otherwise they clear
-    the SoC estimate and trigger a reconnect SoC probe while OCPP is still
-    operating normally.
+    The Wallbox reports DISCONNECTED (raw 0) while it applies an OCPP
+    on/off configuration change and throughout an OCPP handoff, because
+    FREERUN preserves the internal state while the raw state register stays
+    0.  Callers pass ``ocpp_active`` when either the switch blanking window
+    is running or OCPP currently owns the charger.  These readings must not
+    look like a cable event: otherwise they clear the SoC estimate, discard
+    the DP run and trigger a reconnect SoC probe while OCPP is operating
+    normally.
     """
-    return bool(disconnected and ocpp_transition_active)
+    return bool(disconnected and ocpp_active)
 
 
 def control_mode_change_blocked(

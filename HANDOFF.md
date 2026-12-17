@@ -598,6 +598,13 @@ completed fixes.
   the policy lookup uses the re-anchored estimate. Verified on the 1.2.0
   production soak (2026-12-16): after an unplug and about half an hour away,
   reconnecting showed the Kalman model at 36% matching the BMS report of 36%.
+- OCPP keeps the Wallbox in FREERUN, and its raw Modbus state register reads
+  DISCONNECTED (0) for the whole handoff, not only for the short
+  switch-blanking window. Disconnected readings are therefore masked while
+  OCPP is switching or owns the charger. Without this the 1.2.0 soak cycled
+  OCPP every ~90 seconds: blanking expiry was mistaken for an EV departure,
+  clearing the SoC estimate and the retained DP run, falling back to the
+  heuristic and releasing the idle OCPP handoff.
 - `planner/history.py` appends what the planner saw and chose, one SoC sample
   per slot, and the heuristic mode in force, to
   `data/state/planner_history/YYYY-MM-DD.{runs,soc,decisions}.jsonl`. JSONL was

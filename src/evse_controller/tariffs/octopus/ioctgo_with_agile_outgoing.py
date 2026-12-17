@@ -24,9 +24,7 @@ from evse_controller.control_overrides import (
     solar_spike_override,
     worst_planned_export_price,
 )
-from evse_controller.execution_state import (
-    ocpp_transition_masks_disconnect,
-)
+from evse_controller.execution_state import ocpp_masks_disconnect
 from evse_controller.forecasting.component import (
     ComponentLoadModel,
     MissingForecastWeather,
@@ -70,6 +68,23 @@ def _ocpp_transition_blanking() -> bool:
         )
 
         return ocpp_switch_blanking()
+    except Exception:
+        return False
+
+
+def _ocpp_handoff_active() -> bool:
+    """Whether OCPP owns the Wallbox or is still switching it.
+
+    The Wallbox reports DISCONNECTED (raw 0) throughout an OCPP handoff,
+    not only during the short switch-blanking window, so a FREERUN reading
+    is phantom while either is true.
+    """
+    if _ocpp_transition_blanking():
+        return True
+    try:
+        from evse_controller.drivers.evse.ocpp_manager import ocpp_manager
+
+        return ocpp_manager.get_state() is True
     except Exception:
         return False
 
@@ -2159,13 +2174,13 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             getattr(state, "evse_state", None),
         )
         if evse_state in DISCONNECTED_STATES:
-            if ocpp_transition_masks_disconnect(
+            if ocpp_masks_disconnect(
                 disconnected=True,
-                ocpp_transition_active=_ocpp_transition_blanking(),
+                ocpp_active=_ocpp_handoff_active(),
             ):
                 debug(
                     "IOCTGO_AGILEOUT: ignoring phantom disconnect during "
-                    "OCPP transition"
+                    "OCPP control"
                 )
             else:
                 # The car is away and may have been driven.  A pre-departure
@@ -3313,13 +3328,13 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             getattr(state, "evse_state", None),
         )
         if evse_state in DISCONNECTED_STATES:
-            if ocpp_transition_masks_disconnect(
+            if ocpp_masks_disconnect(
                 disconnected=True,
-                ocpp_transition_active=_ocpp_transition_blanking(),
+                ocpp_active=_ocpp_handoff_active(),
             ):
                 debug(
                     "IOCTGO_AGILEOUT: ignoring phantom disconnect for "
-                    "planning during OCPP transition"
+                    "planning during OCPP control"
                 )
             else:
                 # There is no EV to plan for.  The pre-trip estimate has been
@@ -10449,9 +10464,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             target is not None
             and now >= target.ready_by
             and getattr(state, "evse_state", None) in DISCONNECTED_STATES
-            and not ocpp_transition_masks_disconnect(
+            and not ocpp_masks_disconnect(
                 disconnected=True,
-                ocpp_transition_active=_ocpp_transition_blanking(),
+                ocpp_active=_ocpp_handoff_active(),
             )
         ):
             ev_readiness_store.complete(target.id)

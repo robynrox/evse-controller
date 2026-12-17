@@ -210,30 +210,26 @@ def test_unplug_settle_covers_the_transition_minute():
     assert not unplug_settle_active(None, now)
 
 
-def test_ocpp_transition_masks_disconnected_readings():
-    from evse_controller.execution_state import (
-        ocpp_transition_masks_disconnect,
-    )
+def test_ocpp_control_masks_disconnected_readings():
+    from evse_controller.execution_state import ocpp_masks_disconnect
 
-    for label in ("OCPP On", "OCPP Off"):
-        assert ocpp_transition_masks_disconnect(
+    for label in ("switch blanking", "active OCPP handoff"):
+        assert ocpp_masks_disconnect(
             disconnected=True,
-            ocpp_transition_active=True,
+            ocpp_active=True,
         ), label
 
 
-def test_real_disconnect_outside_the_ocpp_transition_is_not_masked():
-    from evse_controller.execution_state import (
-        ocpp_transition_masks_disconnect,
-    )
+def test_real_disconnect_outside_ocpp_control_is_not_masked():
+    from evse_controller.execution_state import ocpp_masks_disconnect
 
-    assert not ocpp_transition_masks_disconnect(
+    assert not ocpp_masks_disconnect(
         disconnected=True,
-        ocpp_transition_active=False,
+        ocpp_active=False,
     )
-    assert not ocpp_transition_masks_disconnect(
+    assert not ocpp_masks_disconnect(
         disconnected=False,
-        ocpp_transition_active=True,
+        ocpp_active=True,
     )
 
 

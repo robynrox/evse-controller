@@ -8950,7 +8950,7 @@ class TestVehicleReturn:
 
         assert agile_tariff._soc_estimator is None
 
-    def test_ocpp_transition_disconnected_state_is_ignored(
+    def test_ocpp_handoff_disconnected_state_is_ignored(
         self, agile_tariff, monkeypatch
     ):
         from evse_controller.planner.soc_estimator import SocEstimator
@@ -8969,22 +8969,52 @@ class TestVehicleReturn:
         state = create_test_state(94)
         state.evse_state = EvseState.FREERUN
         state._actual_modbus_state = EvseState.DISCONNECTED
+        retained_run = {"slot": 23, "trigger": "initial"}
+        agile_tariff._last_component_shadow_run = retained_run
+        agile_tariff._last_shadow_run = retained_run
+        agile_tariff._shadow_force_replan = False
 
+        # OCPP stays enabled for longer than the switch-blanking window and
+        # the Wallbox keeps reporting raw 0 in FREERUN.  That is a phantom,
+        # not a departure: the SoC estimate and retained DP run must survive.
         monkeypatch.setattr(
-            module, "_ocpp_transition_blanking", lambda: True
+            module, "_ocpp_transition_blanking", lambda: False
+        )
+        monkeypatch.setattr(
+            module, "_ocpp_handoff_active", lambda: True
         )
         agile_tariff._update_soc_estimator(state, now)
         assert agile_tariff._soc_estimator is not None
+        assert agile_tariff._last_component_shadow_run is retained_run
+        assert agile_tariff._last_shadow_run is retained_run
+        assert agile_tariff._shadow_force_replan is False
 
-        # Once the switch-blanking window ends the same reading is a real
-        # disconnect and still clears the estimate.
+        # Once OCPP releases the charger the same reading is a real
+        # disconnect and clears the estimate.
         monkeypatch.setattr(
-            module, "_ocpp_transition_blanking", lambda: False
+            module, "_ocpp_handoff_active", lambda: False
         )
         agile_tariff._update_soc_estimator(state, now)
         assert agile_tariff._soc_estimator is None
 
-    def test_ocpp_transition_disconnect_does_not_complete_readiness(
+    def test_ocpp_handoff_active_includes_confirmed_ocpp_state(
+        self, agile_tariff, monkeypatch
+    ):
+        from evse_controller.drivers.evse.ocpp_manager import ocpp_manager
+        from evse_controller.tariffs.octopus import (
+            ioctgo_with_agile_outgoing as module,
+        )
+
+        monkeypatch.setattr(
+            module, "_ocpp_transition_blanking", lambda: False
+        )
+        monkeypatch.setattr(ocpp_manager, "get_state", lambda: True)
+        assert module._ocpp_handoff_active() is True
+
+        monkeypatch.setattr(ocpp_manager, "get_state", lambda: False)
+        assert module._ocpp_handoff_active() is False
+
+    def test_ocpp_handoff_disconnect_does_not_complete_readiness(
         self, agile_tariff, monkeypatch
     ):
         from evse_controller.ev_readiness import EvReadinessTarget
@@ -9004,7 +9034,7 @@ class TestVehicleReturn:
             lambda target_id=None: completed.append(target_id) or True,
         )
         monkeypatch.setattr(
-            module, "_ocpp_transition_blanking", lambda: True
+            module, "_ocpp_handoff_active", lambda: True
         )
         state = create_test_state(90)
         state.evse_state = EvseState.DISCONNECTED
@@ -9015,7 +9045,7 @@ class TestVehicleReturn:
         assert completed == []
 
         monkeypatch.setattr(
-            module, "_ocpp_transition_blanking", lambda: False
+            module, "_ocpp_handoff_active", lambda: False
         )
         agile_tariff.get_control_state(state, 12 * 60)
 
