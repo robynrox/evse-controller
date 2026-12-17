@@ -53,9 +53,9 @@
 - [ ] Add support for power monitoring devices beyond Shelly EM
 
 ## Completed
-- [x] Plan-versus-actual day view: plan-basis selector (midnight, latest in
-      force, slot-start decision) and compact live DP action history
-      (`live.jsonl`) with commanded action/current columns in the report
+- [x] Plan-versus-actual day view: plan-basis selector (midnight and latest in
+      force) and compact live DP action history (`live.jsonl`) with commanded
+      action/current columns in the report
 - [x] Absolute SoC limits are now `charging.min_discharge_percent` and
       `charging.max_charge_percent`, with migration from
       `tariffs.ioctgo.hard_floor_soc`. The buffer and bulk bands have paired
