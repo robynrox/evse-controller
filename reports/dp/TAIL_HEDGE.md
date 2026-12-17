@@ -20,55 +20,43 @@ is added either.
 
 ## Change
 
-Keep the existing direction hedge, and add extreme tail samples to every
-eligible measured slot:
+Keep the existing direction hedge, and add two extreme tail samples to every
+eligible measured slot, each at 0.1% weight (`TAIL_HEDGE_WEIGHT`):
 
-- **maximum import:** `+max_discharge_current × voltage` at 1% weight;
-- **maximum surplus:** `−max_charge_current × voltage` at 1% weight, only when
-  solar is configured/available and the sun is up.
+- **peak import:** the slot's empirical maximum house load from the rolling
+  load profile (or the largest existing positive sample if higher). Until
+  measured history exists, fall back to
+  `max_discharge_current × nominal voltage`;
+- **lower tail:** 0 W outside solar-capable daylight; during solar-capable
+  daylight, the negative of the site's maximum solar capability from the
+  fitted solar model's array kWp, performance ratio, shading and inverter
+  limit (with configured array/inverter limits as fallback, and the charge
+  current limit only if neither is available).
 
 Existing sample weights are scaled down so total weight remains one. The
 samples are stored in runs as `load_tail` (separate from `load_hedge`) and the
-policy report reports their weight. The direction hedge is unchanged.
+policy report reports their weight.
 
-This lets the DP compare fixed and follow arcs at the configured output limits:
-the follow arc can reach the maximum current on the tail sample and the
-optimiser decides whether the extra SoC use is worthwhile. It also removes
-the exact fixed/follow tie where a high-floor follow arc previously had no
-headroom.
+This lets the DP compare fixed and follow arcs at the extremes of the
+observed/possible load distribution: the follow arc can reach the maximum
+current on a peak-import sample and the optimiser decides whether the extra
+SoC use is worthwhile (including when full output is above the Wallbox limit
+and residual import remains), while 0 W and maximum-solar tails exercise the
+idle/low-load and charge-follow behaviour without tying the input magnitude to
+the Wallbox current limit.
 
-## Quick backtest
+## Backtest status
 
-Data: copied production history, 31 complete days 2026-11-16 to 2026-12-16.
-For each day the first `control_comp` run (slot 0) was re-solved twice with
-the same recorded inputs and current planner code: once with the old samples
-and once with the tail samples. Both action sequences were evaluated against
-the measured daily house load and frozen prices using the first-order
-load-follow simulation, with a SoC-aware cost including the planner's terminal
-energy credit.
-
-At 1% per tail:
-
-- action plans changed on 28/31 days, 444 slot-actions in total;
-- grid-only cost: 16 days better, 6 unchanged, 9 worse; total −75.7p over
-  31 days (mean −2.4p/day, stdev 18.8p/day);
-- SoC-aware cost: 12 better, 6 unchanged, 13 worse; total −43.0p over 31 days
-  (mean −1.4p/day, stdev 5.9p/day).
-
-Sensitivity:
-
-| Tail weight | SoC-aware better/equal/worse | SoC-aware total | Mean/day | Median/day |
-|---|---:|---:|---:|---:|
-| 0.25% | 16/8/7 | +11.8p | +0.4p | +0.1p |
-| 0.5% | 14/7/10 | −21.4p | −0.7p | 0.0p |
-| 1.0% | 12/6/13 | −43.0p | −1.4p | 0.0p |
-
-The daily standard deviation is much larger than the mean effect at every
-weight (the standard error on the 31-day total is roughly 33p), so this
-first-plan replay cannot distinguish a real gain from noise. It shows no
-clear benefit and no clear harm at 1%, but it does confirm the intended
-behaviour: the 16:30 57% cell now distinguishes floor-14 follow from fixed
-14 A, with follow ahead by about 0.055p.
+The earlier provisional 1% test used synthetic tails tied to the configured
+Wallbox current limits. It showed the fixed/follow distinction works but was
+inconclusive economically and suggested 1% was too high: on 31 complete days
+(2026-11-16 to 2026-12-16, first `control_comp` plan re-solved twice against
+measured daily load and frozen prices), SoC-aware cost was 12 days better,
+6 unchanged and 13 worse at 1%, total −43.0p (stdev 5.9p/day), while 0.1%
+was 17/8/6 and +25.0p. Those numbers are historical for the current-limit tail
+design and preceded the empirical peak / 0 W / solar-capability change above;
+a targeted 5-minute InfluxDB replay is still needed to calibrate and validate
+the new tails properly.
 
 Status: implementation and tests are on the feature branch only; not merged
 into `release/v1.2.0`.

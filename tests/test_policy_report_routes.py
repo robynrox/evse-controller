@@ -281,32 +281,32 @@ def test_hedge_note_reports_the_assumed_direction_probability():
     assert _hedge_note(None) == ""
 
 
-def test_tail_note_reports_the_maximum_current_tail_probability():
+def test_tail_note_reports_peak_import_and_zero_load_tail_probability():
     from evse_controller.planner.dp import PlannerSlot
 
     slot = PlannerSlot(
         start=datetime(2026, 6, 21, 12, 0),
         import_p=20.0,
         export_p=5.0,
-        load_tail=((3.84, 0.01), (-3.84, 0.01)),
+        load_tail=((4.2, 0.001), (0.0, 0.001)),
     )
 
     note = _tail_note(slot)
 
-    assert "maximum-import +3.84 kW" in note
-    assert "maximum-surplus -3.84 kW" in note
-    assert "1.0% each" in note
+    assert "peak-import +4.20 kW" in note
+    assert "zero-load 0.00 kW" in note
+    assert "0.1% each" in note
     assert _tail_note(None) == ""
 
 
 def test_policy_report_parses_persisted_tail_samples():
     run = _run(with_params=True)
     for item in run["inputs"]:
-        item["load_tail"] = [[3.84, 0.01], [-3.84, 0.01]]
+        item["load_tail"] = [[4.2, 0.001], [0.0, 0.001]]
 
     ctx = _build_context(run)
 
-    assert ctx.slots[0].load_tail == ((3.84, 0.01), (-3.84, 0.01))
+    assert ctx.slots[0].load_tail == ((4.2, 0.001), (0.0, 0.001))
 
 
 def test_options_table_labels_discharge_follow_and_shows_gate(tmp_path):

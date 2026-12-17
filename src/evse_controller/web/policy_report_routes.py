@@ -1270,10 +1270,12 @@ def _tail_note(slot) -> str:
         return ""
     labels = []
     for load_kw, _ in slot.load_tail:
-        if load_kw < 0:
+        if abs(load_kw) <= 1e-9:
+            labels.append("zero-load 0.00 kW")
+        elif load_kw < 0:
             labels.append(f"maximum-surplus {load_kw:+.2f} kW")
         else:
-            labels.append(f"maximum-import {load_kw:+.2f} kW")
+            labels.append(f"peak-import {load_kw:+.2f} kW")
     weights = {round(weight, 6) for _, weight in slot.load_tail}
     weight = max(weights)
     each = " each" if len(labels) > 1 else ""

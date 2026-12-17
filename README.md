@@ -1761,14 +1761,17 @@ the optimal action for every half-hour slot and every SoC state:
   available without assuming the event is certain; the policy page shows the
   assumed weight. It is only added in daylight when solar is configured, and
   never in forced or supplier-session slots.
-- **Extreme tails:** every eligible measured slot also gets a 1% synthetic
-  sample at the configured maximum discharge current (positive net import) and,
-  in daylight with solar configured, a 1% sample at the maximum charge current
-  (negative net surplus). These let the DP price the optionality of a follow
-  arc against a fixed current when full output would be needed — for example a
-  kettle/oven load or a strong solar burst — without treating either as likely.
-  Each tail is stored separately as `load_tail` in the recorded run inputs so
-  the policy map can report its weight.
+- **Extreme tails:** every eligible measured slot also gets two 0.1% synthetic
+  samples. The peak-import sample uses the slot's empirical maximum house load
+  (falling back to maximum discharge current × nominal voltage until measured
+  history exists). The lower tail is 0 W outside solar-capable daylight, or
+  the negative of the site's maximum solar capability during daylight (from
+  the solar model's array kWp, performance ratio, shading and inverter limit,
+  with configured limits as fallback). These let the DP price the optionality
+  of a follow arc against a fixed current at the extremes of the observed and
+  possible load distribution without treating either extreme as likely. Each
+  tail is stored separately as `load_tail` in the recorded run inputs so the
+  policy map can report its weight.
 - **Follow modes:** where the heuristic's economic gate is available, the map
   can choose *follow house conservative*, *follow house aggressive*, *follow
   bidirectional conservative/aggressive* or *follow solar*. Fixed

@@ -930,14 +930,18 @@ completed fixes.
   without configured solar. Runs store `load_days` and the hedge samples so
   the policy page can show the assumed probability; the hedge is a priced
   option, not a forced bidirectional arc.
-- Every eligible measured slot also gets extreme tail samples at the configured
-  current limits: +`max_discharge_current × voltage` (maximum import) and, in
-  daylight with solar configured, −`max_charge_current × voltage` (maximum
-  surplus), each weighted 1% (`TAIL_HEDGE_WEIGHT`). They let the DP compare
-  fixed and follow arcs when full output is needed, rather than relying on
-  observed low-load samples where a high-floor follow arc can duplicate a
-  fixed arc. Runs store them as `load_tail`; the policy page reports their
-  weight separately from the direction hedge.
+- Every eligible measured slot also gets two extreme tail samples, each
+  weighted 0.1% (`TAIL_HEDGE_WEIGHT`): a peak-import sample at the empirical
+  maximum house load for that slot (falling back to maximum discharge current
+  × nominal voltage until measured history exists), and a lower-tail sample
+  that is 0 W outside solar-capable daylight or the negative of the site's
+  maximum solar capability during daylight (solar model array kWp, performance
+  ratio, shading and inverter limit, with configured limits as fallback).
+  They let the DP compare fixed and follow arcs at the extremes of the
+  observed/possible load distribution rather than relying on low-load samples
+  where a high-floor follow arc can duplicate a fixed arc. Runs store them as
+  `load_tail`; the policy page reports their weight separately from the
+  direction hedge.
 - The live heuristic now plans **import/charge** slots as well as exports:
   off-peak charge is included in the 23:30 projection, and high-value priority
   exports can trigger peak-rate recharge before their deadline. The recharge

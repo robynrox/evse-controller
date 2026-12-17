@@ -364,11 +364,12 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
     #: zero would make exports look free and is not a safe planning default.
     SHADOW_LOAD_FALLBACK_KW = 0.72
 
-    #: Weight of each synthetic extreme-tail sample at the configured maximum
-    #: charge/discharge currents.  Small enough not to dominate the measured
-    #: forecast, large enough to let the DP distinguish fixed and follow arcs
-    #: when full output would be useful.
-    TAIL_HEDGE_WEIGHT = 0.01
+    #: Weight of each synthetic extreme-tail sample.  One tail uses the
+    #: empirical peak house import; the other is a zero-load sample outside
+    #: daylight or the site's maximum solar surplus during daylight.  Small
+    #: enough not to dominate the measured forecast, large enough to let the
+    #: DP distinguish fixed and follow arcs on extreme slots.
+    TAIL_HEDGE_WEIGHT = 0.001
 
     # Agile Outgoing tariff codes by region
     AGILE_TARIFF_CODES = {
@@ -2453,6 +2454,87 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             )
         return replace(planner_input, slots=tuple(slots))
 
+    def _tail_peak_import_kw(
+        self, plan_day, slot, voltage: float
+    ) -> float:
+        """Empirical peak house import for *slot*, with a safe fallback."""
+        observed_peak = None
+        profile = getattr(self, "_load_profile", None)
+        if profile is not None and hasattr(profile, "for_date"):
+            try:
+                rows = profile.for_date(plan_day)
+                index = int(slot.slot)
+                if 0 <= index < len(rows):
+                    stats = rows[index]
+                    if stats is not None and stats.samples:
+                        values = [
+                            float(watts) / 1000.0
+                            for watts, _ in stats.samples
+                            if float(watts) > 0.0
+                        ]
+                        if values:
+                            observed_peak = max(values)
+            except Exception:
+                observed_peak = None
+        fallback = (
+            float(slot.max_discharge_current_a) * voltage / 1000.0
+        )
+        if observed_peak is None:
+            return max(0.0, fallback)
+        existing_peak = max(
+            (
+                float(kw)
+                for kw, _ in slot.load_samples
+                if float(kw) > 0.0
+            ),
+            default=0.0,
+        )
+        peak = max(observed_peak, existing_peak)
+        return peak if peak > 0.0 else max(0.0, fallback)
+
+    def _tail_surplus_cap_kw(self, slot, voltage: float) -> float:
+        """Maximum possible site solar surplus for *slot*.
+
+        Uses the fitted solar model's array kWp, performance ratio, shading
+        and inverter limit where available; otherwise the configured array /
+        inverter limits; otherwise the configured charge current limit.
+        """
+        model = None
+        getter = getattr(self, "_live_component_model", None)
+        if callable(getter):
+            try:
+                model = getter()
+            except Exception:
+                model = None
+        solar_model = getattr(model, "solar_model", None)
+        kwp = getattr(solar_model, "kwp", None)
+        inverter = getattr(solar_model, "inverter_limit_kw", None)
+        performance_ratio = getattr(
+            solar_model, "performance_ratio", None
+        )
+        shading = None
+        if solar_model is not None:
+            try:
+                shading = float(solar_model.shading_factor(slot.start))
+            except Exception:
+                shading = None
+        if kwp is None:
+            kwp = getattr(config, "WEATHER_ARRAY_KWP", None)
+        if inverter is None:
+            inverter = getattr(config, "WEATHER_INVERTER_LIMIT_KW", None)
+        if performance_ratio is None:
+            performance_ratio = 1.0
+        cap = (
+            float(kwp or 0.0)
+            * float(performance_ratio)
+            * (float(shading) if shading is not None else 1.0)
+        )
+        if inverter:
+            cap = min(cap, float(inverter))
+        if cap <= 0.0:
+            cap = float(slot.max_charge_current_a) * voltage / 1000.0
+        return max(0.0, cap)
+
     def _with_direction_hedge(self, planner_input):
         """Add small priors for an unseen direction and extreme tails.
 
@@ -2463,19 +2545,21 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         half a pseudo-day (a Jeffreys prior).  The existing samples are scaled
         down so the weights still sum to one.
 
-        Every eligible slot also gets one extreme tail sample at the configured
-        maximum discharge current (positive net load) and, while solar is
-        possible and the sun is up, one at the configured maximum charge
-        current (negative net load).  Each carries ``TAIL_HEDGE_WEIGHT``.  The
-        tails let the DP compare fixed and follow arcs when full output would
-        be valuable without assuming a rare kettle/oven or solar burst is
-        likely; they are not a claim about how often those events occur.
+        Every eligible slot also gets two extreme tail samples, each carrying
+        ``TAIL_HEDGE_WEIGHT``:
 
-        The hedge is deliberately small: it gives the DP a priced option to
-        choose a follow arc, rather than forcing one.  A slot that has a real
-        sample in both directions is still given the tail samples, because the
-        tails test magnitude rather than direction.  Forced/session slots and
-        slots without measured history are left untouched.
+        * a peak-import sample at the empirical maximum house load for the
+          slot (falling back to the maximum discharge current times nominal
+          voltage until measured history exists);
+        * a lower-tail sample: 0 W outside solar-capable daylight, or the
+          negative of the site's maximum solar capability during daylight
+          (using the fitted solar model's array kWp, performance ratio,
+          shading and inverter limit, with configured limits as fallback).
+
+        The tails let the DP compare fixed and follow arcs at the extremes of
+        the observed/possible load distribution without assuming those events
+        are likely.  Forced/session slots and slots without measured history
+        are left untouched.
         """
         voltage = float(
             getattr(
@@ -2526,26 +2610,19 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     missing.append(gate_kw)
             tail = []
             if not slot.load_tail:
-                max_discharge_kw = (
-                    float(slot.max_discharge_current_a)
-                    * voltage
-                    / 1000.0
+                peak_import_kw = self._tail_peak_import_kw(
+                    planner_input.day, slot, voltage
                 )
-                if max_discharge_kw > 0.0:
-                    tail.append((max_discharge_kw, tail_weight))
+                if peak_import_kw > 0.0:
+                    tail.append((peak_import_kw, tail_weight))
                 if solar_possible and sun_up:
-                    max_charge_kw = (
-                        float(slot.max_charge_current_a) * voltage
+                    surplus_cap_kw = self._tail_surplus_cap_kw(
+                        slot, voltage
                     )
-                    if max_charge_kw > 0.0:
-                        # A hair above the limit so the integer floor in the
-                        # follow template still reaches the maximum current.
-                        tail.append(
-                            (
-                                -(max_charge_kw + 1e-6) / 1000.0,
-                                tail_weight,
-                            )
-                        )
+                    lower_kw = -max(0.0, surplus_cap_kw)
+                else:
+                    lower_kw = 0.0
+                tail.append((lower_kw, tail_weight))
             if not missing and not tail:
                 slots.append(slot)
                 continue
