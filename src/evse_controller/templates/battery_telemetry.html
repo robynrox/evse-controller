@@ -218,16 +218,17 @@
     <p>
         Each row is the measured DC energy to move one percentage point. For
         charging, the row is the lower SoC; for discharging, it is the higher
-        SoC. The mean is over all accepted transitions, with the sample count
-        and standard deviation alongside. Short transitions, large SoC jumps
-        and intervals without meaningful DC power are excluded.
+        SoC. The mean is over directly observed adjacent transitions, with the
+        sample count and standard deviation alongside. Short transitions and
+        intervals without meaningful DC power are excluded.
     </p>
     <p class="legend">
-        The reported SoC is not always continuous. A jump of 2–5 points is
-        accepted, and its measured energy is split evenly across the missing
-        one-point steps. A jump larger than 5 points is ignored because it is
-        more likely to be a BMS recalibration or a missed reading; the raw
-        transition is still stored for later analysis.
+        The reported SoC is not always continuous. A jump of two or more
+        points is kept in the raw log but is not split into invented
+        intermediate one-point rows. The first transition after connection,
+        reconnection or a telemetry gap is excluded, as is the first
+        transition after a charge/discharge direction change. Intervals that
+        mix charge and discharge energy are discarded rather than netted.
     </p>
     {% if charge_soc_count == 0 and discharge_soc_count == 0 %}
         <div class="empty">
