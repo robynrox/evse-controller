@@ -330,6 +330,12 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
     #: readiness/safety overrides are immediate.
     DP_ACTION_DWELL_SECONDS = 60.0
 
+    #: Activation sentinel for an unconditional hybrid floor-plus-follow arc.
+    #: Negative means the discharge calculation always commands at least the
+    #: floor, even while solar is exporting, and follows positive house import
+    #: above it continuously without waiting for a control tick.
+    HYBRID_FLOOR_ALWAYS_DISCHARGE_ACTIVATION_W = -999999.0
+
     #: A BMS SoC report older than this is treated as stale for readiness
     #: discharge decisions.  The estimator keeps integrating measured power,
     #: but without a report it is not safe to keep exporting near the target.
@@ -1067,18 +1073,6 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         high = max(low, high)
         return low, high
 
-    def _hybrid_floor_is_fixed(self, floor: int) -> bool:
-        """True when the live house load is below the floor output.
-
-        An unconditional discharge-follow floor is a fixed discharge below
-        its own output and a load-follow above it.  Without a live power
-        snapshot, default to the load-follow form.
-        """
-        snapshot = self._read_power_snapshot()
-        if not snapshot:
-            return False
-        return snapshot["baseline_w"] < float(floor) * snapshot["voltage"]
-
     def _dp_action_control(self, action: Mapping[str, Any]):
         kind = str(action.get("kind") or "")
         if kind == "idle":
@@ -1127,15 +1121,6 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             high = int(round(float(action.get("current_max_a") or 0)))
             high = max(floor, high)
             if self._hybrid_discharge_mode == "aggressive":
-                fixed = self._hybrid_floor_is_fixed(floor)
-                self._last_dp_hybrid_fixed = fixed
-                if fixed:
-                    return (
-                        ControlState.DISCHARGE,
-                        floor,
-                        floor,
-                        f"DP: Discharge floor {floor}A",
-                    )
                 return (
                     ControlState.LOAD_FOLLOW_DISCHARGE,
                     floor,
@@ -1611,13 +1596,12 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 evseController.setDischargeCurrentBias(
                     self.AGGRESSIVE_DISCHARGE_BIAS_A
                 )
-                if getattr(self, "_last_dp_hybrid_fixed", False):
-                    evseController.setDischargeCurrentRange(floor, floor)
-                else:
-                    evseController.setDischargeCurrentRange(
-                        floor, self.MAX_DISCHARGE_CURRENT
-                    )
-                evseController.setDischargeActivationPower(0)
+                evseController.setDischargeCurrentRange(
+                    floor, self.MAX_DISCHARGE_CURRENT
+                )
+                evseController.setDischargeActivationPower(
+                    self.HYBRID_FLOOR_ALWAYS_DISCHARGE_ACTIVATION_W
+                )
                 return True
             gate = self._dp_follow_gate(action)
             if gate is None:

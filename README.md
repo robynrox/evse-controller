@@ -1458,10 +1458,12 @@ absorbed.
 currents selected by the baseline plan, plus neighbours and a small fallback
 set. The planner first plans normally, then re-plans with those floors. The
 floor always discharges and the current follows the house load above it with
-the +0.5A aggressive bias; there is no activation gate. The actuator uses a
-fixed discharge at the floor when the live house load is below the floor
-output, and load-follows above it. A floor at the discharge limit is pruned
-because it has no follow headroom.
+the +0.5A aggressive bias; there is no activation gate. The actuator stays in
+`LOAD_FOLLOW_DISCHARGE` with the floor as its minimum and the Wallbox maximum
+as its ceiling, using an always-on negative activation threshold so it keeps
+discharging at least the floor even during solar export and raises the current
+continuously as positive house import rises above the floor. A floor at the
+discharge limit is pruned because it has no follow headroom.
 
 A paired 732-case SoC-aware replay on production history found the
 unconditional variant clearly better than the old conditional gate: 283.5p net

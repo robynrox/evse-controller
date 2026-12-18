@@ -349,3 +349,52 @@ class TestComputeWallboxCurrent:
         
         # Should be discharging since power equals threshold
         assert result_above_threshold == 16
+
+
+class TestUnconditionalFloorDischarge:
+    """A negative activation threshold forces floor-plus-follow discharge."""
+
+    def test_export_and_low_import_stay_at_the_floor(self):
+        for home_power in (-5000, -1000, 0, 3000):
+            result = EvseController._compute_wallbox_current(
+                home_power=home_power,
+                discharge_current_min=14,
+                discharge_current_max=16,
+                minimum_discharge_activation_power=-999999,
+                discharge_current_bias=0.5,
+                charge_current_min=3,
+                charge_current_max=16,
+                minimum_charge_activation_power=0,
+                charge_current_bias=-0.5,
+                grid_voltage=240,
+            )
+            assert result == pytest.approx(-14.0)
+
+    def test_positive_house_import_escalates_continuously_above_floor(self):
+        midpoint = EvseController._compute_wallbox_current(
+            home_power=3600,  # 15 A at 240 V
+            discharge_current_min=14,
+            discharge_current_max=16,
+            minimum_discharge_activation_power=-999999,
+            discharge_current_bias=0.5,
+            charge_current_min=3,
+            charge_current_max=16,
+            minimum_charge_activation_power=0,
+            charge_current_bias=-0.5,
+            grid_voltage=240,
+        )
+        ceiling = EvseController._compute_wallbox_current(
+            home_power=4200,  # above the 16 A cap
+            discharge_current_min=14,
+            discharge_current_max=16,
+            minimum_discharge_activation_power=-999999,
+            discharge_current_bias=0.5,
+            charge_current_min=3,
+            charge_current_max=16,
+            minimum_charge_activation_power=0,
+            charge_current_bias=-0.5,
+            grid_voltage=240,
+        )
+
+        assert midpoint == pytest.approx(-15.5)
+        assert ceiling == pytest.approx(-16.0)

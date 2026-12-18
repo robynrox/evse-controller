@@ -347,7 +347,7 @@ class EvseController(PowerMonitorObserver):
             home_power (float): Current home power consumption in watts (positive = importing, negative = exporting)
             discharge_current_min (float): Minimum discharge current in amps
             discharge_current_max (float): Maximum discharge current in amps
-            minimum_discharge_activation_power (float): Minimum power threshold to activate discharge (positive value in watts)
+            minimum_discharge_activation_power (float): Minimum power threshold to activate discharge (positive value in watts). A negative value means unconditional discharge at the minimum floor, even while exporting.
             discharge_current_bias (float): Bias adjustment for discharge current (-1.0 to 1.0, where -0.5, 0, 0.5 represent the strategies)
             charge_current_min (float): Minimum charge current in amps
             charge_current_max (float): Maximum charge current in amps
@@ -362,6 +362,21 @@ class EvseController(PowerMonitorObserver):
         discharge_current_min = min(discharge_current_min, discharge_current_max)
         charge_current_min = min(charge_current_min, charge_current_max)
         
+        # A negative discharge activation threshold is an unconditional
+        # floor-plus-follow request (hybrid floor arcs): always discharge at
+        # least the minimum floor, even while solar is exporting.  Only
+        # positive house import raises the current above the floor, so solar
+        # activity cannot turn this into a charge command.
+        if minimum_discharge_activation_power < 0:
+            house_import = max(0.0, float(home_power))
+            base_current = house_import / grid_voltage
+            biased_current = base_current + discharge_current_bias
+            result = max(
+                discharge_current_min,
+                min(biased_current, discharge_current_max),
+            )
+            return -result
+
         # Determine if we need to discharge or charge based on home power
         if home_power > 0:  # Importing from grid - consider discharging
             # Determine if power exceeds discharge activation threshold
