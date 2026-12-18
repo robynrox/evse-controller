@@ -273,3 +273,16 @@ def test_planner_soc_step_resolution_is_an_advanced_select(app):
     assert "1001 states per slot" in body
     assert "201 states per slot" in body
     assert "101 states per slot" in body
+
+
+def test_vehicle_capacity_setting_is_replaced_by_vehicle_profile(app):
+    body = _render(app, "iog_agile")
+
+    assert 'id="ioctgo_battery_capacity_kwh"' not in body
+    assert 'name="tariffs.ioctgo[battery_capacity_kwh]"' not in body
+    assert 'id="vehicle-profile"' in body
+    assert 'name="vehicle[label]"' in body
+    assert 'name="vehicle[nominal_capacity_kwh]"' in body
+    assert 'name="confirm_vehicle_change"' in body
+    assert "/config/vehicle/change" in body
+    assert "75% of the normalised size" in body

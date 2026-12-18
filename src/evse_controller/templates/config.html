@@ -809,13 +809,6 @@
             buffer and bulk bands are the operational envelopes inside them;
             the absolute limits always win.
         </p>
-        <div class="form-group">
-            <label for="ioctgo_battery_capacity_kwh">Vehicle Battery Capacity (kWh):</label>
-            <input type="number" id="ioctgo_battery_capacity_kwh" name="tariffs.ioctgo[battery_capacity_kwh]"
-                   value="{{ config.tariffs.ioctgo.battery_capacity_kwh }}" min="10" max="200" step="0.1">
-            <small>Set to 30, 40 or 59 for Nissan's Leaf and e-NV200 vehicles.</small>
-        </div>
-
         <h3>Absolute limits</h3>
         <div class="form-group">
             <label for="min_discharge_percent">Absolute discharge floor — all discharge and export (%):</label>
@@ -1497,6 +1490,112 @@
 
     <button type="submit">Save Configuration</button>
 </form>
+
+    {% set vp = vehicle_profile if vehicle_profile is defined and vehicle_profile else {} %}
+    {% set vp_label = vp.get('label') or 'Vehicle 1' %}
+    {% set vp_nominal = vp.get('nominal_capacity_kwh', 59) %}
+    {% set vp_normalized = vp.get('normalized_capacity_kwh', 59) %}
+    {% set vp_effective = vp.get('effective_soc_capacity_kwh', 48.292) %}
+    {% set vp_status = vp.get('calibration_status', 'measured') %}
+    {% set pending = vehicle_pending_change if vehicle_pending_change is defined else none %}
+    {% set history = vehicle_history if vehicle_history is defined else [] %}
+    <div class="config-section" id="vehicle-profile">
+        <h2>Vehicle profile</h2>
+        <p>
+            Site data — load profile, solar/heat-pump forecasts, tariffs and
+            planner history — is kept across cars. Vehicle-specific capacity,
+            calibration, SoC estimate and stored-energy ledger belong to the
+            active vehicle profile. A change is an explicit, rare event.
+        </p>
+        <div class="notification">
+            Current vehicle: <strong>{{ vp_label }}</strong><br>
+            Nominal capacity: {{ '%.1f'|format(vp_nominal|float) }} kWh
+            (reference class {{ '%.1f'|format(vp_normalized|float) }} kWh) ·
+            effective dashboard-SoC capacity:
+            {{ '%.3f'|format(vp_effective|float) }} kWh ·
+            calibration: {{ vp_status }}
+        </div>
+        {% if pending %}
+        <div class="notification">
+            <strong>Pending vehicle change:</strong>
+            {{ pending.get('label') }} · nominal
+            {{ '%.1f'|format(pending.get('nominal_capacity_kwh', 0)|float) }} kWh
+            (reference
+            {{ '%.1f'|format(pending.get('normalized_capacity_kwh', 0)|float) }}
+            kWh) · provisional effective
+            {{ '%.2f'|format(pending.get('effective_soc_capacity_kwh', 0)|float) }}
+            kWh.<br>
+            Unplug the current car and plug in the new one. The change
+            completes when the new vehicle reconnect is confirmed. The old
+            ledger is archived; the SoC estimate, ledger and retained DP plan
+            are reset.
+        </div>
+        <form method="POST" action="/config/vehicle/cancel">
+            <button type="submit">Cancel pending vehicle change</button>
+        </form>
+        {% else %}
+        <form method="POST" action="/config/vehicle/change">
+            <div class="form-group">
+                <label for="vehicle_change_label">New vehicle label:</label>
+                <input type="text" id="vehicle_change_label"
+                       name="vehicle[label]" required maxlength="80"
+                       placeholder="e.g. 2022 Leaf replacement">
+            </div>
+            <div class="form-group">
+                <label for="vehicle_change_nominal">Nominal battery capacity (kWh):</label>
+                <input type="number" id="vehicle_change_nominal"
+                       name="vehicle[nominal_capacity_kwh]"
+                       required min="0.1" max="300" step="0.1">
+                <small>
+                    Enter the marketed pack size. Leaf/e-NV200 40 kWh maps to
+                    the 39 kWh reference class and 62/60 kWh maps to 59 kWh;
+                    30 kWh stays 30 kWh. Other sizes are accepted and scaled
+                    directly. The provisional effective dashboard capacity is
+                    75% of the normalised size: 30 → 22.5, 39/40 → 29.25,
+                    59/62 → 44.25 kWh.
+                </small>
+            </div>
+            <div class="form-group">
+                <label for="vehicle_change_notes">Notes (optional):</label>
+                <textarea id="vehicle_change_notes" name="vehicle[notes]"
+                          rows="2" maxlength="500"></textarea>
+            </div>
+            <div class="form-group">
+                <label class="checkbox-label">
+                    <input type="checkbox" id="vehicle_change_confirm"
+                           name="confirm_vehicle_change" value="yes" required>
+                    I understand this archives the current vehicle profile,
+                    resets the SoC estimate, stored-energy ledger and retained
+                    DP plan, and cancels any active one-off EV readiness target.
+                </label>
+            </div>
+            <button type="submit">Change vehicle</button>
+            <small>
+                {% if pending %}A change is already pending.{% endif %}
+                Guard: if the car is currently connected the change is armed
+                and applied only after the old car is unplugged and the new
+                car's reconnect is confirmed. If no car is connected it
+                applies immediately.
+            </small>
+        </form>
+        {% endif %}
+        {% if history|length > 1 %}
+        <div class="form-group">
+            <label>Vehicle history (newest first):</label>
+            <ul>
+                {% for item in history %}
+                <li>
+                    {{ item.get('label') or item.get('id') }}
+                    · nominal {{ '%.1f'|format(item.get('nominal_capacity_kwh', 0)|float) }} kWh
+                    · effective {{ '%.3f'|format(item.get('effective_soc_capacity_kwh', 0)|float) }} kWh
+                    {% if item.get('started_at') %}· started {{ item.get('started_at') }}{% endif %}
+                    {% if item.get('ended_at') %}· ended {{ item.get('ended_at') }}{% endif %}
+                </li>
+                {% endfor %}
+            </ul>
+        </div>
+        {% endif %}
+    </div>
 </div>
 <aside class="config-aside">
     <div class="setup-checklist" id="config-setup-checklist">

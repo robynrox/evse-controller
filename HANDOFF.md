@@ -591,6 +591,25 @@ completed fixes.
   heuristic's control decision.
   `ENABLE_SHADOW_PLANNER` turns it off globally; tests disable it and enable
   it per instance.
+- **Vehicle profiles and guarded vehicle change (branch
+  `feature/vehicle-profiles`).** `vehicle_profiles.py` stores a persistent
+  `state/vehicles.json` timeline. Existing history belongs to the `legacy`
+  profile (`Vehicle 1`, nominal 59 kWh, measured 48.292 kWh effective). The
+  configuration page has the only change control: a confirmed form with a
+  typed safety guard, labelled notes and nominal pack size. Leaf/e-NV200
+  nominal sizes map 30 -> 30, 39/40 -> 39 and 59/60/62 -> 59; other sizes are
+  accepted directly. New profiles start provisional at 75% of normalized
+  nominal (30 -> 22.5, 39/40 -> 29.25, 59/62 -> 44.25 kWh) and copy the
+  previous efficiency points with the new capacity for later recalibration.
+  The old `tariffs.ioctgo.battery_capacity_kwh` field was removed from the
+  web config; its value feeds the legacy profile. If connected, the change is
+  persisted as pending and completed when the new car's reconnect is
+  confirmed; if disconnected it applies immediately. Completion archives the
+  old profile/ledger snapshot, cancels any active one-off readiness target,
+  resets the SoC estimator/retained DP/policy caches/ledger/savings and saves
+  a fresh state file. Site data is untouched. The active Agile tariff loads
+  its effective capacity and efficiency model from the current profile.
+- Passive battery telemetry (`battery_telemetry.py`) records settled power
 - Passive battery telemetry (`battery_telemetry.py`) records settled power
   segments and SoC-step transitions. The one-point energy table uses only
   directly observed adjacent SoC transitions: multi-point jumps stay in the

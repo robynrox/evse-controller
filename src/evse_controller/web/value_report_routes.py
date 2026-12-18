@@ -116,9 +116,14 @@ class DayValue:
 def _capacity(value: Optional[float]) -> float:
     if value is not None:
         return float(value)
-    from evse_controller.utils.config import config
+    from evse_controller.vehicle_profiles import vehicle_profiles
 
-    return float(config.IOCTGO_BATTERY_CAPACITY_KWH)
+    profile = vehicle_profiles.current_profile()
+    return float(
+        profile.get("normalized_capacity_kwh")
+        or profile.get("nominal_capacity_kwh")
+        or 59.0
+    )
 
 
 def _soc_range(slots: list[dict]) -> tuple[Optional[float], Optional[float], Optional[float]]:

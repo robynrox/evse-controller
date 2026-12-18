@@ -259,7 +259,6 @@ Python 3.12 and Poetry are only needed for the development/source path.
     tariffs:
       preset: "iog_agile"              # selects the tariff controller and prices
       ioctgo:
-        battery_capacity_kwh: 59.0     # Vehicle battery capacity in kWh
         buffer_floor_soc: 30           # Routine lower envelope
         buffer_ceiling_soc: 92         # Routine upper envelope
         bulk_floor_soc: 35             # Planned bulk/priority export lower envelope
@@ -595,10 +594,43 @@ where available, otherwise archive/reanalysis. The historical forecast
 archive is not a fixed lead time; use the Previous Runs API for a strict
 day-ahead comparison.
 
+#### Vehicle profile and change vehicle
+
+Nominal and effective battery capacity now belong to the active **vehicle
+profile**, not to the tariff configuration. The old
+`tariffs.ioctgo.battery_capacity_kwh` setting is still read when migrating a
+legacy installation but is no longer shown in the web configuration.
+
+The controller starts with one legacy profile covering existing history and
+the measured Leaf calibration (48.292 kWh effective dashboard capacity for
+the 59 kWh reference pack). On the configuration page, under **Vehicle
+profile**, an explicit guarded **Change vehicle** form asks for a label,
+nominal pack size and optional notes, and requires confirmation of the reset.
+A vehicle change archives the old profile and its stored-energy ledger,
+cancels any active one-off EV readiness target, resets the SoC estimate,
+stored-energy ledger, retained DP plan and policy caches, and saves a fresh
+provisional profile. Site data — load profile, solar/heat-pump forecasts,
+weather, tariffs, supplier sessions, recurring readiness schedules, daily
+reports and planner history — is kept.
+
+Capacity normalisation maps the Leaf/e-NV200 marketing sizes to the reference
+classes used for scaling: 30 kWh stays 30, 39/40 kWh maps to 39, and 59/60/62
+kWh maps to 59. Other entered sizes are accepted and scaled directly. A new
+vehicle starts with a conservative provisional effective dashboard capacity
+of **75% of the normalised nominal size** (for example 30 → 22.5 kWh,
+39/40 → 29.25 kWh, 59/62 → 44.25 kWh) until live telemetry refines it. The
+legacy profile retains the measured 48.292 kWh calibration.
+
+If the EV is connected when the form is submitted, the change is **armed**
+and persisted; it completes when the old car is unplugged and the new car's
+reconnect is confirmed. If the EV is already disconnected it applies
+immediately. A pending change can be cancelled from the same section.
+Per-vehicle report filtering is a later addition; the stored profile timeline
+records start/end timestamps and archived ledger snapshots for that work.
+
 #### Smart Octopus Go Tariff Section
 The `tariffs.ioctgo` section contains parameters shared by the Intelligent and standard Octopus Go controllers. They can be edited directly in `config.yaml` or from the web interface.
 
-- `battery_capacity_kwh`: Vehicle battery capacity in kWh (typically 30, 40 or 59 for Nissan's Leaf and e-NV200 vehicles)
 - `buffer_floor_soc` / `buffer_ceiling_soc`: routine operational envelope (defaults 30–92). Ordinary house coverage, solar and off-peak charging stay inside it
 - `bulk_floor_soc` / `bulk_ceiling_soc`: narrower envelope for planned bulk/priority operations (defaults 35–87)
 - The effective order is `min_discharge_percent <= buffer_floor <= bulk_floor < bulk_ceiling <= buffer_ceiling <= max_charge_percent`. Old `hard_floor_soc`, `absolute_min_soc_percent`, `conservative_soc_lower_limit`, `aggressive_soc_lower_limit`, `min_agile_discharge_soc` and `house_load_margin_percent` values are read as migration fallbacks; `hard_floor_soc` is dropped on the next save
@@ -1922,7 +1954,7 @@ days. It shows measured battery throughput and health rather than a second
 ledger:
 
 - equivalent full cycles, defined as
-  `(DC in + DC out) / (2 × configured battery capacity)`;
+  `(DC in + DC out) / (2 × current vehicle reference capacity)`;
 - measured charge efficiency (`DC in ÷ AC charged`), discharge efficiency
   (`AC discharged ÷ DC out`) and their round trip;
 - daily SoC range and end-of-day SoC;
