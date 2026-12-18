@@ -1231,6 +1231,9 @@ class TestExplicitSocFloors:
         assert config.PLANNER_SOC_STEP_PERCENT == 1.0
 
         config.PLANNER_SOC_STEP_PERCENT = 0.1
+        assert config.PLANNER_SOC_STEP_PERCENT == 0.1
+
+        config.PLANNER_SOC_STEP_PERCENT = 0.3
         assert config.PLANNER_SOC_STEP_PERCENT == 0.5
 
         config.PLANNER_SOC_STEP_PERCENT = 0.5

@@ -267,7 +267,9 @@ def test_planner_soc_step_resolution_is_an_advanced_select(app):
     assert "Advanced: DP SoC grid resolution" in body
     assert 'id="planner_soc_step_percent"' in body
     assert 'name="planner[soc_step_percent]"' in body
+    assert 'value="0.1"' in body
     assert 'value="0.5"' in body
     assert 'value="1"' in body
+    assert "1001 states per slot" in body
     assert "201 states per slot" in body
     assert "101 states per slot" in body

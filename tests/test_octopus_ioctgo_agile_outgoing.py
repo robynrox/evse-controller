@@ -5992,8 +5992,9 @@ class TestShadowPlannerAndEstimator:
         assert decisions[0]["mode"]
         assert decisions[0]["control_state"]
 
-    def test_shadow_plan_records_configured_one_percent_soc_grid(
-        self, tmp_path, monkeypatch
+    @pytest.mark.parametrize("soc_step", [0.1, 1.0])
+    def test_shadow_plan_records_configured_soc_grid(
+        self, tmp_path, monkeypatch, soc_step
     ):
         tariff = _build_tariff()
         tariff._shadow_enabled = True
@@ -6007,15 +6008,15 @@ class TestShadowPlannerAndEstimator:
         tariff._load_profile.set_directory(profile_dir)
         TestDecisionSnapshot._set_time(tariff, 12, 0)
         monkeypatch.setattr(
-            config, "PLANNER_SOC_STEP_PERCENT", 1.0
+            config, "PLANNER_SOC_STEP_PERCENT", soc_step
         )
 
         tariff.get_control_state(create_test_state(60), 12 * 60)
 
         runs = tariff._history.runs_for_day(today)
         assert runs
-        assert runs[0]["planner"]["soc_step_percent"] == 1.0
-        assert tariff._make_shadow_planner().soc_step_percent == 1.0
+        assert runs[0]["planner"]["soc_step_percent"] == soc_step
+        assert tariff._make_shadow_planner().soc_step_percent == soc_step
 
     def test_shadow_plan_records_hybrid_floors_when_enabled(self, tmp_path):
         tariff = _build_tariff()
