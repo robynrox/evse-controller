@@ -37,7 +37,6 @@ This directory contains standalone utility scripts for the EVSE controller proje
   ```
   See `reports/efficiency/README.md` for the outputs and interpretation.
 
-
 ### Planner History Archive
 - **File**: `archive_planner_history.py`
 - **Purpose**: Compresses completed planner-history JSONL files through the day
@@ -50,6 +49,20 @@ This directory contains standalone utility scripts for the EVSE controller proje
   PYTHONPATH=src python3 -m evse_controller.tools.archive_planner_history \
       --directory data/state/planner_history --through 2026-12-16
   ```
+
+### Vehicle Model Fitter / Validator
+- **File**: `fit_vehicle_model.py` (helpers in `vehicle_model_fit.py`)
+- **Purpose**: Fits smooth per-vehicle capacity/efficiency/power curves and a
+  lumped active load from battery telemetry, updates a candidate model through
+  the adaptive low-pass filter, and compares it out-of-sample with the active
+  model before promotion.
+- **Usage**:
+  ```bash
+  PYTHONPATH=src python3 -m evse_controller.tools.fit_vehicle_model \
+      --fresh --telemetry-dir data/state/battery_telemetry --json
+  ```
+  Add `--write` to persist `state/vehicle_models/<vehicle_id>.json`.
+  This is observational; it does not change planner control yet.
 
 ## Running the Tools
 

@@ -681,6 +681,48 @@ immediately. A pending change can be cancelled from the same section.
 The stored profile timeline records start/end timestamps and archived ledger
 snapshots for per-vehicle reporting and calibration.
 
+##### Smooth vehicle-model fitting and validation (observational)
+
+The per-vehicle fitter reads clean local battery telemetry and fits:
+
+- a smooth piecewise-linear spline curve `C(s)` of stored Wh per 1% dashboard
+  SoC (knots every 10% SoC, regularised toward the previous curve);
+- smooth monotonic charge/discharge efficiency and AC-power curves over
+  current (`3, 4, 6, 8, 10, 12, 16, 24, 32 A` knots);
+- a lumped vehicle auxiliary/thermal load `P_aux` fitted jointly from charge
+  and discharge transition energy, so capacity is not biased by session
+  duration.
+
+Only directly observed adjacent clean SoC transitions (no `skip_reason`) and
+settled power segments are used. Daily observations are fitted robustly
+(Huber reweighting) with a data-presence guard and bounded daily changes.
+The **candidate** model is updated by the adaptive low-pass filter
+`alpha_n = max(alpha_floor, 1 / (n + prior_updates))` (defaults `0.05` and
+`4`, so early updates move faster and settle at 5% new data per day).
+
+The **active** model used as the reference stays unchanged until the candidate
+is shown to predict held-out data better. Each day, before updating the
+candidate, both models are scored on that day's clean observations using
+energy-weighted transition prediction error, efficiency error and AC-power
+error. Promotion requires a 7-day rolling window with enough observations,
+a combined loss at least 5% lower, and no component materially worse
+(tolerance 1.05× plus 0.01 absolute). Promotions retain up to three previous
+active revisions for rollback. The current planner/SoC estimator still uses
+the profile's capacity and efficiency snapshot; it is not switched to the
+fitted smooth model until the fitter and validation have been evaluated on
+production telemetry.
+
+Run the offline fitter/validator against a data copy with:
+
+```bash
+PYTHONPATH=src python3 -m evse_controller.tools.fit_vehicle_model \
+    --fresh --telemetry-dir data/state/battery_telemetry --json
+```
+
+Add `--write` to persist the active/candidate state under
+`data/state/vehicle_models/<vehicle_id>.json`; `--start`, `--end`,
+`--alpha-floor` and `--prior-updates` are also available.
+
 #### Smart Octopus Go Tariff Section
 The `tariffs.ioctgo` section contains parameters shared by the Intelligent and standard Octopus Go controllers. They can be edited directly in `config.yaml` or from the web interface.
 

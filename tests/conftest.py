@@ -183,6 +183,22 @@ def isolated_vehicle_profiles(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def isolated_vehicle_models(tmp_path, monkeypatch):
+    """Keep fitted per-vehicle model files out of the live data directory."""
+    from evse_controller.vehicle_model_fit import VehicleModelStore
+
+    def temp_directory(self):
+        if self._dir_override is not None:
+            return self._dir_override
+        return tmp_path / "vehicle_models"
+
+    monkeypatch.setattr(
+        VehicleModelStore, "directory", property(temp_directory)
+    )
+    yield
+
+
+@pytest.fixture(autouse=True)
 def isolated_daily_report(tmp_path):
     """Keep the per-day energy log out of the live data directory.
 
