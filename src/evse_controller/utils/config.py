@@ -196,6 +196,12 @@ class Config:
         return get_data_dir() / "state" / "vehicles.json"
 
     @property
+    def VEHICLE_MODELS_DIR(self):
+        """Per-vehicle active/candidate fitted energy models."""
+        self._ensure_initialized()
+        return get_data_dir() / "state" / "vehicle_models"
+
+    @property
     def BACKTEST_JOBS_DIR(self):
         """Directory holding re-solver jobs and their A/B results."""
         self._ensure_initialized()

@@ -609,7 +609,24 @@ completed fixes.
   resets the SoC estimator/retained DP/policy caches/ledger/savings and saves
   a fresh state file. Site data is untouched. The active Agile tariff loads
   its effective capacity and efficiency model from the current profile.
-- Passive battery telemetry (`battery_telemetry.py`) records settled power
+- **Smooth vehicle-model fitting and validation (branch
+  `feature/vehicle-model-fit`, observational).** `vehicle_model_fit.py` fits a
+  smooth 10%-knot capacity curve (Wh per 1% SoC), monotonic efficiency and
+  AC-power curves over current (3,4,6,8,10,12,16,24,32 A knots), and a lumped
+  active/thermal load `P_aux` jointly from clean adjacent transitions and
+  settled segments. Robust Huber regression, data-presence guards and bounded
+  daily changes protect against outliers. A candidate model updates daily by
+  `alpha_n = max(0.05, 1/(n+4))`; the active model stays fixed until a rolling
+  7-day out-of-sample comparison (energy-weighted transition AC prediction,
+  efficiency and AC-power loss; requires >=3 scored days, >=4 transitions,
+  >=2 segments, combined loss >=5% better and components within 1.05x+0.01)
+  promotes it. Last 3 active revisions are retained. `tools/fit_vehicle_model.py`
+  runs the offline fitter/validator; `state/vehicle_models/<vehicle_id>.json`
+  stores active/candidate state. On the copied 15-day production telemetry:
+  541 transitions, 1549 segments; candidate combined 0.1209 vs active 0.1245
+  (2.9% better, below 5% margin; efficiency improved 0.059 -> 0.038 but power
+  degraded 0.021 -> 0.035), so no promotion. Planner/SoC estimator are not
+  switched to the fitted curve model yet.
 - Passive battery telemetry (`battery_telemetry.py`) records settled power
   segments and SoC-step transitions. The one-point energy table uses only
   directly observed adjacent SoC transitions: multi-point jumps stay in the
