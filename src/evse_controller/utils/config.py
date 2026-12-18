@@ -1407,26 +1407,26 @@ class Config:
     )
 
     #: SoC grid resolution for the DP planner in percentage points.  Offered
-    #: values are 0.1% (1001 states), 0.5% (201 states, default) and 1%
+    #: values are 0.1% (1001 states, default), 0.5% (201 states) and 1%
     #: (101 states).
     @staticmethod
     def _soc_step_percent_value(value: Any = None) -> float:
         try:
             number = float(value)
         except (TypeError, ValueError):
-            return 0.5
+            return 0.1
         if abs(number - 1.0) < 1e-9:
             return 1.0
         if abs(number - 0.5) < 1e-9:
             return 0.5
         if abs(number - 0.1) < 1e-9:
             return 0.1
-        return 0.5
+        return 0.1
 
     PLANNER_SOC_STEP_PERCENT = property(
         lambda self: self._soc_step_percent_value(
             self._get_config_value(
-                "planner", "soc_step_percent", 0.5
+                "planner", "soc_step_percent", 0.1
             )
         ),
         lambda self, value: self._set_config_value(

@@ -1311,23 +1311,23 @@
                         name="planner[soc_step_percent]">
                     <option value="0.1"
                             {% if config.planner.soc_step_percent == 0.1 %}selected{% endif %}>
-                        0.1% — 1001 states per slot (finest, slower)
+                        0.1% — 1001 states per slot (default, finest)
                     </option>
                     <option value="0.5"
                             {% if config.planner.soc_step_percent == 0.5 %}selected{% endif %}>
-                        0.5% — 201 states per slot (default)
+                        0.5% — 201 states per slot (faster)
                     </option>
                     <option value="1"
                             {% if config.planner.soc_step_percent == 1.0 %}selected{% endif %}>
-                        1% — 101 states per slot (faster)
+                        1% — 101 states per slot (fastest)
                     </option>
                 </select>
                 <small>
-                    Coarser grids solve faster; the default 0.5% keeps the
-                    integer-current transitions better resolved, while 0.1%
-                    gives the finest transitions at a higher solve cost. The
-                    policy report displays 1% / 0.5% resolutions. The planner
-                    takes the new resolution at its next solve.
+                    The default 0.1% keeps the integer-current transitions
+                    best resolved; 0.5% and 1% solve faster but can round
+                    different currents onto the same SoC step. The policy
+                    report displays 1% / 0.5% resolutions. The planner takes
+                    the new resolution at its next solve.
                 </small>
             </div>
         </details>

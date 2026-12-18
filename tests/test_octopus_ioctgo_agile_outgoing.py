@@ -5972,7 +5972,7 @@ class TestShadowPlannerAndEstimator:
         assert run["inputs"][0]["slot"] == 24
         assert run["inputs"][-1]["slot"] == 47
         assert run["planner"]["capacity_kwh"] > 0
-        assert run["planner"]["soc_step_percent"] == 0.5
+        assert run["planner"]["soc_step_percent"] == 0.1
         assert run["planner"]["load_fallback_kw"] == pytest.approx(0.72)
         assert run["planner"]["load_prior"] == "uniform_0_400"
         assert run["planner"]["target_soc_percent"] is None
@@ -5992,7 +5992,7 @@ class TestShadowPlannerAndEstimator:
         assert decisions[0]["mode"]
         assert decisions[0]["control_state"]
 
-    @pytest.mark.parametrize("soc_step", [0.1, 1.0])
+    @pytest.mark.parametrize("soc_step", [0.5, 1.0])
     def test_shadow_plan_records_configured_soc_grid(
         self, tmp_path, monkeypatch, soc_step
     ):
