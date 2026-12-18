@@ -814,9 +814,12 @@ completed fixes.
   plan (normal plan, then a re-plan with the selected fixed currents plus
   neighbours and a 5/8/11/14A fallback). The aggressive variant is now
   **unconditional**: the floor always discharges and the current follows above
-  it with the +0.5A bias, with no activation gate. The actuator uses a fixed
-  discharge at the floor when the live house load is below the floor output
-  and load-follows above it. Default off means existing control is unchanged.
+  it with the +0.5A bias, with no activation gate. The actuator stays in
+  `LOAD_FOLLOW_DISCHARGE` with minimum floor and maximum Wallbox current,
+  using a negative always-on discharge activation threshold so the floor
+  keeps discharging even during solar export and the current rises
+  continuously with positive house import above the floor. Default off means
+  existing control is unchanged.
   A hybrid floor at the slot's discharge limit is pruned: there is no follow
   headroom, so it is identical to the fixed discharge arc. This is enforced
   both when recording hybrid entries and when building action templates, so
