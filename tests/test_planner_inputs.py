@@ -213,6 +213,44 @@ def test_profile_samples_are_passed_through():
     )
 
 
+def test_all_profile_samples_are_passed_through():
+    samples = tuple(
+        (100.0 + 25.0 * index, (index + 1) / 465.0)
+        for index in range(30)
+    )
+    loads = [
+        SlotLoad(
+            median_w=462.5,
+            p90_w=800.0,
+            days=14,
+            coverage_s=1800,
+            samples=samples,
+        )
+    ] + [
+        SlotLoad(median_w=None, p90_w=None, days=0, coverage_s=0)
+        for _ in range(47)
+    ]
+    result = build_planner_input(
+        FakeSource(import_p=20.0, export_p=10.0),
+        FakeProfile(loads),
+        DAY,
+        current_slot=0,
+        current_soc=50,
+        target_soc=50,
+        max_charge_current_a=16,
+        max_discharge_current_a=16,
+    )
+
+    first = result.slots[0]
+    assert len(first.load_samples) == 30
+    assert [kw for kw, _ in first.load_samples] == pytest.approx(
+        [watts / 1000.0 for watts, _ in samples]
+    )
+    assert [weight for _, weight in first.load_samples] == pytest.approx(
+        [weight for _, weight in samples]
+    )
+
+
 def test_free_import_overlays_the_price_but_keeps_the_session():
     result = build_planner_input(
         FakeSource(

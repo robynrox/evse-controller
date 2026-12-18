@@ -820,6 +820,16 @@ completed fixes.
   arc is feasible, direction arcs at the cap/floor, and fixed currents that
   round to the same SoC step. The filtered list is cached per SoC band; the
   plan and policy costs are unchanged against the unpruned filter.
+- **Whole sparse load histograms (branch `feature/dp-histogram-input`).**
+  Every non-empty bin in the merged profile becomes one time-weighted sample
+  at its bin centre; the former 24-group condensation cap is removed, so the
+  observed shape and tails reach the expected-cost arcs unchanged.
+  `SOLVER_VERSION` is `dp-2026.12.18a` (bumped from `dp-2026.12.17b`), which
+  forces one fresh plan on deployment.  The current 28-day production
+  profiles have 52–215 bins per slot (average about 105) versus at most 24
+  groups before, so persisted `load_samples` in run JSONL grow roughly in
+  proportion (earlier estimate 4–6×) and solve time may rise slightly.  Tests
+  cover the ungrouped profile output and pass-through into the planner input.
 - **Experimental hybrid discharge arcs.** `PlannerSlot.follow_hybrid_floors`
   holds `(floor current, conservative gate, aggressive gate)` entries and adds
   floor-plus-follow arcs alongside the normal fixed and pure-follow arcs. The
@@ -919,8 +929,9 @@ completed fixes.
   implemented and should be backtested before becoming a default.
 - Fixed actions are scored by expected grid cost over the per-slot load
   histogram (`load_samples`), not just the median. The sparse histograms are
-  passed through the input builder; slots with many bins are condensed into at
-  most 24 time-balanced groups.
+  passed through the input builder unchanged: every non-empty bin becomes one
+  time-weighted sample at its bin centre, with no grouping cap, so the
+  observed shape and tails reach the planner.
 - The DP now adds follow arcs when the heuristic's follow gates are present:
   `follow_house_conservative`, `follow_house_aggressive`, `follow_solar` and
   two bidirectional variants. A bidirectional arc charges on negative load

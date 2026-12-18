@@ -11,6 +11,11 @@ done at this time of day over the last few weeks, not what it will do
 tomorrow.  It uses measured days only.  Missing days are not synthesised as
 zero or as a base-load prior: a short window simply means a less confident
 forecast, and the report exposes the number of measured days.
+
+The sparse per-slot histograms are kept whole for the DP: every non-empty
+bin becomes one time-weighted sample at its bin centre (25 W by default).
+They are not further grouped into a fixed number of buckets, so the observed
+shape and tails survive into expected-cost planning.
 """
 
 from __future__ import annotations
@@ -42,8 +47,8 @@ class SlotLoad:
     coverage_s: float
     p10_w: Optional[float] = None
     mean_w: Optional[float] = None
-    #: Sparse time-weighted samples as ``(watts, weight)``.  Condensed into a
-    #: small number of adjacent-bin groups when a slot contains many bins.
+    #: Sparse time-weighted samples as ``(watts, weight)``.  Every non-empty
+    #: stored bin is kept as one sample at its bin centre.
     samples: tuple[tuple[float, float], ...] = ()
     #: Retained for compatibility with older report payloads.  New profiles
     #: use measured days only, so this is always 0.
@@ -213,10 +218,12 @@ class LoadProfile:
     ) -> tuple[tuple[float, float], ...]:
         """Time-weighted load samples for expected-cost planning.
 
-        The histograms are already a time distribution.  Keeping the bins as
-        samples preserves their relative weights exactly; a slot with more
-        than 24 bins is grouped into adjacent time-balanced buckets so the
-        history and the planner stay compact.
+        The histograms are already a time distribution.  Every non-empty bin
+        is kept as one sample at its bin centre, weighted by its share of the
+        merged slot's time.  No further grouping is applied: keeping the whole
+        sparse histogram preserves the observed shape and tails exactly at
+        the stored bin resolution (the bin centre remains the 25 W-bin
+        approximation).
         """
         items = [
             (index, seconds)
@@ -226,35 +233,10 @@ class LoadProfile:
         total = sum(seconds for _, seconds in items)
         if total <= 0:
             return ()
-
-        max_samples = 24
-        if len(items) <= max_samples:
-            return tuple(
-                ((index + 0.5) * self.bin_width_w, seconds / total)
-                for index, seconds in items
-            )
-
-        target = total / max_samples
-        samples: list[tuple[float, float]] = []
-        group_seconds = 0.0
-        group_weighted_w = 0.0
-        for index, seconds in items:
-            group_seconds += seconds
-            group_weighted_w += (index + 0.5) * self.bin_width_w * seconds
-            if (
-                group_seconds >= target
-                and len(samples) < max_samples - 1
-            ):
-                samples.append(
-                    (group_weighted_w / group_seconds, group_seconds / total)
-                )
-                group_seconds = 0.0
-                group_weighted_w = 0.0
-        if group_seconds > 0:
-            samples.append(
-                (group_weighted_w / group_seconds, group_seconds / total)
-            )
-        return tuple(samples)
+        return tuple(
+            ((index + 0.5) * self.bin_width_w, seconds / total)
+            for index, seconds in items
+        )
 
     def _mean(self, bins: dict[int, float]) -> float:
         total = sum(value for value in bins.values() if value > 0)
