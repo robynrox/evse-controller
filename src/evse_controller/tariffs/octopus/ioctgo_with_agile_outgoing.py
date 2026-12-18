@@ -46,6 +46,10 @@ from evse_controller.solar_position import solar_position
 from evse_controller.tariffs.source import TariffSourceAdapter
 from evse_controller.utils.logging_config import debug, info, warning, error
 from evse_controller.weather import weather_refresher
+from evse_controller.vehicle_profiles import (
+    model_for_profile,
+    vehicle_profiles,
+)
 import threading
 import queue
 import math
@@ -523,10 +527,19 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         # replace the attribute with an isolated store.
         self.session_store = session_store
         
-        # Measured, current-dependent AC <-> pack model.  See
-        # reports/efficiency/REVIEW.md and battery_efficiency.py.
-        self.EFFICIENCY_MODEL = BatteryEfficiencyModel()
-        self.SOC_CAPACITY_KWH = DASHBOARD_SOC_CAPACITY_KWH
+        # Measured, current-dependent AC <-> pack model and effective
+        # dashboard capacity come from the active vehicle profile.  See
+        # reports/efficiency/REVIEW.md, battery_efficiency.py and
+        # vehicle_profiles.py.  Legacy installations use the measured 48.292
+        # kWh Leaf calibration until an explicit vehicle change.
+        profile = vehicle_profiles.current_profile()
+        self.VEHICLE_ID = str(profile.get("id") or "legacy")
+        self.VEHICLE_PROFILE = dict(profile)
+        self.EFFICIENCY_MODEL = model_for_profile(profile)
+        self.SOC_CAPACITY_KWH = float(
+            profile.get("effective_soc_capacity_kwh")
+            or DASHBOARD_SOC_CAPACITY_KWH
+        )
 
         # Minimum profit margin, p/kWh delivered.  The old blanket 0.50
         # constant carried an implicit wear margin; the measured model is pure
@@ -621,7 +634,14 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self.tariff_code = self.AGILE_TARIFF_CODES.get(self.region, 'AGILE-OUTGOING-19-05-13')
         
         # === IOCTGO CONFIGURABLE PARAMETERS ===
-        self.BATTERY_CAPACITY_KWH = battery_capacity_kwh if battery_capacity_kwh is not None else config.IOCTGO_BATTERY_CAPACITY_KWH
+        self.BATTERY_CAPACITY_KWH = (
+            battery_capacity_kwh
+            if battery_capacity_kwh is not None
+            else float(
+                profile.get("normalized_capacity_kwh")
+                or config.IOCTGO_BATTERY_CAPACITY_KWH
+            )
+        )
         self.ENABLE_BULK_DISCHARGE = enable_bulk_discharge if enable_bulk_discharge is not None else config.IOCTGO_ENABLE_BULK_DISCHARGE
         
         bulk_discharge_start_time = bulk_discharge_start_time if bulk_discharge_start_time is not None else config.IOCTGO_BULK_DISCHARGE_START_TIME
@@ -938,14 +958,12 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         info(f"IOCTGO_AGILEOUT: Learning mode set to {value}")
         return value
 
-    def note_vehicle_departed(self) -> None:
-        """Forget the pack estimate when the car leaves the charger.
+    def vehicle_state_snapshot(self) -> dict:
+        """Snapshot persisted ledger/savings state before a vehicle change."""
+        return self._persisted_state()
 
-        The car may be driven for many miles while unplugged, so the
-        pre-departure Kalman estimate is not a valid starting SoC when it
-        returns.  Clear it and force the next plan from the measured reconnect
-        report.
-        """
+    def _clear_vehicle_runtime_state(self) -> bool:
+        """Forget the SoC estimate and retained DP state, returning if any."""
         had_estimate = self._soc_estimator is not None
         self._shadow_force_replan = True
         self._last_shadow_slot = -1
@@ -966,6 +984,65 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._last_component_shadow_run = None
         self._live_policy_cells = None
         self._component_live_policy_cells = None
+        self._last_plan_policy_cells = None
+        self._plan_policy_seconds = 0.0
+        return had_estimate
+
+    def _reset_vehicle_ledger_state(self) -> None:
+        """Start a fresh stored-energy ledger for a different vehicle."""
+        self._bank_dc_kwh = 0.0
+        self._bank_cost_gbp = 0.0
+        self._bank_seeded = False
+        self._ledger_direction = 0
+        self._ledger_settle_until = None
+        self._savings_day = None
+        self._saved_today_gbp = 0.0
+        self._saved_by_slot_gbp = [0.0] * 48
+        self._savings_last_time = None
+        self._savings_last_baseline_w = 0.0
+        self._savings_last_evse_w = 0.0
+        self._savings_rate_history.clear()
+        self._savings_rate_gbp_per_hour = 0.0
+        self._exported_slots = []
+        self._planned_export_slots = []
+        self._planned_import_slots = []
+        self._planned_slot_actions = {}
+        self._aggressive_slot_gates = {}
+        self._plan_cache = []
+        self._projected_soc_at_2330 = None
+
+    def apply_vehicle_profile(self, profile: Mapping[str, Any]) -> None:
+        """Switch live vehicle capacity/model and reset vehicle-only state."""
+        self.VEHICLE_PROFILE = dict(profile)
+        self.VEHICLE_ID = str(profile.get("id") or "legacy")
+        self.BATTERY_CAPACITY_KWH = float(
+            profile.get("normalized_capacity_kwh")
+            or config.IOCTGO_BATTERY_CAPACITY_KWH
+        )
+        self.SOC_CAPACITY_KWH = float(
+            profile.get("effective_soc_capacity_kwh")
+            or DASHBOARD_SOC_CAPACITY_KWH
+        )
+        self.EFFICIENCY_MODEL = model_for_profile(self.VEHICLE_PROFILE)
+        self._clear_vehicle_runtime_state()
+        self._reset_vehicle_ledger_state()
+        self.save_state()
+        info(
+            "IOCTGO_AGILEOUT: Applied vehicle profile "
+            f"{self.VEHICLE_ID} ({profile.get('label', 'Vehicle')}), "
+            f"nominal {self.BATTERY_CAPACITY_KWH:.1f} kWh, "
+            f"effective {self.SOC_CAPACITY_KWH:.3f} kWh"
+        )
+
+    def note_vehicle_departed(self) -> None:
+        """Forget the pack estimate when the car leaves the charger.
+
+        The car may be driven for many miles while unplugged, so the
+        pre-departure Kalman estimate is not a valid starting SoC when it
+        returns.  Clear it and force the next plan from the measured reconnect
+        report.
+        """
+        had_estimate = self._clear_vehicle_runtime_state()
         if had_estimate:
             info("IOCTGO_AGILEOUT: EV departed; cleared the SoC estimate")
 

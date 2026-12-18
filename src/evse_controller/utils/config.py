@@ -190,6 +190,12 @@ class Config:
         return get_data_dir() / "state" / "planner_history"
 
     @property
+    def VEHICLE_PROFILES_FILE(self):
+        """Vehicle epochs, calibration settings and archived ledger totals."""
+        self._ensure_initialized()
+        return get_data_dir() / "state" / "vehicles.json"
+
+    @property
     def BACKTEST_JOBS_DIR(self):
         """Directory holding re-solver jobs and their A/B results."""
         self._ensure_initialized()

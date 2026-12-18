@@ -167,6 +167,22 @@ def isolated_planner_history(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def isolated_vehicle_profiles(tmp_path, monkeypatch):
+    """Keep the vehicle timeline out of the live data directory."""
+    from evse_controller.vehicle_profiles import VehicleProfileStore
+
+    def temp_path(self):
+        if self._path_override is not None:
+            return self._path_override
+        return tmp_path / "vehicles.json"
+
+    monkeypatch.setattr(
+        VehicleProfileStore, "path", property(temp_path)
+    )
+    yield
+
+
+@pytest.fixture(autouse=True)
 def isolated_daily_report(tmp_path):
     """Keep the per-day energy log out of the live data directory.
 

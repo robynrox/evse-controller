@@ -30,6 +30,7 @@ from evse_controller.smart_evse_controller import (
     idle_ocpp_status,
     idle_ocpp_active,
     cancel_idle_ocpp as cancel_idle_ocpp_handoff,
+    complete_pending_vehicle_change,
     control_loop_health,
     tariffManager
 )
@@ -104,6 +105,7 @@ from evse_controller.energy_sessions import (
 from evse_controller.ev_readiness import ev_readiness_store
 from evse_controller.price_tiers import PRESETS
 from evse_controller.planner.version import SOLVER_VERSION
+from evse_controller.vehicle_profiles import vehicle_profiles
 from evse_controller.build_info import current_build_info
 from evse_controller.tariffs.octopus.battery_efficiency import (
     DASHBOARD_SOC_CAPACITY_KWH,
@@ -979,12 +981,6 @@ def config_page():
                     )
                 config.SIMULATOR_SPEED = speed
 
-            # Update Intelligent Octopus Go tariff parameters
-            config.IOCTGO_BATTERY_CAPACITY_KWH = _form_float(
-                request.form.get('tariffs.ioctgo[battery_capacity_kwh]'),
-                config.IOCTGO_BATTERY_CAPACITY_KWH,
-            )
-
             # Update Octopus Agile Outgoing settings
             max_export_power = request.form.get('tariffs.ioctgo[max_export_power_kw]')
             if max_export_power is not None:
@@ -1541,11 +1537,87 @@ def config_page():
                                live_model_job=live_model_fit.latest_job(),
                                default_discovery_networks=", ".join(
                                    default_scan_networks()
-                               ))
+                               ),
+                               vehicle_profile=vehicle_profiles.current_profile(),
+                               vehicle_pending_change=vehicle_profiles.pending_change(),
+                               vehicle_history=list(reversed(vehicle_profiles.profiles())))
     except Exception as e:
         logging.error(f"Error loading configuration page: {str(e)}")
         flash(f'Error loading configuration: {str(e)}', 'error')
         return redirect(url_for('index'))
+
+def _vehicle_is_disconnected() -> bool:
+    """Whether the EVSE currently reports no vehicle connected."""
+    try:
+        from evse_controller.drivers.evse.async_interface import (
+            DISCONNECTED_STATES,
+        )
+
+        return evseController.getEvseState() in DISCONNECTED_STATES
+    except Exception:
+        return False
+
+
+@app.route('/config/vehicle/change', methods=['POST'])
+def change_vehicle():
+    """Guarded vehicle change: apply now if unplugged, else arm on reconnect."""
+    try:
+        if request.form.get('confirm_vehicle_change') != 'yes':
+            raise ValueError(
+                "Confirm that you understand the vehicle change resets the "
+                "live SoC estimate, stored-energy ledger and retained DP plan"
+            )
+        label = (request.form.get('vehicle[label]') or '').strip()
+        raw_nominal = request.form.get('vehicle[nominal_capacity_kwh]')
+        try:
+            nominal = float(raw_nominal)
+        except (TypeError, ValueError):
+            raise ValueError("Enter a numeric nominal battery capacity") from None
+        notes = request.form.get('vehicle[notes]') or ''
+        pending = vehicle_profiles.request_change(
+            label=label,
+            nominal_capacity_kwh=nominal,
+            notes=notes,
+        )
+        if _vehicle_is_disconnected():
+            profile = complete_pending_vehicle_change()
+            if profile is None:
+                raise ValueError("Could not apply the vehicle change")
+            flash(
+                f"Vehicle changed to {profile['label']}: nominal "
+                f"{profile['nominal_capacity_kwh']:.1f} kWh "
+                f"(reference {profile['normalized_capacity_kwh']:.1f} kWh), "
+                f"provisional effective "
+                f"{profile['effective_soc_capacity_kwh']:.2f} kWh. "
+                "The SoC estimate, ledger and retained DP plan were reset.",
+                'success',
+            )
+        else:
+            flash(
+                f"Vehicle change to {pending['label']} armed: unplug the "
+                "current car and plug in the new one. The change completes "
+                "when the new vehicle's reconnect is confirmed.",
+                'success',
+            )
+    except Exception as exc:
+        logging.error(f"Error changing vehicle: {exc}")
+        flash(f"Error changing vehicle: {exc}", 'error')
+    return redirect(url_for('config_page'))
+
+
+@app.route('/config/vehicle/cancel', methods=['POST'])
+def cancel_vehicle_change():
+    """Cancel a pending vehicle change before the new car reconnects."""
+    try:
+        if vehicle_profiles.cancel_pending_change():
+            flash('Pending vehicle change cancelled.', 'success')
+        else:
+            flash('No pending vehicle change to cancel.', 'error')
+    except Exception as exc:
+        logging.error(f"Error cancelling vehicle change: {exc}")
+        flash(f"Error cancelling vehicle change: {exc}", 'error')
+    return redirect(url_for('config_page'))
+
 
 def _learning_mode_label(mode: str) -> str:
     return {

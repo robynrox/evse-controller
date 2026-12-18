@@ -421,6 +421,56 @@ def _vehicle_slot(now: datetime) -> int:
     return now.hour * 2 + (1 if now.minute >= 30 else 0)
 
 
+def complete_pending_vehicle_change(
+    reason: str = "vehicle change",
+) -> Optional[dict]:
+    """Apply an armed vehicle change to the live tariff and profile store."""
+    pending = vehicle_profiles.pending_change()
+    if pending is None:
+        return None
+    tariff = tariffManager.get_tariff()
+    archived_ledger = None
+    if tariff is not None:
+        snapshot = getattr(tariff, "vehicle_state_snapshot", None)
+        if callable(snapshot):
+            try:
+                archived_ledger = snapshot()
+            except Exception as exc:
+                warning(
+                    "VEHICLE: could not snapshot the old ledger before "
+                    f"the vehicle change: {exc}"
+                )
+    profile = vehicle_profiles.complete_pending_change(
+        applied_at=datetime.now(),
+        archived_ledger=archived_ledger,
+    )
+    if profile is None:
+        return None
+    try:
+        if ev_readiness_store.active() is not None:
+            ev_readiness_store.cancel(reason=reason)
+    except Exception as exc:
+        warning(f"VEHICLE: could not cancel active readiness target: {exc}")
+    if tariff is not None:
+        apply_profile = getattr(tariff, "apply_vehicle_profile", None)
+        if callable(apply_profile):
+            try:
+                apply_profile(profile)
+            except Exception as exc:
+                warning(
+                    "VEHICLE: could not apply the new profile to the live "
+                    f"tariff: {exc}"
+                )
+    info(
+        f"VEHICLE: Changed to {profile.get('label')} "
+        f"({profile.get('id')}); nominal "
+        f"{float(profile.get('nominal_capacity_kwh', 0)):.1f} kWh, "
+        f"provisional effective "
+        f"{float(profile.get('effective_soc_capacity_kwh', 0)):.3f} kWh"
+    )
+    return profile
+
+
 def _record_vehicle_event(event: dict) -> None:
     try:
         day = datetime.fromisoformat(str(event["ts"])).date()
@@ -514,6 +564,12 @@ def _finalize_vehicle_reconnect(soc, source: str) -> None:
     _attach_away_estimate(event, disconnect_ts, reconnect_ts)
     _record_vehicle_event(event)
     _pending_vehicle_reconnect = None
+    try:
+        complete_pending_vehicle_change(
+            reason="vehicle changed on reconnect"
+        )
+    except Exception as exc:
+        warning(f"VEHICLE: pending change completion failed: {exc}")
 
 
 def _attach_away_estimate(event: dict, disconnect_ts, reconnect_ts) -> None:
