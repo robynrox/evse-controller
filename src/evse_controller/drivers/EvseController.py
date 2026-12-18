@@ -800,6 +800,21 @@ class EvseController(PowerMonitorObserver):
         except Exception as e:
             error(f"Failed to save persistent state: {e}")
 
+    def _model_soc_percent(self):
+        """Return the active tariff's continuous model SoC, if available."""
+        try:
+            manager = getattr(self, "tariffManager", None)
+            tariff = manager.get_tariff() if manager is not None else None
+            estimator = getattr(tariff, "_soc_estimator", None)
+            if estimator is None:
+                return None
+            value = float(estimator.soc_percent)
+            if not math.isfinite(value):
+                return None
+            return max(0.0, min(100.0, value))
+        except Exception:
+            return None
+
     def _build_power_log_message(self, power, evse_power=0, desired_evse_current=0, primary_power=None, secondary_power=None):
         """
         Build a log message with power values from all channels.
@@ -926,6 +941,10 @@ class EvseController(PowerMonitorObserver):
         log_state["target_A"] = desired_evse_current
         log_state["setpoint_A"] = self.evseCurrent
         log_msg += f" V:{power.voltage}; I(evse):{self.evseCurrent} I(target):{desired_evse_current} C%:{rounded_soc} "
+        model_soc = self._model_soc_percent()
+        if model_soc is not None:
+            log_state["model_soc_pct"] = round(model_soc, 1)
+            log_msg += f"Model%:{model_soc:.1f} "
 
         return log_msg, log_state
 
