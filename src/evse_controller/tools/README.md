@@ -37,6 +37,20 @@ This directory contains standalone utility scripts for the EVSE controller proje
   ```
   See `reports/efficiency/README.md` for the outputs and interpretation.
 
+
+### Planner History Archive
+- **File**: `archive_planner_history.py`
+- **Purpose**: Compresses completed planner-history JSONL files through the day
+  before yesterday with xz preset 6 (`.jsonl.xz`), leaving yesterday and today
+  plain
+- **Usage**:
+  ```bash
+  poetry run python -m evse_controller.tools.archive_planner_history
+  # Optional: choose directory or last inclusive day
+  PYTHONPATH=src python3 -m evse_controller.tools.archive_planner_history \
+      --directory data/state/planner_history --through 2026-12-16
+  ```
+
 ## Running the Tools
 
 Each tool has different requirements and should be run independently of the main project.

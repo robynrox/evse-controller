@@ -68,7 +68,10 @@ from evse_controller.ocpp_slot import (
 )
 from evse_controller.live_model_fit import live_model_fit
 from evse_controller.build_info import current_build_info
-from evse_controller.planner.history import planner_history
+from evse_controller.planner.history import (
+    planner_history,
+    planner_history_archiver,
+)
 from evse_controller.weather import weather_refresher
 
 # Setup logging
@@ -1920,6 +1923,12 @@ def main():
             except Exception as exc:
                 # A failed fit is retried on the next day.
                 warning(f"LIVE MODEL: Automatic fit check failed: {exc}")
+            try:
+                planner_history_archiver.maybe_start(now_for_sessions)
+            except Exception as exc:
+                warning(
+                    f"PLANNER HISTORY: Archive check failed: {exc}"
+                )
 
             # Timed overrides expire here.  Unplug and SoC-probe transitions
             # are handled by the 1 s watcher above.
