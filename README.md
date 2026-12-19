@@ -1589,6 +1589,21 @@ History is append-only JSONL, one file per local day, under
   measured delta, the duration and whether the value was measured or timed
   out.
 
+Completed history up to the day before yesterday is compressed with **xz
+preset 6** to `YYYY-MM-DD.<kind>.jsonl.xz`. Yesterday and today stay plain
+append-only so late events never race the archiver; the controller runs the
+pass in a background thread at startup and once per local day. Reports and
+replays transparently read either form (and merge a late plain append after an
+archived day). To compress existing history immediately:
+
+```bash
+poetry run python -m evse_controller.tools.archive_planner_history
+# Or inspect an archived day:
+xz -dc data/state/planner_history/2026-12-15.runs.jsonl.xz | head
+```
+
+`--through YYYY-MM-DD` overrides the inclusive last day to compress.
+
 Set `learning.mode` to `off` to stop both the preview plan and the estimator.
 The class-level `ENABLE_SHADOW_PLANNER` remains as a test/instance override,
 and tests disable it by default so a control test does not pay for a plan. The

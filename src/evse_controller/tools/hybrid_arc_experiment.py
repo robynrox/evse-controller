@@ -28,6 +28,7 @@ import argparse
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 import json
+import lzma
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -873,12 +874,20 @@ def _historical_cases(
 ) -> list[CaseResult]:
     results: list[CaseResult] = []
     history_dir = Path(config.PLANNER_HISTORY_DIR)
-    paths = sorted(history_dir.glob("*.runs.jsonl"))
+    paths = sorted(
+        list(history_dir.glob("*.runs.jsonl"))
+        + list(history_dir.glob("*.runs.jsonl.xz"))
+    )
     if not paths:
         print("\nNo recorded planner runs found.")
         return results
     for path in paths:
-        for line in path.read_text().splitlines():
+        if path.name.endswith(".xz"):
+            with lzma.open(path, "rt", encoding="utf-8") as handle:
+                lines = handle.read().splitlines()
+        else:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        for line in lines:
             if not line.strip():
                 continue
             run = json.loads(line)

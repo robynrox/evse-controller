@@ -615,6 +615,20 @@ completed fixes.
   migration. Runs now store the planner parameters and the efficiency model
   table so the policy can be replayed exactly; decision records store the
   actual returned `ControlState` and message.
+- **Planner-history compression (branch
+  `feature/planner-history-compression`).** Completed history through the day
+  before yesterday is compressed with xz preset 6 to
+  `YYYY-MM-DD.<kind>.jsonl.xz`; yesterday and today remain plain append-only.
+  `PlannerHistory` transparently reads either form, merges a late plain
+  companion after an archived day, and checks the compressed content hash
+  before atomically replacing the original. The controller starts one
+  background archive pass at startup and once per local day, outside the
+  control loop. The manual tool
+  `evse_controller.tools.archive_planner_history` archives existing files
+  immediately (`--directory` and `--through` supported). Benchmarked on
+  production `2026-12-15.runs.jsonl`: 16.9 MB raw -> 0.16 MB xz (105x), with
+  negligible report-read decode time. The copied production history directory
+  was 206 MB across 162 JSONL files before archiving.
 - The plan report shows the last decision in each slot and deliberately does
   not carry it into future slots. This matters because the controller has not
   reached those slots yet; showing the previous mode there described the
