@@ -5992,6 +5992,32 @@ class TestShadowPlannerAndEstimator:
         assert decisions[0]["mode"]
         assert decisions[0]["control_state"]
 
+    @pytest.mark.parametrize("soc_step", [0.5, 1.0])
+    def test_shadow_plan_records_configured_soc_grid(
+        self, tmp_path, monkeypatch, soc_step
+    ):
+        tariff = _build_tariff()
+        tariff._shadow_enabled = True
+        tariff._history.set_directory(tmp_path / "history")
+        today = _fixed_test_now().date()
+        profile_dir = tmp_path / "profiles"
+        for offset in range(14):
+            self._write_profile_day(
+                profile_dir, today - timedelta(days=offset)
+            )
+        tariff._load_profile.set_directory(profile_dir)
+        TestDecisionSnapshot._set_time(tariff, 12, 0)
+        monkeypatch.setattr(
+            config, "PLANNER_SOC_STEP_PERCENT", soc_step
+        )
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        runs = tariff._history.runs_for_day(today)
+        assert runs
+        assert runs[0]["planner"]["soc_step_percent"] == soc_step
+        assert tariff._make_shadow_planner().soc_step_percent == soc_step
+
     def test_shadow_plan_records_hybrid_floors_when_enabled(self, tmp_path):
         tariff = _build_tariff()
         tariff._shadow_enabled = True
@@ -6649,8 +6675,10 @@ class TestShadowPlannerAndEstimator:
             assert action.soc_after >= 80.5 - 1e-9
 
         post_cells = tariff._last_plan_policy_cells[(now.date(), 22)]
-        assert post_cells[799].action.kind == "charge"
-        assert post_cells[800].action.kind != "charge"
+        step = tariff._soc_step_percent()
+        below_target = int(round((80.0 - step) / step))
+        assert post_cells[below_target].action.kind == "charge"
+        assert post_cells[below_target + 1].action.kind != "charge"
 
     def test_readiness_policy_cells_do_not_collide_across_midnight(self):
         from evse_controller.planner.dp import PlannerSlot
@@ -6702,7 +6730,9 @@ class TestShadowPlannerAndEstimator:
         assert today_key in cells
         assert tomorrow_key in cells
         assert today_key != tomorrow_key
-        state = int(round(result.actions[0].soc_before / 0.1))
+        state = int(
+            round(result.actions[0].soc_before / tariff._soc_step_percent())
+        )
         assert (
             cells[today_key][state].action.kind
             == result.actions[0].kind

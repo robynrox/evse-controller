@@ -1792,11 +1792,13 @@ For today the page defaults to the latest run; for a past day it defaults to
 the first run of that day. The run selector allows any recorded run to be
 inspected.
 
-The shadow planner currently uses a 0.1% SoC grid. A 0.5% grid combined with
-integer currents made several currents round to the same SoC step, producing
-sawtooth current choices where the alternatives were economically almost
-identical. The finer grid removes most of that artefact; near-ties are still
-marked.
+The shadow planner defaults to the finest 0.1% SoC grid (1001 states per
+slot) and can be configured to 0.5% (201 states) or 1% (101 states) via
+`planner.soc_step_percent` for faster solves. The policy report displays 1%
+and 0.5% resolutions. Integer currents still round to the SoC step; the
+deduplication keeps the cheapest current for a given step, so coarser grids
+trade control granularity for solve speed and can introduce rounding-created
+adjacent fixed action pairs. Near-ties are marked.
 
 The policy action space now includes fixed half-hour currents plus follow
 modes. Each fixed arc is scored using the **expected grid cost over the slot's

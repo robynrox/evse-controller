@@ -361,10 +361,17 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
     #: forecast and efficiency error without materially oversizing the buy.
     EXPORT_RECHARGE_BUFFER_SOC = 1.0
 
-    #: SoC resolution used by the shadow planner.  A 0.1% grid keeps the
-    #: integer-current transitions from creating large rounding artefacts in
-    #: the policy surface; the plan still runs in a few hundred milliseconds.
-    SHADOW_SOC_STEP_PERCENT = 0.1
+    #: Default/fallback SoC resolution for the shadow planner.  The active
+    #: resolution comes from ``planner.soc_step_percent`` (0.5% or 1.0%),
+    #: matching the policy report's display resolutions.
+    SHADOW_SOC_STEP_PERCENT = 0.5
+
+    def _soc_step_percent(self) -> float:
+        """Active DP SoC grid resolution in percentage points."""
+        try:
+            return float(config.PLANNER_SOC_STEP_PERCENT)
+        except Exception:
+            return float(self.SHADOW_SOC_STEP_PERCENT)
 
     #: House load assumed when the profile has no forecast for a slot.  A
     #: zero would make exports look free and is not a safe planning default.
@@ -1212,7 +1219,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     soc = float(battery)
             if soc is not None:
                 state_index = int(
-                    round(soc / self.SHADOW_SOC_STEP_PERCENT)
+                    round(soc / self._soc_step_percent())
                 )
                 state_index = max(
                     0, min(len(cells) - 1, state_index)
@@ -2805,7 +2812,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         return DpPlanner(
             efficiency_model=self.EFFICIENCY_MODEL,
             capacity_kwh=self.SOC_CAPACITY_KWH,
-            soc_step_percent=self.SHADOW_SOC_STEP_PERCENT,
+            soc_step_percent=self._soc_step_percent(),
             min_current_a=float(self.MIN_DISCHARGE_CURRENT),
             charge_cap_percent=float(charge_cap_percent),
             protection_floor_percent=self.hard_floor_soc(),
@@ -3628,7 +3635,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         """Current planner parameters, for replay and backtest jobs."""
         return {
             "capacity_kwh": self.SOC_CAPACITY_KWH,
-            "soc_step_percent": self.SHADOW_SOC_STEP_PERCENT,
+            "soc_step_percent": self._soc_step_percent(),
             "min_current_a": float(self.MIN_DISCHARGE_CURRENT),
             "charge_cap_percent": (
                 self.buffer_charge_cap_percent()

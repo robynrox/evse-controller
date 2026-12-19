@@ -1215,3 +1215,27 @@ class TestSoftSocBand:
 
         assert result.final_soc < 50.0
         assert result.comfort_cost_p == 0.0
+
+
+@pytest.mark.parametrize(
+    "soc_step,state_count",
+    [(0.1, 1001), (0.5, 201), (1.0, 101)],
+)
+def test_supported_soc_grid_resolutions(soc_step, state_count):
+    p = planner(soc_step_percent=soc_step, target_soc_percent=None)
+    slots = [
+        slot(0, import_p=10.0, export_p=0.0, load_kw=0.0),
+        slot(1, import_p=10.0, export_p=50.0, load_kw=0.0),
+    ]
+
+    policy = p.policy(slots, 50.0)
+    result = p.plan(slots, 50.0)
+
+    assert p._state_count + 1 == state_count
+    assert len(policy.cells) == len(slots)
+    assert all(len(row) == state_count for row in policy.cells)
+    assert result.actions
+    for action in result.actions:
+        for soc in (action.soc_before, action.soc_after):
+            index = soc / soc_step
+            assert index == pytest.approx(round(index), abs=1e-6)

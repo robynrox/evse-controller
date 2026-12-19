@@ -781,7 +781,16 @@ completed fixes.
   baseline stays clean. `SOLVER_VERSION` in `planner/version.py` must be
   bumped whenever a planner change can alter an action or its cost. The
   policy and backtest pages show the version.
-- The shadow planner uses a **0.1% SoC grid** (`SHADOW_SOC_STEP_PERCENT`).
+- The shadow planner uses a configurable **0.1%, 0.5% or 1% SoC grid**
+  (`planner.soc_step_percent`, default 0.1% = 1001 states per slot; 0.5% =
+  201; 1% = 101) to trade solve time against transition granularity.  The
+  default remains 0.1% because production solves can take many seconds and
+  rounding artefacts are worse on coarser grids.  The policy report displays
+  1% and 0.5% resolutions.  Watch for sawtooth current choices or perverse
+  adjacent fixed discharge/charge slots when using coarser grids.  A 31-day
+  production replay at 0.1/0.5/1% found immediate-loss adjacent fixed action
+  pairs at 0.5% (5) and 1% (17) but none at 0.1%; the remaining
+  opposite-direction pairs were profitable off-peak export/import arbitrage.
   Forecasts use measured days only, up to 28 days; missing days are not
   synthesised as zero or as a base-load prior. One measured day is used
   directly, and the measured-day count is the confidence signal: fourteen or

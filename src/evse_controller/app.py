@@ -1099,6 +1099,12 @@ def config_page():
                     1, _form_int(guard_slots, 1)
                 )
 
+            soc_step = request.form.get(
+                'planner[soc_step_percent]'
+            )
+            if soc_step is not None:
+                config.PLANNER_SOC_STEP_PERCENT = soc_step
+
             # Handle channel configuration for both devices
             devices = ['primary']
             if config.SHELLY_SECONDARY_URL:
