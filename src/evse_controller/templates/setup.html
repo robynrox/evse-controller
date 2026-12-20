@@ -322,12 +322,16 @@
                 </div>
                 <div class="form-row">
                     <div>
-                        <label for="setup-discovery-networks">Extra networks (optional)</label>
+                        <label for="setup-discovery-networks">Scan networks</label>
                         <input type="text" id="setup-discovery-networks"
+                               value="{{ default_discovery_networks or '192.168.1.0/24' }}"
                                placeholder="192.168.1.0/24">
                         <small>
-                            Leave blank to scan local interfaces plus the
-                            networks of the configured device addresses.
+                            Defaults to 192.168.1.0/24 for a typical home LAN
+                            so a fresh container can find devices even though
+                            Docker's bridge hides the LAN interface. Change it
+                            for another subnet; configured device addresses
+                            are scanned as well.
                         </small>
                     </div>
                 </div>

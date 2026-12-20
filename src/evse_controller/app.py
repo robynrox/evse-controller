@@ -79,6 +79,7 @@ from evse_controller.web.battery_telemetry_routes import (
 from evse_controller.web.discovery_routes import (
     register_discovery_routes,
 )
+from evse_controller.discovery_service import default_scan_networks
 from evse_controller.web.setup_checklist import (
     build_setup_checklist,
     setup_is_incomplete,
@@ -1476,7 +1477,10 @@ def config_page():
                                hardware_limits=hardware_limits,
                                setup_checklist=setup_checklist,
                                solver_version=SOLVER_VERSION,
-                               live_model_job=live_model_fit.latest_job())
+                               live_model_job=live_model_fit.latest_job(),
+                               default_discovery_networks=", ".join(
+                                   default_scan_networks()
+                               ))
     except Exception as e:
         logging.error(f"Error loading configuration page: {str(e)}")
         flash(f'Error loading configuration: {str(e)}', 'error')

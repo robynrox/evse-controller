@@ -345,12 +345,16 @@ Every address field also has a **Test** button:
 - the Shelly test fetches `/status` and reports the number of meters and the
   total power if the device is a Shelly EM.
 
-The scan uses the local interfaces **plus the network of any Wallbox or Shelly
-address already in the config**. That auto-seed matters in a container, where
-the only visible interface is often the Docker bridge: the controller can
-still reach `192.168.1.x`, but it has no reason to scan that subnet unless the
-configured device addresses point there. If the config is empty, enter the LAN
-subnet (for example `192.168.1.0/24`) in the **Extra networks** field.
+The scan uses the local interfaces, the **Scan networks** field (pre-filled
+with `192.168.1.0/24` for a typical home LAN) and the network of any Wallbox or
+Shelly address already in the config. The default matters in a container,
+where the only visible interface is often the Docker bridge: the controller
+can still reach the home LAN, but it has no reason to scan that subnet unless
+it is seeded. Change the field for a different subnet; space/comma-separated
+networks are accepted. The default can also be overridden by setting
+`EVSE_SCAN_NETWORKS` (for example in `.env` for Compose) to one or more
+networks. A fresh config therefore finds LAN devices without needing any
+previously entered addresses.
 
 Use the test before saving. A discovered address can still be the wrong device,
 and a valid Shelly that is not an EM will be reported as reachable but without

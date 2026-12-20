@@ -11,6 +11,7 @@ import asyncio
 import importlib
 import ipaddress
 import logging
+import os
 import socket
 import sys
 import threading
@@ -188,6 +189,27 @@ def _normalise_networks(values) -> list[str]:
     return sorted(set(networks))
 
 
+#: Fallback LAN scan network for fresh container installs.  Docker's bridge
+#: hides the real LAN interface, so there is nothing useful on the container's
+#: own network to scan; 192.168.1.0/24 is the common home-router subnet.
+DEFAULT_SCAN_NETWORKS = ("192.168.1.0/24",)
+SCAN_NETWORKS_ENV = "EVSE_SCAN_NETWORKS"
+
+
+def default_scan_networks() -> list[str]:
+    """Return the default scan networks, overridable by environment."""
+    raw = os.getenv(SCAN_NETWORKS_ENV, "").strip()
+    if not raw:
+        return list(DEFAULT_SCAN_NETWORKS)
+    try:
+        return _normalise_networks(raw)
+    except ValueError as exc:
+        logging.getLogger(__name__).warning(
+            "Ignoring invalid %s: %s", SCAN_NETWORKS_ENV, exc
+        )
+        return list(DEFAULT_SCAN_NETWORKS)
+
+
 class DiscoveryService:
     """Run one network scan at a time and expose its progress."""
 
@@ -206,6 +228,8 @@ class DiscoveryService:
         requested = _normalise_networks(networks)
         configured = _configured_networks()
         combined = sorted(set(requested) | set(configured))
+        if not combined:
+            combined = default_scan_networks()
         with self._lock:
             if self._status == "running":
                 return self._snapshot_locked()

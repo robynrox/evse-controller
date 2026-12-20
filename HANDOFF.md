@@ -1028,6 +1028,15 @@ completed fixes.
   tab. The page is wider (up to 1440px) with responsive collapse to two columns
   and then one. Tests: `tests/test_config_page_visibility.py` covers the
   navigation/search markup and category mapping.
+- **Discovery default scan network for containers.** Fresh container installs
+  have no configured LAN addresses, so the scanner previously saw only
+  Docker's bridge. Both the setup wizard and config page now pre-fill
+  **Scan networks** with `192.168.1.0/24`; if no explicit or configured
+  networks are supplied, `discovery_service.default_scan_networks()` also
+  falls back to that subnet. `EVSE_SCAN_NETWORKS` overrides the default (passed
+  through Compose from `.env`), and multiple space/comma-separated networks
+  are accepted. Tests cover fallback, override and UI prefill. Discovery
+  still scans port 502 for a Wallbox regardless of the saved simulator flag.
 - Local full test suite: **1193 passed, 1 skipped, 24 subtests passed**.
 - No PR: `gh` is not authenticated on this machine (`HTTP 401`).
 

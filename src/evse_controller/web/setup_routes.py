@@ -7,6 +7,7 @@ from typing import Any, Optional
 
 from flask import redirect, render_template, request, url_for
 
+from evse_controller.discovery_service import default_scan_networks
 from evse_controller.price_tiers import PRESETS
 from evse_controller.utils.config import config
 
@@ -350,6 +351,7 @@ def register_setup_routes(app) -> None:
             floor_fields=FLOOR_FIELDS,
             octopus_regions=OCTOPUS_REGIONS,
             channel_options=_channel_options(),
+            default_discovery_networks=", ".join(default_scan_networks()),
             preset_data={
                 key: {
                     "import": dict(preset.default_import_prices),

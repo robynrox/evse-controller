@@ -381,14 +381,17 @@
     </div>
     <div class="form-row">
         <div>
-            <label for="discovery-networks">Extra networks (optional)</label>
+            <label for="discovery-networks">Scan networks</label>
             <input type="text" id="discovery-networks"
+                   value="{{ default_discovery_networks or '192.168.1.0/24' }}"
                    placeholder="192.168.1.0/24">
             <small>
-                Leave blank to scan the local interfaces plus the networks of
-                the configured Wallbox and Shelly addresses. Useful in a
-                container or on a VLAN. A busy Wallbox may need a second scan
-                if it is missing.
+                Defaults to 192.168.1.0/24 so a fresh container can find
+                devices on a typical home LAN even though Docker's bridge
+                hides the LAN interface. Change it for another subnet;
+                space/comma-separated networks are allowed. Configured
+                Wallbox and Shelly addresses are scanned as well. A busy
+                Wallbox may need a second scan if it is missing.
             </small>
         </div>
     </div>

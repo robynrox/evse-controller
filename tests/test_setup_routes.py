@@ -95,6 +95,8 @@ def test_setup_page_renders_the_steps(isolated_config):
     assert "4 · Control" in body
     assert "5 · Review" in body
     assert 'id="wallbox_url"' in body
+    assert 'id="setup-discovery-networks"' in body
+    assert 'value="192.168.1.0/24"' in body
     assert 'id="tariff_preset"' in body
     assert '<select id="octopus_region"' in body
     assert "Southern Wales (K)" in body

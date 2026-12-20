@@ -20,6 +20,7 @@ services:
     environment:
       - EVSE_DATA_DIR=/c/data
       - TZ=${TZ:-Europe/London}
+      - EVSE_SCAN_NETWORKS=${EVSE_SCAN_NETWORKS:-}
     volumes:
       # Default is the named volume below.  Set EVSE_DATA_VOLUME to an
       # absolute path for a bind mount (recommended on a NAS).
