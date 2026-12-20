@@ -51,6 +51,14 @@ def _fmt_plan_current(value, minimum=None, maximum=None) -> str:
     return _fmt_current(value)
 
 
+def _fmt_measured_current(avg, max_abs) -> str:
+    if avg is None:
+        return "—"
+    if max_abs is not None:
+        return f"{avg:,.1f} A (max {max_abs:,.1f} A)"
+    return f"{avg:,.1f} A"
+
+
 def _mode_label(kind: Optional[str]) -> str:
     return {
         "follow_house_conservative": "follow house (conservative)",
@@ -357,6 +365,8 @@ class SlotComparison:
     live_ts: Optional[str] = None
     live_changes: int = 0
     live_detail: str = ""
+    measured_current_avg_a: Optional[float] = None
+    measured_current_max_a: Optional[float] = None
 
 
 def _actual_kind(charged, discharged, covered: bool) -> Optional[str]:
@@ -404,6 +414,19 @@ def _build_rows(
 
         charged = _number(energy.get("in"))
         discharged = _number(energy.get("out"))
+        current_entry = (
+            ((daily.get("current") or {}).get("evse")) or {}
+        )
+        current_sum = _number(current_entry.get("sum_a_s"))
+        current_seconds = _number(current_entry.get("coverage_s"))
+        measured_current_avg = (
+            current_sum / current_seconds
+            if current_sum is not None
+            and current_seconds is not None
+            and current_seconds > 0
+            else None
+        )
+        measured_current_max = _number(current_entry.get("max_abs_a"))
         coverage = daily.get("coverage") or {}
         covered = any(
             (_number(seconds, 0.0) or 0.0) > 0
@@ -491,6 +514,8 @@ def _build_rows(
                 live_soc=_number(live.get("soc")),
                 live_ts=live.get("ts"),
                 live_changes=len(live_entries),
+                measured_current_avg_a=measured_current_avg,
+                measured_current_max_a=measured_current_max,
                 live_detail="\n".join(
                     " · ".join(
                         part
@@ -709,6 +734,7 @@ def _render_report(
         fmt_soc=_fmt_soc,
         fmt_current=_fmt_current,
         fmt_plan_current=_fmt_plan_current,
+        fmt_measured_current=_fmt_measured_current,
         mode_label=_mode_label,
         fmt_kwh=_fmt_kwh,
         fmt_price=_fmt_price,
@@ -746,6 +772,8 @@ def _csv_report(
             "Live action",
             "Live current (A)",
             "Live SoC (%)",
+            "Measured current avg (A)",
+            "Measured current max abs (A)",
         ]
     )
     for row in rows:
@@ -770,6 +798,14 @@ def _csv_report(
                 row.live_kind or "",
                 "" if row.live_current_a is None else round(row.live_current_a, 2),
                 "" if row.live_soc is None else round(row.live_soc, 2),
+                (
+                    "" if row.measured_current_avg_a is None
+                    else round(row.measured_current_avg_a, 2)
+                ),
+                (
+                    "" if row.measured_current_max_a is None
+                    else round(row.measured_current_max_a, 2)
+                ),
             ]
         )
     return output.getvalue()
@@ -842,6 +878,8 @@ def register_plan_report_routes(
                         "live_soc": row.live_soc,
                         "live_ts": row.live_ts,
                         "live_changes": row.live_changes,
+                        "measured_current_avg_a": row.measured_current_avg_a,
+                        "measured_current_max_a": row.measured_current_max_a,
                     }
                     for row in rows
                 ],

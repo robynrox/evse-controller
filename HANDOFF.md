@@ -695,9 +695,11 @@ completed fixes.
   baseline comparison runs are filtered out of control_comp and the live DP
   action is shown in separate columns from `live.jsonl`. The earlier
   slot-start decision basis was dropped because 1.2.0 no longer solves at
-  every slot boundary, leaving most slots blank. Remaining actual-current
-  tracking and visited-cell overlays are recorded in
-  [`reports/plan/PLAN_DAY_VIEW.md`](reports/plan/PLAN_DAY_VIEW.md).
+  every slot boundary, leaving most slots blank. The daily report now records
+  signed time-weighted EVSE AC current and peak magnitude per slot (`current.evse`);
+  `/reports/plan` shows the measured average/maximum beside planned and live
+  current, API and CSV. Remaining visited-cell/selected-action policy overlays
+  are recorded in [`reports/plan/PLAN_DAY_VIEW.md`](reports/plan/PLAN_DAY_VIEW.md).
 - `web/value_report_routes.py` serves `/reports/value`: measured battery
   throughput, equivalent full cycles, charge/discharge/round-trip efficiency,
   SoC range, money and saving per cycle over 7/30/90 days, with CSV and JSON.

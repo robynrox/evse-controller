@@ -2022,9 +2022,13 @@ The **Live action** and **Live A** columns come from the compact
 `planner_history/YYYY-MM-DD.live.jsonl` history. The controller records a line
 when the selected DP action changes (or a new slot begins), showing the policy
 action actually commanded to the actuator rather than the recorded run path.
-Commanded action and future measured-current tracking remain separate from the
-recorded plan. CSV is available at `/reports/plan/YYYY-MM-DD.csv` and JSON at
-`/api/reports/plan/YYYY-MM-DD`; both accept `?basis=latest|midnight`.
+The **Measured A** column comes from the daily report's per-slot EVSE AC
+current summary: signed time-weighted average for the slot and, in brackets,
+the peak magnitude observed. Commanded action, live action and measured
+current are deliberately separate so actuator tracking can be judged against
+what the car/Wallbox actually drew. CSV is available at
+`/reports/plan/YYYY-MM-DD.csv` and JSON at `/api/reports/plan/YYYY-MM-DD`;
+both accept `?basis=latest|midnight`.
 
 The DP and actual net costs both include the house load and are from different
 sources (forecast versus measured), so treat the cost cards as a sanity check,

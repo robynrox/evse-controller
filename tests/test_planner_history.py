@@ -163,6 +163,9 @@ def test_archived_kinds_remain_readable_and_merge_late_appends(tmp_path):
     history.record_soc_sample(day, {"slot": 1, "estimate": 50.0})
     history.record_decision(day, {"slot": 1, "mode": "Idle"})
     history.record_vehicle_event(day, {"slot": 1, "event": "disconnect"})
+    history.record_live_action(
+        day, {"slot": 1, "kind": "charge", "current_a": 5.0}
+    )
 
     summary = history.archive_completed(today=date(2026, 12, 18))
 
@@ -177,6 +180,9 @@ def test_archived_kinds_remain_readable_and_merge_late_appends(tmp_path):
     assert history.decisions_for_day(day) == [{"slot": 1, "mode": "Idle"}]
     assert history.vehicle_events_for_day(day) == [
         {"slot": 1, "event": "disconnect"}
+    ]
+    assert history.live_actions_for_day(day) == [
+        {"slot": 1, "kind": "charge", "current_a": 5.0}
     ]
     assert history.available_days() == [day]
 

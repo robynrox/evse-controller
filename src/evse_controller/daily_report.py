@@ -213,6 +213,7 @@ class DailyEnergyLog:
         self._slots: list = []
         self._last_observe: Optional[datetime] = None
         self._last_values: dict[str, Optional[float]] = {}
+        self._last_currents: dict[str, Optional[float]] = {}
         self._last_soc: Optional[int] = None
         self._last_write: Optional[datetime] = None
 
@@ -263,6 +264,7 @@ class DailyEnergyLog:
             self._slots = []
             self._last_observe = None
             self._last_values = {}
+            self._last_currents = {}
             self._last_soc = None
             self._last_write = None
             self._price_source = None
@@ -323,11 +325,14 @@ class DailyEnergyLog:
         now: datetime,
         values: dict[str, Optional[float]],
         soc: Optional[int] = None,
+        currents: Optional[dict[str, Optional[float]]] = None,
     ) -> None:
         """Add one sample of every series, in watts, at *now*.
 
         A ``None`` value means the meter was unavailable; it neither adds
-        energy nor coverage.
+        energy nor coverage.  ``currents`` optionally carries signed current
+        samples in amps (for example ``{"evse": -10.2}``) for the per-slot
+        measured-current summary.
         """
         with self._lock:
             if not self._specs:
@@ -338,10 +343,15 @@ class DailyEnergyLog:
                 for key, value in (values or {}).items()
                 if key in self._specs
             }
+            new_currents = {
+                str(key): value
+                for key, value in (currents or {}).items()
+            }
 
             if self._last_observe is None:
                 self._last_observe = now
                 self._last_values = dict(values)
+                self._last_currents = dict(new_currents)
                 self._last_soc = soc
                 self._set_soc(now, soc)
                 return
@@ -351,6 +361,7 @@ class DailyEnergyLog:
                 # Reset the baseline rather than booking negative time.
                 self._last_observe = now
                 self._last_values = dict(values)
+                self._last_currents = dict(new_currents)
                 self._last_soc = soc
                 self._flag(now, "clock_backwards")
                 return
@@ -371,10 +382,13 @@ class DailyEnergyLog:
                 values,
                 self._last_soc,
                 soc,
+                self._last_currents,
+                new_currents,
             )
 
             self._last_observe = now
             self._last_values = dict(values)
+            self._last_currents = dict(new_currents)
             self._last_soc = soc
             self._write_if_due(now)
 
@@ -386,6 +400,8 @@ class DailyEnergyLog:
         values: dict,
         previous_soc: Optional[int],
         soc: Optional[int],
+        previous_currents: Optional[dict] = None,
+        currents: Optional[dict] = None,
     ) -> None:
         """Accrue ``[start, end]``, splitting at a slot boundary."""
         # A gap that crosses local midnight must not walk back into the file
@@ -398,12 +414,18 @@ class DailyEnergyLog:
         if start < boundary and boundary > day_start:
             # The previous sample was in the slot that has just ended.  Its
             # power applies up to the boundary; the new sample applies after.
-            self._add_interval(start, boundary, previous_values, previous_soc)
+            self._add_interval(
+                start,
+                boundary,
+                previous_values,
+                previous_soc,
+                previous_currents,
+            )
             self._close_slot(_slot_index(boundary - timedelta(microseconds=1)))
             self._ensure_day(end.date())
-            self._add_interval(boundary, end, values, soc)
+            self._add_interval(boundary, end, values, soc, currents)
         else:
-            self._add_interval(start, end, values, soc)
+            self._add_interval(start, end, values, soc, currents)
 
     def _add_interval(
         self,
@@ -411,6 +433,7 @@ class DailyEnergyLog:
         end: datetime,
         values: dict,
         soc: Optional[int],
+        currents: Optional[dict] = None,
     ) -> None:
         if end <= start:
             return
@@ -431,6 +454,34 @@ class DailyEnergyLog:
             else:
                 entry["out"] += (-watts) * seconds / 3_600_000.0
             slot["coverage"][key] = slot["coverage"].get(key, 0.0) + seconds
+
+        slot_currents = slot.setdefault("current", {})
+        for key, amps in (currents or {}).items():
+            if amps is None or not math.isfinite(float(amps)):
+                continue
+            current_entry = slot_currents.setdefault(
+                str(key),
+                {
+                    "sum_a_s": 0.0,
+                    "coverage_s": 0.0,
+                    "max_abs_a": None,
+                },
+            )
+            value = float(amps)
+            current_entry["sum_a_s"] = (
+                float(current_entry.get("sum_a_s") or 0.0)
+                + value * seconds
+            )
+            current_entry["coverage_s"] = (
+                float(current_entry.get("coverage_s") or 0.0) + seconds
+            )
+            previous_max = current_entry.get("max_abs_a")
+            magnitude = abs(value)
+            current_entry["max_abs_a"] = (
+                magnitude
+                if previous_max is None
+                else max(float(previous_max), magnitude)
+            )
 
         self._add_profile_interval(_slot_index(start), values, seconds)
         self._set_soc_in_slot(slot, soc)
@@ -858,6 +909,7 @@ class DailyEnergyLog:
             },
             "coverage": {key: 0.0 for key in self._specs},
             "soc": {"start": None, "end": None},
+            "current": {},
             "prices": None,
             "money": None,
             "saved_gbp": None,
@@ -1005,6 +1057,7 @@ class DailyEnergyLog:
             slot.setdefault("energy", {})
             slot.setdefault("coverage", {})
             slot.setdefault("soc", {"start": None, "end": None})
+            slot.setdefault("current", {})
             slot.setdefault("prices", None)
             slot.setdefault("money", None)
             slot.setdefault("saved_gbp", None)

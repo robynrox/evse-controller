@@ -1,11 +1,12 @@
 # Plan-versus-actual day view
 
-**Status:** phases 1–2 implemented on `feature/plan-day-view` (latest-in-force
-and midnight plan bases, plus `live.jsonl` commanded-action history). The
-proposed slot-start basis was dropped after 1.2.0 stopped unnecessary
-per-slot DP re-solves: most slots have no new run at their boundary, so that
-view was mostly blank. Phases 3–4 (measured per-slot current and policy-graph
-visited cells) remain proposed.
+**Status:** phases 1–3 implemented on `feature/plan-day-view`
+(latest-in-force and midnight plan bases, `live.jsonl` commanded-action
+history, and per-slot measured EVSE current in the daily report). The proposed
+slot-start basis was dropped after 1.2.0 stopped unnecessary per-slot DP
+re-solves: most slots have no new run at their boundary, so that view was
+mostly blank. Phase 4 (policy-graph visited cells/selected-action overlays)
+remains proposed.
 
 ## Purpose
 
@@ -86,9 +87,10 @@ Missing or ambiguous:
 - **the exact live DP action**.  `runs.jsonl` records the planned path, while
   the live controller may look up a different policy cell at the current SoC.
   The current `decisions.jsonl` is the heuristic decision, not the DP action.
-- **actual current per slot**.  The daily report records energy, not current.
-  A per-slot average or maximum EVSE current would be needed for a precise
-  current track.
+- **actual current per slot**.  The daily report now records a signed
+  time-weighted average and maximum absolute EVSE AC current per slot under
+  `slot["current"]["evse"]` (from the Wallbox state's `ac_current`); older
+  reports without this field remain readable and simply show a dash.
 - **which run controlled the actuator** when both baseline and component runs
   were recorded in the same slot.
 
@@ -139,6 +141,8 @@ is useful evidence when judging whether a policy surface is plausible.
 2. **Live action history:** add `live.jsonl` and show commanded current.
    **Done.**
 3. **Measured current:** add a per-slot average/maximum EVSE current summary.
+   **Done** — `/reports/plan` shows the measured average/maximum current from
+   the daily report beside the planned and live currents.
 4. **Policy graph:** add visited-cell and selected-action overlays.
 
 The first phase can be done without touching the DP, readiness or 1.1.0

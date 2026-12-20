@@ -134,6 +134,29 @@ class TestAccumulation:
         assert "clock_backwards" in slot["flags"]
 
 
+    def test_evse_current_summary_tracks_weighted_average_and_peak(
+        self, tmp_path
+    ):
+        log = _log(tmp_path, GRID, EVSE)
+        log.observe(
+            _at(DAY, 0, 0), {"evse": 1000.0}, currents={"evse": 10.0}
+        )
+        log.observe(
+            _at(DAY, 0, 0, 30),
+            {"evse": 1200.0},
+            currents={"evse": 12.0},
+        )
+        log.observe(
+            _at(DAY, 0, 1, 0),
+            {"evse": 800.0},
+            currents={"evse": -8.0},
+        )
+        entry = log.snapshot_for(DAY)["slots"][0]["current"]["evse"]
+        assert entry["coverage_s"] == pytest.approx(60.0)
+        assert entry["sum_a_s"] == pytest.approx(12.0 * 30 - 8.0 * 30)
+        assert entry["max_abs_a"] == pytest.approx(12.0)
+
+
 class TestLifecycle:
     def test_restart_resumes_without_bridging_the_gap(self, tmp_path):
         first = _log(tmp_path, GRID)
@@ -298,6 +321,7 @@ class TestControllerFeed:
         state = SimpleNamespace(
             battery_level=50,
             ac_power=1500.0,
+            ac_current=6.25,
             dc_voltage=400.0,
             dc_current=4.0,
             last_update=time_module.time(),
@@ -331,6 +355,11 @@ class TestControllerFeed:
         assert slot["energy"]["battery_dc"]["in"] == pytest.approx(
             1600 * 60 / 3_600_000
         )
+        assert slot["current"]["evse"]["sum_a_s"] == pytest.approx(
+            6.25 * 60
+        )
+        assert slot["current"]["evse"]["coverage_s"] == pytest.approx(60)
+        assert slot["current"]["evse"]["max_abs_a"] == pytest.approx(6.25)
         assert slot["soc"] == {"start": 50, "end": 50}
 
     def test_a_stale_device_is_null_not_last_reading(

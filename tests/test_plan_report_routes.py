@@ -443,3 +443,44 @@ def test_live_action_is_joined_into_api_page_and_csv(client, history):
     ).get_data(as_text=True)
     assert "Live action" in csv_body.splitlines()[0]
     assert "Live current (A)" in csv_body.splitlines()[0]
+
+def test_measured_evse_current_is_joined_into_api_page_and_csv(tmp_path):
+    day = _daily_day(DAY, actual_charge={24: 1.15}, actual_discharge={30: 0.7})
+    day["slots"][24]["current"] = {
+        "evse": {
+            "sum_a_s": 10.5 * 600.0,
+            "coverage_s": 600.0,
+            "max_abs_a": 11.0,
+        }
+    }
+    day["slots"][30]["current"] = {
+        "evse": {
+            "sum_a_s": -8.0 * 300.0,
+            "coverage_s": 300.0,
+            "max_abs_a": 9.0,
+        }
+    }
+    store = PlannerHistory(tmp_path / "history")
+    app = Flask(__name__, template_folder=str(TEMPLATES))
+    register_plan_report_routes(
+        app, history=store, log=FakeLog({DAY: day})
+    )
+    app.config.update(TESTING=True)
+    client = app.test_client()
+
+    payload = client.get(f"/api/reports/plan/{DAY.isoformat()}").get_json()
+    rows = {row["slot"]: row for row in payload["rows"]}
+    assert rows[24]["measured_current_avg_a"] == pytest.approx(10.5)
+    assert rows[24]["measured_current_max_a"] == pytest.approx(11.0)
+    assert rows[30]["measured_current_avg_a"] == pytest.approx(-8.0)
+    assert rows[30]["measured_current_max_a"] == pytest.approx(9.0)
+
+    page = client.get(f"/reports/plan/{DAY.isoformat()}").get_data(as_text=True)
+    assert "Measured A" in page
+    assert "10.5 A (max 11.0 A)" in page
+
+    csv_header = client.get(
+        f"/reports/plan/{DAY.isoformat()}.csv"
+    ).get_data(as_text=True).splitlines()[0]
+    assert "Measured current avg (A)" in csv_header
+    assert "Measured current max abs (A)" in csv_header

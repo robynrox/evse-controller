@@ -1388,11 +1388,19 @@ class EvseController(PowerMonitorObserver):
                 )
 
             soc = None
+            currents = {"evse": None}
             if evse_state is not None:
                 level = getattr(evse_state, "battery_level", -1)
                 if isinstance(level, int) and level >= 0:
                     soc = level
-            daily_log.observe(datetime.now(), values, soc)
+                if self._evse_is_fresh(evse_state):
+                    ac_current = getattr(evse_state, "ac_current", None)
+                    if ac_current is not None:
+                        try:
+                            currents["evse"] = float(ac_current)
+                        except (TypeError, ValueError):
+                            currents["evse"] = None
+            daily_log.observe(datetime.now(), values, soc, currents=currents)
         except Exception as exc:
             # Reporting is best-effort: a broken report must never stop the
             # controller from controlling.
