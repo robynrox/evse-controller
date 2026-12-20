@@ -1026,8 +1026,13 @@ completed fixes.
   category before scrolling. All 18 server-rendered sections carry a
   `data-config-group`; sections absent for a tariff hide their empty category
   tab. The page is wider (up to 1440px) with responsive collapse to two columns
-  and then one. Tests: `tests/test_config_page_visibility.py` covers the
-  navigation/search markup and category mapping.
+  and then one. The selected category is stored in `localStorage` under
+  `evse-config-active-tab` so a form save/reload keeps the user on the same
+  setting set. The hybrid-arc field is labelled **Floor-plus-follow discharge
+  arcs** and explains that fixed and gated follow arcs are always available;
+  the switch only adds the extra unconditional floor-plus-follow family.
+  Tests: `tests/test_config_page_visibility.py` covers the navigation/search
+  markup and category mapping.
 - **Explicit Wallbox simulator configuration.** The Wallbox config card and
   setup wizard now expose a dedicated `wallbox[use_simulator]` /
   `use_wallbox_simulator` checkbox instead of overloading the address string.

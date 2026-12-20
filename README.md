@@ -391,11 +391,12 @@ is the working checklist; the dashboard card is the reminder.
 The settings are grouped into categories in a sticky left-hand navigation
 panel: Wallbox, Shelly & monitors, EV & charging, Battery & SoC, Tariff &
 pricing, Learning & DP, OCPP handoff, Integrations, and Dashboard & logs.
-Selecting a category shows only its settings on the right. The **Find a
-setting** box filters settings across every category, shows matching counts on
-the categories, opens matching advanced disclosures, and leaves the form
-values intact while searching. Setup-checklist links to a section inside
-another category switch to that category before scrolling.
+Selecting a category shows only its settings on the right, and the selected
+category is remembered across saves and reloads. The **Find a setting** box
+filters settings across every category, shows matching counts on the
+categories, opens matching advanced disclosures, and leaves the form values
+intact while searching. Setup-checklist links to a section inside another
+category switch to that category before scrolling.
 
 ### First-run setup wizard
 

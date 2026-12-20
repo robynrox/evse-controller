@@ -1497,22 +1497,24 @@
             </small>
         </div>
         <div class="form-group">
-            <label for="hybrid_discharge">Discharge follow arcs</label>
+            <label for="hybrid_discharge">Floor-plus-follow discharge arcs</label>
             <select id="hybrid_discharge" name="learning[hybrid_discharge]">
                 <option value="off"
                     {% if config.learning.get('hybrid_discharge', 'off') == 'off' %}selected{% endif %}>
-                    Off — normal fixed and pure-follow arcs only
+                    Off — fixed and gated follow arcs only
                 </option>
                 <option value="aggressive"
                     {% if config.learning.get('hybrid_discharge', 'off') == 'aggressive' %}selected{% endif %}>
-                    On — unconditional floor-plus-follow
+                    On — add unconditional floor-plus-follow arcs
                 </option>
             </select>
             <small>
-                The discharge follow arc always discharges at the selected
-                floor and follows the house load above it, using the +0.5A
-                aggressive bias. It is planned only when the DP's expected
-                cost improves. Default is off.
+                Fixed charge/discharge arcs and gated house/solar follow arcs
+                are always available to the DP. This option adds an extra
+                floor-plus-follow arc for each candidate discharge floor: it
+                always discharges at least the floor and follows the house
+                load upward using the +0.5A aggressive bias. It is chosen only
+                when its expected cost is lower. Default is off.
             </small>
         </div>
         {% if config.learning.get('mode', 'preview') in ('control_hist', 'control_comp') %}
@@ -2333,6 +2335,22 @@
     const nav = document.getElementById('config-nav');
     if (!form || !nav) return;
 
+    const ACTIVE_TAB_KEY = 'evse-config-active-tab';
+    function readActiveTab() {
+        try {
+            return String(localStorage.getItem(ACTIVE_TAB_KEY) || '');
+        } catch (error) {
+            return '';
+        }
+    }
+    function rememberActiveTab(group) {
+        try {
+            if (group) localStorage.setItem(ACTIVE_TAB_KEY, group);
+        } catch (error) {
+            // Private mode or storage disabled: keep the in-memory tab only.
+        }
+    }
+
     const tabs = Array.from(nav.querySelectorAll('[data-config-tab]'));
     const searchInput = document.getElementById('config-search');
     const searchStatus = document.getElementById('config-search-status');
@@ -2398,15 +2416,23 @@
     let activeTab = availableTabs.length
         ? availableTabs[0].dataset.configTab
         : '';
+    const rememberedTab = readActiveTab();
+    if (
+        rememberedTab &&
+        availableTabs.some(tab => tab.dataset.configTab === rememberedTab)
+    ) {
+        activeTab = rememberedTab;
+    }
     let searchActive = false;
 
-    function showTab(group) {
+    function showTab(group, remember = true) {
         if (!sectionsByGroup.has(group)) {
             group = availableTabs.length
                 ? availableTabs[0].dataset.configTab
                 : '';
         }
         activeTab = group;
+        if (remember) rememberActiveTab(group);
         tabs.forEach(tab => {
             const selected = tab.dataset.configTab === group;
             tab.setAttribute('aria-selected', selected ? 'true' : 'false');

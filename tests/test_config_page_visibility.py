@@ -366,6 +366,9 @@ def test_config_navigation_script_preserves_anchor_reveals(app):
     assert "function applySearch(" in body
     assert "function showTab(" in body
     assert "function revealAnchorTarget(" in body
+    assert "evse-config-active-tab" in body
+    assert "rememberActiveTab" in body
+    assert "readActiveTab" in body
     # Setup checklist links to a heading inside a category panel must reveal
     # the panel before scrolling to the anchor.
     assert "target.closest('.config-section[data-config-group]')" in body
