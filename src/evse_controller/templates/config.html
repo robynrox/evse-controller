@@ -29,6 +29,20 @@
     .config-main .config-section h3 {
         margin-top: 22px;
     }
+    .simulator-settings {
+        background: #f4f8fd;
+        border: 1px solid #cfe0f2;
+        border-radius: 6px;
+        padding: 12px 14px;
+        margin-bottom: 16px;
+    }
+    .simulator-settings h3 {
+        margin: 0 0 10px;
+        font-size: 1rem;
+    }
+    .wallbox-simulator-disabled {
+        opacity: 0.55;
+    }
 
     #configForm > button[type="submit"] {
         position: sticky;
@@ -457,18 +471,65 @@
 <form id="configForm" method="POST">
     <div class="config-section" id="wallbox" data-config-group="wallbox">
         <h2>Wallbox Configuration</h2>
+        {% set simulator_on = config.wallbox.get('use_simulator', False) %}
+        <div class="form-group">
+            <label class="checkbox-label">
+                <input type="checkbox" id="wallbox_use_simulator"
+                       name="wallbox[use_simulator]"
+                       {% if simulator_on %}checked{% endif %}>
+                Use Wallbox simulator (dry run — no live Wallbox connection)
+            </label>
+            <small>
+                Runs the simulated Wallbox so you can observe learning,
+                pricing and load-follow behaviour without controlling real
+                hardware. Live-connection fields below are disabled and kept
+                for when you switch back.
+            </small>
+        </div>
+        <div id="wallbox-simulator-settings" class="simulator-settings"
+             {% if not simulator_on %}hidden{% endif %}>
+            <h3>Simulator settings</h3>
+            <div class="form-group">
+                <label for="simulator_initial_battery_level">Initial battery level (%):</label>
+                <input type="number" id="simulator_initial_battery_level"
+                       name="simulator[initial_battery_level]"
+                       value="{{ config.wallbox.simulator.initial_battery_level }}"
+                       min="0" max="100" step="0.1"
+                       {% if not simulator_on %}disabled{% endif %}>
+            </div>
+            <div class="form-group">
+                <label for="simulator_battery_capacity">Battery capacity (kWh):</label>
+                <input type="number" id="simulator_battery_capacity"
+                       name="simulator[battery_capacity]"
+                       value="{{ config.wallbox.simulator.battery_capacity_kwh }}"
+                       min="1" max="1000" step="0.1"
+                       {% if not simulator_on %}disabled{% endif %}>
+            </div>
+            <div class="form-group">
+                <label for="simulator_speed">Simulation speed (1 = real time, 60 = 60×):</label>
+                <input type="number" id="simulator_speed"
+                       name="simulator[speed]"
+                       value="{{ config.wallbox.simulator.simulation_speed }}"
+                       min="1" max="10000" step="1"
+                       {% if not simulator_on %}disabled{% endif %}>
+            </div>
+        </div>
         <div class="form-group">
             <label for="wallbox_url">Wallbox address (IP or hostname):</label>
-            <input type="text" id="wallbox_url" name="wallbox[url]" value="{{ config.wallbox.url }}" required>
+            <input type="text" id="wallbox_url" name="wallbox[url]"
+                   value="{{ config.wallbox.url }}" required
+                   {% if simulator_on %}disabled{% endif %}>
             <button type="button" class="test-connection" data-kind="wallbox"
-                    data-source="wallbox_url" data-result="wallbox-test-result">Test</button>
+                    data-source="wallbox_url" data-result="wallbox-test-result"
+                    {% if simulator_on %}disabled{% endif %}>Test</button>
             <span id="wallbox-test-result" class="connection-result"></span>
         </div>
         <div class="form-group">
             <label for="wallbox_hostname">Fallback hostname (optional):</label>
             <input type="text" id="wallbox_hostname" name="wallbox[address][hostname]"
                    value="{{ config.wallbox.address.hostname }}"
-                   placeholder="WB123456.local">
+                   placeholder="WB123456.local"
+                   {% if simulator_on %}disabled{% endif %}>
             <small>
                 The stable name to resolve if the IP above stops responding.
                 The IP is preferred while it works; a verified fallback updates
@@ -479,7 +540,8 @@
             <label>
                 <input type="checkbox" id="wallbox_prefer_ip"
                        name="wallbox[address][prefer_ip]"
-                       {% if config.wallbox.address.prefer_ip %}checked{% endif %}>
+                       {% if config.wallbox.address.prefer_ip %}checked{% endif %}
+                       {% if simulator_on %}disabled{% endif %}>
                 Prefer the IP address while it is healthy
             </label>
         </div>
@@ -487,22 +549,27 @@
             <label for="wallbox_identity">Wallbox serial/identity (optional):</label>
             <input type="text" id="wallbox_identity" name="wallbox[address][identity]"
                    value="{{ config.wallbox.address.identity }}"
-                   placeholder="123456">
+                   placeholder="123456"
+                   {% if simulator_on %}disabled{% endif %}>
             <small>Used to verify a fallback address; derived from the hostname when possible.</small>
         </div>
         <div class="form-group">
             <label for="wallbox_username">Username (for auto-restart and OCPP state read/write functions):</label>
-            <input type="text" id="wallbox_username" name="wallbox[username]" value="{{ config.wallbox.username }}">
+            <input type="text" id="wallbox_username" name="wallbox[username]"
+                   value="{{ config.wallbox.username }}"
+                   {% if simulator_on %}disabled{% endif %}>
         </div>
         <div class="form-group">
             <label for="wallbox_password">Password (for auto-restart and OCPP state read/write functions):</label>
-            <input type="password" id="wallbox_password" name="wallbox[password]" value="{{ config.wallbox.password }}"
-                autocomplete="off">
+            <input type="password" id="wallbox_password" name="wallbox[password]"
+                   value="{{ config.wallbox.password }}" autocomplete="off"
+                   {% if simulator_on %}disabled{% endif %}>
         </div>
         <div class="form-group">
             <label for="wallbox_serial">Serial Number:</label>
-            <input type="number" id="wallbox_serial" name="wallbox[serial]" value="{{ config.wallbox.serial }}"
-                class="no-spinner">
+            <input type="number" id="wallbox_serial" name="wallbox[serial]"
+                   value="{{ config.wallbox.serial }}" class="no-spinner"
+                   {% if simulator_on %}disabled{% endif %}>
         </div>
         {% if hardware_limits is defined %}
         <div class="form-group">
@@ -533,6 +600,7 @@
                     <input type="checkbox" id="wallbox_limit_override"
                            name="wallbox[limit_override]"
                            {% if config.wallbox.limit_override %}checked{% endif %}
+                           {% if simulator_on %}disabled{% endif %}
                            onchange="if (this.checked) { return confirm('Allow the configured currents and export power to exceed the detected hardware limits? Only do this if the detected register value is known to be wrong. The charger will still apply its own protection.'); }">
                     Override detected limits with the configured values
                 </label>
@@ -1770,6 +1838,15 @@
     function setFieldValue(fieldId, value) {
         const field = document.getElementById(fieldId);
         if (!field) return;
+        if (fieldId === 'wallbox_url') {
+            const simulator = document.getElementById(
+                'wallbox_use_simulator'
+            );
+            if (simulator && simulator.checked) {
+                simulator.checked = false;
+                applyWallboxSimulatorState();
+            }
+        }
         field.value = value;
         field.focus();
     }
@@ -2100,7 +2177,12 @@
         const wallboxState = wallboxNode
             ? wallboxNode.dataset.connection
             : '';
-        const simulator = wallbox.toLowerCase() === 'simulator';
+        const simulatorToggle = document.getElementById(
+            'wallbox_use_simulator'
+        );
+        const simulator = Boolean(
+            simulatorToggle && simulatorToggle.checked
+        ) || wallbox.toLowerCase() === 'simulator';
         if (!wallbox) {
             setupSet('wallbox', false, 'Enter the Wallbox address');
         } else if (wallboxState === 'failed') {
@@ -2191,12 +2273,56 @@
         }
     }
 
+    function applyWallboxSimulatorState() {
+        const toggle = document.getElementById('wallbox_use_simulator');
+        if (!toggle) return;
+        const on = toggle.checked;
+        const liveIds = [
+            'wallbox_url', 'wallbox_hostname', 'wallbox_prefer_ip',
+            'wallbox_identity', 'wallbox_username', 'wallbox_password',
+            'wallbox_serial', 'wallbox_limit_override'
+        ];
+        liveIds.forEach(id => {
+            const element = document.getElementById(id);
+            if (!element) return;
+            element.disabled = on;
+            const group = element.closest('.form-group');
+            if (group) {
+                group.classList.toggle(
+                    'wallbox-simulator-disabled', on
+                );
+            }
+        });
+        const testButton = document.querySelector(
+            '#wallbox .test-connection[data-kind="wallbox"]'
+        );
+        if (testButton) testButton.disabled = on;
+        const settings = document.getElementById(
+            'wallbox-simulator-settings'
+        );
+        if (settings) {
+            settings.hidden = !on;
+            settings.querySelectorAll('input, select').forEach(element => {
+                element.disabled = !on;
+            });
+        }
+    }
+
     const configForm = document.getElementById('configForm');
     if (configForm) {
         configForm.querySelectorAll('input, select').forEach(element => {
             element.addEventListener('input', setupUpdate);
             element.addEventListener('change', setupUpdate);
         });
+        const simulatorToggle = document.getElementById(
+            'wallbox_use_simulator'
+        );
+        if (simulatorToggle) {
+            simulatorToggle.addEventListener(
+                'change', applyWallboxSimulatorState
+            );
+        }
+        applyWallboxSimulatorState();
     }
     setupUpdate();
 </script>

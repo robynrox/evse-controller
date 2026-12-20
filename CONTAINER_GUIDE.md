@@ -278,6 +278,11 @@ container and waits for health. If the new image does not become healthy, it
 retags the previous image and starts that instead. The pre-update backup stays
 in `backups/`.
 
+After `./deploy/evse-container.sh build`, run
+`./deploy/evse-container.sh update` (or `docker compose up -d --force-recreate`)
+to recreate the container with the new image. `restart` only restarts the
+existing container and keeps its current image.
+
 To test code from a local checkout, switch to the branch and run
 `./deploy/evse-container.sh build` once, followed by
 `./deploy/evse-container.sh update`. `build` records local-build mode in

@@ -2084,6 +2084,16 @@ class Config:
         return {
             'wallbox': {
                 'url': self.WALLBOX_URL,
+                'use_simulator': self.USE_WALLBOX_SIMULATOR,
+                'simulator': {
+                    'initial_battery_level': (
+                        self.SIMULATOR_INITIAL_BATTERY_LEVEL
+                    ),
+                    'battery_capacity_kwh': (
+                        self.SIMULATOR_BATTERY_CAPACITY_KWH
+                    ),
+                    'simulation_speed': self.SIMULATOR_SPEED,
+                },
                 'username': self.WALLBOX_USERNAME,
                 'password': self.WALLBOX_PASSWORD,
                 'serial': self.WALLBOX_SERIAL,

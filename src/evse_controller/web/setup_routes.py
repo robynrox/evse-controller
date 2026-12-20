@@ -92,10 +92,13 @@ def _current_values() -> dict[str, str]:
     else:
         control = "preview"
     wallbox_url = str(config.WALLBOX_URL or "")
-    if config.USE_WALLBOX_SIMULATOR:
-        wallbox_url = "simulator"
+    legacy_simulator = wallbox_url.strip().lower() in (
+        "simulator", "simulated"
+    )
+    simulator = bool(config.USE_WALLBOX_SIMULATOR) or legacy_simulator
     values = {
-        "wallbox_url": wallbox_url,
+        "wallbox_url": "" if legacy_simulator else wallbox_url,
+        "use_wallbox_simulator": "1" if simulator else "",
         "wallbox_serial": (
             "" if config.WALLBOX_SERIAL in (None, "") else str(config.WALLBOX_SERIAL)
         ),
@@ -131,8 +134,13 @@ def _current_values() -> dict[str, str]:
 def _submitted_values() -> dict[str, str]:
     values = _current_values()
     for key in values:
+        if key == "use_wallbox_simulator":
+            continue
         if key in request.form:
             values[key] = str(request.form.get(key) or "").strip()
+    values["use_wallbox_simulator"] = (
+        "1" if request.form.get("use_wallbox_simulator") else ""
+    )
     return values
 
 
@@ -180,8 +188,15 @@ def _validate(
     errors: list[tuple[int, str]] = []
     parsed: dict[str, Any] = {}
 
-    if not values["wallbox_url"]:
-        errors.append((1, "Enter the Wallbox address or 'simulator'."))
+    wallbox_text = values["wallbox_url"].strip()
+    simulator = (
+        values.get("use_wallbox_simulator") == "1"
+        or wallbox_text.lower() in ("simulator", "simulated")
+    )
+    if not simulator and not wallbox_text:
+        errors.append(
+            (1, "Enter the Wallbox address or select the simulator.")
+        )
     if not (values["shelly_url"] or values["shelly_secondary_url"]):
         errors.append((1, "Enter at least one Shelly address."))
     for key, label in (
@@ -271,10 +286,15 @@ def _validate(
 
 def _save(values: dict[str, str], parsed: dict[str, Any]) -> None:
     wallbox = values["wallbox_url"].strip()
-    if wallbox.lower() in ("simulator", "simulated"):
+    legacy_simulator = wallbox.lower() in ("simulator", "simulated")
+    simulator = (
+        values.get("use_wallbox_simulator") == "1" or legacy_simulator
+    )
+    if simulator:
         config.USE_WALLBOX_SIMULATOR = True
-        config.WALLBOX_URL = ""
-        config.WALLBOX_HOSTNAME = ""
+        if legacy_simulator:
+            config.WALLBOX_URL = ""
+            config.WALLBOX_HOSTNAME = ""
     else:
         config.USE_WALLBOX_SIMULATOR = False
         config.WALLBOX_URL = wallbox

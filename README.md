@@ -430,6 +430,21 @@ offered there but is not part of the wizard. A controller process that is
 already running may need a restart to pick up the new hardware addresses and
 learning mode.
 
+### Wallbox simulator mode
+
+Fresh installs and the setup wizard support an explicit **Use Wallbox
+simulator** checkbox in the Wallbox section. When selected, the controller
+uses the built-in simulated Wallbox (no live Wallbox connection, no Modbus or
+OCPP commands) so you can watch learning, tariff decisions and load-following
+behaviour before allowing real control. Wallbox address, fallback hostname,
+identity, credentials, serial and the hardware-limit override are disabled
+and retained while simulator mode is selected, so clearing the checkbox
+restores the stored live settings. The config page also exposes the simulator's
+initial battery level, battery capacity and simulation speed. The setup
+checklist treats simulator mode as a configured Wallbox with the detail
+`Simulator (testing)`. Typing `simulator` in an older address field remains
+accepted for compatibility.
+
 ### Configuration Options
 
 Detailed explanation of each configuration option:

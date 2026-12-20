@@ -1028,6 +1028,22 @@ completed fixes.
   tab. The page is wider (up to 1440px) with responsive collapse to two columns
   and then one. Tests: `tests/test_config_page_visibility.py` covers the
   navigation/search markup and category mapping.
+- **Explicit Wallbox simulator configuration.** The Wallbox config card and
+  setup wizard now expose a dedicated `wallbox[use_simulator]` /
+  `use_wallbox_simulator` checkbox instead of overloading the address string.
+  Selecting it disables and dims the live address, fallback hostname,
+  identity, credentials, serial and hardware-limit override while retaining
+  their stored values; the config card also exposes simulator initial battery
+  level, capacity and speed (`simulator[*]`; the POST handler validates
+  bounds). `Config.as_dict()` now includes `wallbox.use_simulator` and
+  `wallbox.simulator`, and the setup checklist marks an explicit simulator as
+  a ready Wallbox (`Simulator (testing)`). The setup wizard preserves a stored
+  live address while simulator mode is checked, and supports the legacy
+  literal `simulator` address. Tests cover both pages, config serialization
+  and checklist behaviour. Also clarified the container helper's
+  `build`/`restart`/`update` distinction: after `build`, use `update` (or
+  `--force-recreate`) to run the new image; `restart` reuses the existing
+  image.
 - **Discovery default scan network for containers.** Fresh container installs
   have no configured LAN addresses, so the scanner previously saw only
   Docker's bridge. Both the setup wizard and config page now pre-fill

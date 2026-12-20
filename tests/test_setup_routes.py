@@ -1,6 +1,7 @@
 """Guided first-run setup wizard."""
 
 from pathlib import Path
+import re
 
 from flask import Flask
 import pytest
@@ -213,7 +214,58 @@ def test_setup_page_uses_the_simulator(isolated_config):
     assert response.status_code == 302
     assert isolated_config.USE_WALLBOX_SIMULATOR is True
     assert isolated_config.WALLBOX_URL == ""
-    assert 'value="simulator"' in page.get_data(as_text=True)
+    body = page.get_data(as_text=True)
+    assert 'id="setup_use_wallbox_simulator"' in body
+    checkbox = re.search(
+        r'<input[^>]*id="setup_use_wallbox_simulator"[^>]*>', body, re.S
+    )
+    assert checkbox is not None
+    assert "checked" in checkbox.group(0)
+
+
+def test_setup_page_simulator_checkbox_works_without_an_address(
+    isolated_config,
+):
+    app = _app()
+
+    with app.test_client() as client:
+        response = client.post(
+            "/setup",
+            data=_form(
+                wallbox_url="",
+                use_wallbox_simulator="1",
+            ),
+        )
+
+    assert response.status_code == 302
+    assert isolated_config.USE_WALLBOX_SIMULATOR is True
+
+
+def test_setup_page_preserves_live_address_when_simulator_selected(
+    isolated_config,
+):
+    isolated_config.WALLBOX_URL = "192.168.1.180"
+    app = _app()
+
+    with app.test_client() as client:
+        response = client.post(
+            "/setup",
+            data=_form(
+                wallbox_url="192.168.1.180",
+                use_wallbox_simulator="1",
+            ),
+        )
+        page = client.get("/setup")
+
+    assert response.status_code == 302
+    assert isolated_config.USE_WALLBOX_SIMULATOR is True
+    assert isolated_config.WALLBOX_URL == "192.168.1.180"
+    body = page.get_data(as_text=True)
+    url_input = re.search(
+        r'<input[^>]*id="wallbox_url"[^>]*>', body, re.S
+    )
+    assert url_input is not None
+    assert "disabled" in url_input.group(0)
 
 
 def test_setup_page_requires_an_evse_monitor(isolated_config):

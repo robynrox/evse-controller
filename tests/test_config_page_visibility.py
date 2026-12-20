@@ -71,6 +71,39 @@ def test_discovery_and_connection_tests_are_on_the_config_page(app):
     assert body.count('data-kind="shelly"') >= 2
 
 
+def test_wallbox_simulator_checkbox_and_settings_are_on_the_config_page(
+    app, monkeypatch
+):
+    monkeypatch.setattr(config, "USE_WALLBOX_SIMULATOR", False)
+    body = _render(app, "iog_agile")
+    assert 'id="wallbox_use_simulator"' in body
+    assert 'name="wallbox[use_simulator]"' in body
+    assert 'id="wallbox-simulator-settings"' in body
+    assert 'name="simulator[initial_battery_level]"' in body
+    assert 'name="simulator[battery_capacity]"' in body
+    assert 'name="simulator[speed]"' in body
+    assert "Use Wallbox simulator" in body
+
+    monkeypatch.setattr(config, "USE_WALLBOX_SIMULATOR", True)
+    body = _render(app, "iog_agile")
+    checkbox = re.search(
+        r'<input[^>]*id="wallbox_use_simulator"[^>]*>', body, re.S
+    )
+    assert checkbox is not None
+    assert "checked" in checkbox.group(0)
+    url_input = re.search(
+        r'<input[^>]*id="wallbox_url"[^>]*>', body, re.S
+    )
+    assert url_input is not None
+    assert "disabled" in url_input.group(0)
+    assert 'id="wallbox-simulator-settings"' in body
+    assert "hidden" not in re.search(
+        r'<div[^>]*id="wallbox-simulator-settings"[^>]*>',
+        body,
+        re.S,
+    ).group(0)
+
+
 def test_config_sections_have_checklist_anchors(app):
     body = _render(app, "iog_agile")
 
