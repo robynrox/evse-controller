@@ -345,12 +345,16 @@ Every address field also has a **Test** button:
 - the Shelly test fetches `/status` and reports the number of meters and the
   total power if the device is a Shelly EM.
 
-The scan uses the local interfaces **plus the network of any Wallbox or Shelly
-address already in the config**. That auto-seed matters in a container, where
-the only visible interface is often the Docker bridge: the controller can
-still reach `192.168.1.x`, but it has no reason to scan that subnet unless the
-configured device addresses point there. If the config is empty, enter the LAN
-subnet (for example `192.168.1.0/24`) in the **Extra networks** field.
+The scan uses the local interfaces, the **Scan networks** field (pre-filled
+with `192.168.1.0/24` for a typical home LAN) and the network of any Wallbox or
+Shelly address already in the config. The default matters in a container,
+where the only visible interface is often the Docker bridge: the controller
+can still reach the home LAN, but it has no reason to scan that subnet unless
+it is seeded. Change the field for a different subnet; space/comma-separated
+networks are accepted. The default can also be overridden by setting
+`EVSE_SCAN_NETWORKS` (for example in `.env` for Compose) to one or more
+networks. A fresh config therefore finds LAN devices without needing any
+previously entered addresses.
 
 Use the test before saving. A discovered address can still be the wrong device,
 and a valid Shelly that is not an EM will be reported as reachable but without
@@ -378,11 +382,21 @@ tariff and prices, the SoC floors and the control mode. The card disappears
 once the blocking hardware items are ready and the review values are valid.
 
 The configuration page itself carries a live **Setup checklist** in a sticky
-right-hand column (above the form on narrow screens). Each item is red until
+right-hand column (below the form on narrow screens). Each item is red until
 the relevant fields are valid and turns green with new wording when they are.
 Connection-test success or failure is reflected in the Wallbox and monitor
 items, and the summary line reports how many items still need attention. This
 is the working checklist; the dashboard card is the reminder.
+
+The settings are grouped into categories in a sticky left-hand navigation
+panel: Wallbox, Shelly & monitors, EV & charging, Battery & SoC, Tariff &
+pricing, Learning & DP, OCPP handoff, Integrations, and Dashboard & logs.
+Selecting a category shows only its settings on the right, and the selected
+category is remembered across saves and reloads. The **Find a setting** box
+filters settings across every category, shows matching counts on the
+categories, opens matching advanced disclosures, and leaves the form values
+intact while searching. Setup-checklist links to a section inside another
+category switch to that category before scrolling.
 
 ### First-run setup wizard
 
@@ -416,6 +430,21 @@ the configuration page and EV Readiness. The optional EV readiness target is
 offered there but is not part of the wizard. A controller process that is
 already running may need a restart to pick up the new hardware addresses and
 learning mode.
+
+### Wallbox simulator mode
+
+Fresh installs and the setup wizard support an explicit **Use Wallbox
+simulator** checkbox in the Wallbox section. When selected, the controller
+uses the built-in simulated Wallbox (no live Wallbox connection, no Modbus or
+OCPP commands) so you can watch learning, tariff decisions and load-following
+behaviour before allowing real control. Wallbox address, fallback hostname,
+identity, credentials, serial and the hardware-limit override are disabled
+and retained while simulator mode is selected, so clearing the checkbox
+restores the stored live settings. The config page also exposes the simulator's
+initial battery level, battery capacity and simulation speed. The setup
+checklist treats simulator mode as a configured Wallbox with the detail
+`Simulator (testing)`. Typing `simulator` in an older address field remains
+accepted for compatibility.
 
 ### Configuration Options
 

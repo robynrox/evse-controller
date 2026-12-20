@@ -79,6 +79,7 @@ from evse_controller.web.battery_telemetry_routes import (
 from evse_controller.web.discovery_routes import (
     register_discovery_routes,
 )
+from evse_controller.discovery_service import default_scan_networks
 from evse_controller.web.setup_checklist import (
     build_setup_checklist,
     setup_is_incomplete,
@@ -630,32 +631,59 @@ def config_page():
         try:
             from evse_controller.utils.logging_config import info as log_info
             log_info(f"DEBUG: Config POST - form keys: {list(request.form.keys())}")
-            # Update Wallbox settings
-            config.WALLBOX_URL = request.form.get('wallbox[url]')
-            if request.form.get('wallbox[username]'):  # Only update if provided
-                config.WALLBOX_USERNAME = request.form.get('wallbox[username]')
-            if request.form.get('wallbox[password]'):  # Only update if provided
-                config.WALLBOX_PASSWORD = request.form.get('wallbox[password]')
-            serial = request.form.get('wallbox[serial]')
-            if serial:
-                config.WALLBOX_SERIAL = int(serial)
-            if 'wallbox[address][hostname]' in request.form:
-                config.WALLBOX_HOSTNAME = request.form.get(
-                    'wallbox[address][hostname]', ''
-                )
-            if 'wallbox[address][identity]' in request.form:
-                config.WALLBOX_IDENTITY = request.form.get(
-                    'wallbox[address][identity]', ''
-                )
-            if 'wallbox[address][prefer_ip]' in request.form:
-                config.WALLBOX_PREFER_IP = (
-                    request.form.get('wallbox[address][prefer_ip]') == 'on'
-                )
-            
-            # Explicit escape hatch for a capability register known to be wrong.
-            config.WALLBOX_LIMIT_OVERRIDE = (
-                request.form.get('wallbox[limit_override]') == 'on'
+            # Update Wallbox settings.  The explicit simulator checkbox
+            # disables the live-connection fields in the form; preserve the
+            # stored live address/credentials so unticking it later restores
+            # them.  A literal "simulator" URL is still accepted as a legacy
+            # spelling of the same setting.
+            use_simulator = (
+                request.form.get('wallbox[use_simulator]') == 'on'
             )
+            wallbox_url = str(
+                request.form.get('wallbox[url]') or ''
+            ).strip()
+            if wallbox_url.lower() in ('simulator', 'simulated'):
+                use_simulator = True
+                wallbox_url = ''
+            config.USE_WALLBOX_SIMULATOR = use_simulator
+            if use_simulator:
+                if wallbox_url:
+                    config.WALLBOX_URL = wallbox_url
+                else:
+                    current_url = str(config.WALLBOX_URL or '').strip()
+                    if current_url.lower() in ('simulator', 'simulated'):
+                        config.WALLBOX_URL = ''
+                        config.WALLBOX_HOSTNAME = ''
+            else:
+                if not wallbox_url:
+                    raise ValueError(
+                        "Enter a Wallbox address or select the simulator"
+                    )
+                config.WALLBOX_URL = wallbox_url
+                if request.form.get('wallbox[username]'):  # Only update if provided
+                    config.WALLBOX_USERNAME = request.form.get('wallbox[username]')
+                if request.form.get('wallbox[password]'):  # Only update if provided
+                    config.WALLBOX_PASSWORD = request.form.get('wallbox[password]')
+                serial = request.form.get('wallbox[serial]')
+                if serial:
+                    config.WALLBOX_SERIAL = int(serial)
+                if 'wallbox[address][hostname]' in request.form:
+                    config.WALLBOX_HOSTNAME = request.form.get(
+                        'wallbox[address][hostname]', ''
+                    )
+                if 'wallbox[address][identity]' in request.form:
+                    config.WALLBOX_IDENTITY = request.form.get(
+                        'wallbox[address][identity]', ''
+                    )
+                if 'wallbox[address][prefer_ip]' in request.form:
+                    config.WALLBOX_PREFER_IP = (
+                        request.form.get('wallbox[address][prefer_ip]') == 'on'
+                    )
+
+                # Explicit escape hatch for a capability register known to be wrong.
+                config.WALLBOX_LIMIT_OVERRIDE = (
+                    request.form.get('wallbox[limit_override]') == 'on'
+                )
 
             # Update Wallbox current limits
             max_charge_current = request.form.get('wallbox[max_charge_current]')
@@ -918,14 +946,38 @@ def config_page():
             config.FILE_LOGGING = request.form.get('logging[file_level]', 'INFO')
             config.CONSOLE_LOGGING = request.form.get('logging[console_level]', 'WARNING')
 
-            # Update simulator settings
-            config.SIMULATOR_BATTERY_CAPACITY_KWH = _form_float(
-                request.form.get('simulator[battery_capacity]'),
-                config.SIMULATOR_BATTERY_CAPACITY_KWH,
-            )
-            config.SIMULATOR_SPEED = _form_int(
-                request.form.get('simulator[speed]'), config.SIMULATOR_SPEED
-            )
+            # Update simulator settings (only submitted while simulator mode
+            # is enabled; otherwise the stored values stay intact).
+            if 'simulator[initial_battery_level]' in request.form:
+                initial_level = _form_float(
+                    request.form.get('simulator[initial_battery_level]'),
+                    config.SIMULATOR_INITIAL_BATTERY_LEVEL,
+                )
+                if not 0.0 <= initial_level <= 100.0:
+                    raise ValueError(
+                        "Simulator initial battery level must be between 0 and 100%"
+                    )
+                config.SIMULATOR_INITIAL_BATTERY_LEVEL = initial_level
+            if 'simulator[battery_capacity]' in request.form:
+                capacity = _form_float(
+                    request.form.get('simulator[battery_capacity]'),
+                    config.SIMULATOR_BATTERY_CAPACITY_KWH,
+                )
+                if not 1.0 <= capacity <= 1000.0:
+                    raise ValueError(
+                        "Simulator battery capacity must be between 1 and 1000 kWh"
+                    )
+                config.SIMULATOR_BATTERY_CAPACITY_KWH = capacity
+            if 'simulator[speed]' in request.form:
+                speed = _form_int(
+                    request.form.get('simulator[speed]'),
+                    config.SIMULATOR_SPEED,
+                )
+                if not 1 <= speed <= 10000:
+                    raise ValueError(
+                        "Simulator speed must be between 1 and 10000"
+                    )
+                config.SIMULATOR_SPEED = speed
 
             # Update Intelligent Octopus Go tariff parameters
             config.IOCTGO_BATTERY_CAPACITY_KWH = _form_float(
@@ -1476,7 +1528,10 @@ def config_page():
                                hardware_limits=hardware_limits,
                                setup_checklist=setup_checklist,
                                solver_version=SOLVER_VERSION,
-                               live_model_job=live_model_fit.latest_job())
+                               live_model_job=live_model_fit.latest_job(),
+                               default_discovery_networks=", ".join(
+                                   default_scan_networks()
+                               ))
     except Exception as e:
         logging.error(f"Error loading configuration page: {str(e)}")
         flash(f'Error loading configuration: {str(e)}', 'error')

@@ -196,8 +196,12 @@ will normally select 5001 and 5002 instead.
 
 Discovery can be unreliable in bridge mode because broadcast traffic does not
 cross the Docker bridge. Outbound Modbus and HTTP to configured addresses still
-work. If the scan finds nothing, enter the address manually or use
-`--host-network`.
+work. The setup wizard and config page default their **Scan networks** field to
+`192.168.1.0/24`, so a fresh container can unicast-scan a typical home LAN
+without any configured addresses. Change that field for a different subnet;
+configured device subnets are added automatically. Set
+`EVSE_SCAN_NETWORKS="192.168.1.0/24"` in `.env` to change the default, or run
+with `--host-network` on a Linux/Pi host for full mDNS discovery.
 
 ## Persistent data
 
@@ -273,6 +277,11 @@ the install or `build` command selected local-build mode), recreates the
 container and waits for health. If the new image does not become healthy, it
 retags the previous image and starts that instead. The pre-update backup stays
 in `backups/`.
+
+After `./deploy/evse-container.sh build`, run
+`./deploy/evse-container.sh update` (or `docker compose up -d --force-recreate`)
+to recreate the container with the new image. `restart` only restarts the
+existing container and keeps its current image.
 
 To test code from a local checkout, switch to the branch and run
 `./deploy/evse-container.sh build` once, followed by

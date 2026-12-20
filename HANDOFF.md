@@ -1012,6 +1012,52 @@ completed fixes.
   legacy bulk-discharge, strategy and grid-import threshold fields are hidden
   and retained only for old controllers. Unused `target_soc_at_cheap_start`
   and `tariffs.ioctgo.min_discharge_current` settings were removed.
+- **Config category navigation and search (branch
+  `feature/config-panel-layout`, based on `release/v1.2.0`).** The config
+  page now has a sticky left-hand category navigator (Wallbox, Shelly &
+  monitors, EV & charging, Battery & SoC, Tariff & pricing, Learning & DP,
+  OCPP handoff, Integrations, Dashboard & logs) with only the selected
+  category's sections shown in the form on the right. A client-side **Find a
+  setting** search filters form groups across all categories, shows per-tab
+  match counts, opens matching `<details>` disclosures, and restores the
+  selected category view when cleared. Hidden inputs stay enabled and are
+  still submitted; browser `invalid` events switch to the category containing
+  the invalid field. Existing setup-checklist anchors reveal the containing
+  category before scrolling. All 18 server-rendered sections carry a
+  `data-config-group`; sections absent for a tariff hide their empty category
+  tab. The page is wider (up to 1440px) with responsive collapse to two columns
+  and then one. The selected category is stored in `localStorage` under
+  `evse-config-active-tab` so a form save/reload keeps the user on the same
+  setting set. The hybrid-arc field is labelled **Floor-plus-follow discharge
+  arcs** and explains that fixed and gated follow arcs are always available;
+  the switch only adds the extra unconditional floor-plus-follow family.
+  Tests: `tests/test_config_page_visibility.py` covers the navigation/search
+  markup and category mapping.
+- **Explicit Wallbox simulator configuration.** The Wallbox config card and
+  setup wizard now expose a dedicated `wallbox[use_simulator]` /
+  `use_wallbox_simulator` checkbox instead of overloading the address string.
+  Selecting it disables and dims the live address, fallback hostname,
+  identity, credentials, serial and hardware-limit override while retaining
+  their stored values; the config card also exposes simulator initial battery
+  level, capacity and speed (`simulator[*]`; the POST handler validates
+  bounds). `Config.as_dict()` now includes `wallbox.use_simulator` and
+  `wallbox.simulator`, and the setup checklist marks an explicit simulator as
+  a ready Wallbox (`Simulator (testing)`). The setup wizard preserves a stored
+  live address while simulator mode is checked, and supports the legacy
+  literal `simulator` address. Tests cover both pages, config serialization
+  and checklist behaviour. Also clarified the container helper's
+  `build`/`restart`/`update` distinction: after `build`, use `update` (or
+  `--force-recreate`) to run the new image; `restart` reuses the existing
+  image.
+- **Discovery default scan network for containers.** Fresh container installs
+  have no configured LAN addresses, so the scanner previously saw only
+  Docker's bridge. Both the setup wizard and config page now pre-fill
+  **Scan networks** with `192.168.1.0/24`; if no explicit or configured
+  networks are supplied, `discovery_service.default_scan_networks()` also
+  falls back to that subnet. `EVSE_SCAN_NETWORKS` overrides the default (passed
+  through Compose from `.env`), and multiple space/comma-separated networks
+  are accepted. Tests cover fallback, override and UI prefill. Discovery
+  still scans port 502 for a Wallbox regardless of the saved simulator flag.
 - Local full test suite: **1193 passed, 1 skipped, 24 subtests passed**.
 - No PR: `gh` is not authenticated on this machine (`HTTP 401`).
 

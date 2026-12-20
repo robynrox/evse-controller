@@ -384,6 +384,8 @@ build_cmd() {
     # Subsequent updates must rebuild from this checkout instead of pulling
     # the published image and silently replacing the local build.
     set_env EVSE_IMAGE_MODE build
+    echo "Image built. Run './deploy/evse-container.sh update' (or recreate" >&2
+    echo "the container) to use it; 'restart' keeps the existing image." >&2
 }
 
 update_cmd() {
@@ -525,11 +527,11 @@ Commands:
   update               Back up, pull the configured image and roll back if unhealthy
   up                   Start the service in the background
   down                 Stop and remove the service (the data volume is kept)
-  restart              Restart the service
+  restart              Restart the existing container (does not apply a rebuilt image)
   status               Show container status
   logs                 Follow the controller logs
   pull                 Pull the configured image
-  build                Build the image from this source tree and use local rebuilds for updates
+  build                Build the image from this source tree (run update afterwards to use it)
   backup [file]        Archive the data volume (default: backups/<timestamp>.tar.gz)
   restore [--target DIR] <file>
                        Restore to the live volume, or extract into DIR for a

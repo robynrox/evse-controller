@@ -66,8 +66,42 @@ def test_discovery_and_connection_tests_are_on_the_config_page(app):
     assert 'id="discovery-start"' in body
     assert 'id="discovery-results"' in body
     assert 'id="discovery-networks"' in body
+    assert 'value="192.168.1.0/24"' in body
     assert 'data-kind="wallbox"' in body
     assert body.count('data-kind="shelly"') >= 2
+
+
+def test_wallbox_simulator_checkbox_and_settings_are_on_the_config_page(
+    app, monkeypatch
+):
+    monkeypatch.setattr(config, "USE_WALLBOX_SIMULATOR", False)
+    body = _render(app, "iog_agile")
+    assert 'id="wallbox_use_simulator"' in body
+    assert 'name="wallbox[use_simulator]"' in body
+    assert 'id="wallbox-simulator-settings"' in body
+    assert 'name="simulator[initial_battery_level]"' in body
+    assert 'name="simulator[battery_capacity]"' in body
+    assert 'name="simulator[speed]"' in body
+    assert "Use Wallbox simulator" in body
+
+    monkeypatch.setattr(config, "USE_WALLBOX_SIMULATOR", True)
+    body = _render(app, "iog_agile")
+    checkbox = re.search(
+        r'<input[^>]*id="wallbox_use_simulator"[^>]*>', body, re.S
+    )
+    assert checkbox is not None
+    assert "checked" in checkbox.group(0)
+    url_input = re.search(
+        r'<input[^>]*id="wallbox_url"[^>]*>', body, re.S
+    )
+    assert url_input is not None
+    assert "disabled" in url_input.group(0)
+    assert 'id="wallbox-simulator-settings"' in body
+    assert "hidden" not in re.search(
+        r'<div[^>]*id="wallbox-simulator-settings"[^>]*>',
+        body,
+        re.S,
+    ).group(0)
 
 
 def test_config_sections_have_checklist_anchors(app):
@@ -273,3 +307,68 @@ def test_planner_soc_step_resolution_is_an_advanced_select(app):
     assert "1001 states per slot" in body
     assert "201 states per slot" in body
     assert "101 states per slot" in body
+
+
+def test_config_checklist_checks_simulator_before_an_empty_address(app):
+    body = _render(app, "iog_agile")
+
+    simulator = body.find("setupSet('wallbox', true, 'Simulator (testing)')")
+    missing = body.find("setupSet('wallbox', false, 'Enter the Wallbox address')")
+    assert simulator != -1
+    assert missing != -1
+    assert simulator < missing
+
+
+def test_config_page_has_category_navigation_and_search(app):
+    body = _render(app, "iog_agile")
+
+    assert 'id="config-nav"' in body
+    assert 'id="config-search"' in body
+    assert 'placeholder="Search settings' in body
+    assert 'id="config-search-status"' in body
+    tabs = (
+        "wallbox",
+        "shelly",
+        "ev",
+        "battery",
+        "tariff",
+        "control",
+        "ocpp",
+        "integrations",
+        "system",
+    )
+    for tab in tabs:
+        assert f'data-config-tab="{tab}"' in body
+    assert body.count('class="config-tab"') == len(tabs)
+    assert body.count("config-tab-count") >= len(tabs)
+
+
+def test_every_config_section_belongs_to_a_navigation_category(app):
+    body = _render(app, "iog_agile")
+
+    section_tags = re.findall(
+        r'<div class="config-section"[^>]*>', body
+    )
+    assert section_tags
+    assert all("data-config-group=" in tag for tag in section_tags)
+    groups = set(
+        re.findall(r'data-config-group="([^"]+)"', body)
+    )
+    tabs = set(
+        re.findall(r'data-config-tab="([^"]+)"', body)
+    )
+    assert groups <= tabs
+
+
+def test_config_navigation_script_preserves_anchor_reveals(app):
+    body = _render(app, "iog_agile")
+
+    assert "function applySearch(" in body
+    assert "function showTab(" in body
+    assert "function revealAnchorTarget(" in body
+    assert "evse-config-active-tab" in body
+    assert "rememberActiveTab" in body
+    assert "readActiveTab" in body
+    # Setup checklist links to a heading inside a category panel must reveal
+    # the panel before scrolling to the anchor.
+    assert "target.closest('.config-section[data-config-group]')" in body

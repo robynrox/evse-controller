@@ -57,9 +57,14 @@ def test_blank_config_reports_the_blocking_items():
 
 def test_simulator_counts_as_a_configured_wallbox():
     items = _items(_config(WALLBOX_URL="simulator"))
-
     assert items["wallbox"].ready is True
     assert "Simulator" in items["wallbox"].detail
+
+    explicit = _items(
+        _config(WALLBOX_URL="", USE_WALLBOX_SIMULATOR=True)
+    )
+    assert explicit["wallbox"].ready is True
+    assert explicit["wallbox"].detail == "Simulator (testing)"
 
 
 def test_complete_hardware_hides_the_checklist():

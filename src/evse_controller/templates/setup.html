@@ -322,41 +322,64 @@
                 </div>
                 <div class="form-row">
                     <div>
-                        <label for="setup-discovery-networks">Extra networks (optional)</label>
+                        <label for="setup-discovery-networks">Scan networks</label>
                         <input type="text" id="setup-discovery-networks"
+                               value="{{ default_discovery_networks or '192.168.1.0/24' }}"
                                placeholder="192.168.1.0/24">
                         <small>
-                            Leave blank to scan local interfaces plus the
-                            networks of the configured device addresses.
+                            Defaults to 192.168.1.0/24 for a typical home LAN
+                            so a fresh container can find devices even though
+                            Docker's bridge hides the LAN interface. Change it
+                            for another subnet; configured device addresses
+                            are scanned as well.
                         </small>
                     </div>
                 </div>
                 <div id="setup-discovery-results" class="discovery-results"></div>
             </div>
 
+            {% set setup_simulator = values.use_wallbox_simulator %}
+            <div class="form-group">
+                <label class="checkbox-label">
+                    <input type="checkbox" id="setup_use_wallbox_simulator"
+                           name="use_wallbox_simulator" value="1"
+                           {% if setup_simulator %}checked{% endif %}>
+                    Use Wallbox simulator (dry run — no live Wallbox connection)
+                </label>
+                <small>
+                    Choose this to observe learning, tariff and load-follow
+                    behaviour before allowing the controller to control real
+                    hardware. Wallbox address and test fields below are
+                    disabled while it is selected.
+                </small>
+            </div>
             <div class="form-row">
                 <div>
                     <label for="wallbox_url">Wallbox address</label>
                     <input type="text" id="wallbox_url" name="wallbox_url"
                            value="{{ values.wallbox_url }}" required
-                           placeholder="192.168.1.180 or WB123456.local">
+                           placeholder="192.168.1.180 or WB123456.local"
+                           {% if setup_simulator %}disabled{% endif %}>
                     <button type="button" class="test-connection"
                             data-kind="wallbox" data-source="wallbox_url"
-                            data-result="wallbox-test-result">Test</button>
+                            data-result="wallbox-test-result"
+                            {% if setup_simulator %}disabled{% endif %}>Test</button>
                     <span id="wallbox-test-result" class="connection-result"></span>
-                    <small>Use <code>simulator</code> for a dry run.</small>
+                    <small>Or leave this blank if the simulator is selected.</small>
                 </div>
                 <div>
                     <label for="wallbox_serial">Wallbox serial (optional)</label>
                     <input type="text" id="wallbox_serial" name="wallbox_serial"
                            value="{{ values.wallbox_serial }}"
-                           placeholder="For OCPP/cloud features">
+                           placeholder="For OCPP/cloud features"
+                           {% if setup_simulator %}disabled{% endif %}>
                 </div>
                 <div>
                     <label for="wallbox_hostname">Fallback hostname (optional)</label>
                     <input type="text" id="wallbox_hostname" name="wallbox_hostname"
                            value="{{ values.wallbox_hostname }}"
-                           placeholder="WB123456.local">
+                           placeholder="WB123456.local"
+                           {% if setup_simulator %}disabled{% endif %}>
                 </div>
             </div>
 
@@ -659,8 +682,11 @@
 
     function validateSetupStep(step) {
         if (step === 1) {
-            if (!setupValue('wallbox_url')) {
-                return 'Enter the Wallbox address, or use "simulator" for a dry run.';
+            if (
+                !setupWallboxSimulatorActive() &&
+                !setupValue('wallbox_url')
+            ) {
+                return 'Enter the Wallbox address or select the Wallbox simulator.';
             }
             if (
                 !setupValue('shelly_url') &&
@@ -744,8 +770,16 @@
             list.appendChild(dt);
             list.appendChild(dd);
         };
-        add('Wallbox', setupValue('wallbox_url'));
-        if (setupValue('wallbox_serial')) {
+        add(
+            'Wallbox',
+            setupWallboxSimulatorActive()
+                ? 'Simulator (testing)'
+                : setupValue('wallbox_url')
+        );
+        if (
+            !setupWallboxSimulatorActive() &&
+            setupValue('wallbox_serial')
+        ) {
             add('Wallbox serial', setupValue('wallbox_serial'));
         }
         add('Shelly 1', setupValue('shelly_url'));
@@ -791,6 +825,13 @@
         add('Control', modeLabel);
         review.appendChild(list);
     }
+
+    if (setupUseWallboxSimulator) {
+        setupUseWallboxSimulator.addEventListener(
+            'change', setupApplyWallboxSimulator
+        );
+    }
+    setupApplyWallboxSimulator();
 
     if (setupForm) {
         showSetupStep(setupStep);
@@ -846,10 +887,35 @@
     const setupDiscoveryStatus = document.getElementById('setup-discovery-status');
     const setupDiscoveryResults = document.getElementById('setup-discovery-results');
     const setupDiscoveryNetworks = document.getElementById('setup-discovery-networks');
+    const setupUseWallboxSimulator = document.getElementById(
+        'setup_use_wallbox_simulator'
+    );
+
+    function setupWallboxSimulatorActive() {
+        return Boolean(
+            setupUseWallboxSimulator && setupUseWallboxSimulator.checked
+        );
+    }
+
+    function setupApplyWallboxSimulator() {
+        const on = setupWallboxSimulatorActive();
+        ['wallbox_url', 'wallbox_serial', 'wallbox_hostname'].forEach(id => {
+            const element = document.getElementById(id);
+            if (element) element.disabled = on;
+        });
+        const testButton = document.querySelector(
+            '#setupForm .test-connection[data-kind="wallbox"]'
+        );
+        if (testButton) testButton.disabled = on;
+    }
 
     function setupSetField(id, value) {
         const field = document.getElementById(id);
         if (!field) return;
+        if (id === 'wallbox_url' && setupWallboxSimulatorActive()) {
+            setupUseWallboxSimulator.checked = false;
+            setupApplyWallboxSimulator();
+        }
         field.value = value;
         field.focus();
     }
