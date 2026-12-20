@@ -2183,7 +2183,9 @@
         const simulator = Boolean(
             simulatorToggle && simulatorToggle.checked
         ) || wallbox.toLowerCase() === 'simulator';
-        if (!wallbox) {
+        if (simulator) {
+            setupSet('wallbox', true, 'Simulator (testing)');
+        } else if (!wallbox) {
             setupSet('wallbox', false, 'Enter the Wallbox address');
         } else if (wallboxState === 'failed') {
             setupSet(
@@ -2191,8 +2193,6 @@
                 false,
                 'Wallbox test failed — check the address'
             );
-        } else if (simulator) {
-            setupSet('wallbox', true, 'Simulator (testing)');
         } else if (wallboxState === 'ok') {
             setupSet(
                 'wallbox',

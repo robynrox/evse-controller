@@ -309,6 +309,16 @@ def test_planner_soc_step_resolution_is_an_advanced_select(app):
     assert "101 states per slot" in body
 
 
+def test_config_checklist_checks_simulator_before_an_empty_address(app):
+    body = _render(app, "iog_agile")
+
+    simulator = body.find("setupSet('wallbox', true, 'Simulator (testing)')")
+    missing = body.find("setupSet('wallbox', false, 'Enter the Wallbox address')")
+    assert simulator != -1
+    assert missing != -1
+    assert simulator < missing
+
+
 def test_config_page_has_category_navigation_and_search(app):
     body = _render(app, "iog_agile")
 
