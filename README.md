@@ -378,11 +378,20 @@ tariff and prices, the SoC floors and the control mode. The card disappears
 once the blocking hardware items are ready and the review values are valid.
 
 The configuration page itself carries a live **Setup checklist** in a sticky
-right-hand column (above the form on narrow screens). Each item is red until
+right-hand column (below the form on narrow screens). Each item is red until
 the relevant fields are valid and turns green with new wording when they are.
 Connection-test success or failure is reflected in the Wallbox and monitor
 items, and the summary line reports how many items still need attention. This
 is the working checklist; the dashboard card is the reminder.
+
+The settings are grouped into categories in a sticky left-hand navigation
+panel: Wallbox, Shelly & monitors, EV & charging, Battery & SoC, Tariff &
+pricing, Learning & DP, OCPP handoff, Integrations, and Dashboard & logs.
+Selecting a category shows only its settings on the right. The **Find a
+setting** box filters settings across every category, shows matching counts on
+the categories, opens matching advanced disclosures, and leaves the form
+values intact while searching. Setup-checklist links to a section inside
+another category switch to that category before scrolling.
 
 ### First-run setup wizard
 

@@ -273,3 +273,55 @@ def test_planner_soc_step_resolution_is_an_advanced_select(app):
     assert "1001 states per slot" in body
     assert "201 states per slot" in body
     assert "101 states per slot" in body
+
+
+def test_config_page_has_category_navigation_and_search(app):
+    body = _render(app, "iog_agile")
+
+    assert 'id="config-nav"' in body
+    assert 'id="config-search"' in body
+    assert 'placeholder="Search settings' in body
+    assert 'id="config-search-status"' in body
+    tabs = (
+        "wallbox",
+        "shelly",
+        "ev",
+        "battery",
+        "tariff",
+        "control",
+        "ocpp",
+        "integrations",
+        "system",
+    )
+    for tab in tabs:
+        assert f'data-config-tab="{tab}"' in body
+    assert body.count('class="config-tab"') == len(tabs)
+    assert body.count("config-tab-count") >= len(tabs)
+
+
+def test_every_config_section_belongs_to_a_navigation_category(app):
+    body = _render(app, "iog_agile")
+
+    section_tags = re.findall(
+        r'<div class="config-section"[^>]*>', body
+    )
+    assert section_tags
+    assert all("data-config-group=" in tag for tag in section_tags)
+    groups = set(
+        re.findall(r'data-config-group="([^"]+)"', body)
+    )
+    tabs = set(
+        re.findall(r'data-config-tab="([^"]+)"', body)
+    )
+    assert groups <= tabs
+
+
+def test_config_navigation_script_preserves_anchor_reveals(app):
+    body = _render(app, "iog_agile")
+
+    assert "function applySearch(" in body
+    assert "function showTab(" in body
+    assert "function revealAnchorTarget(" in body
+    # Setup checklist links to a heading inside a category panel must reveal
+    # the panel before scrolling to the anchor.
+    assert "target.closest('.config-section[data-config-group]')" in body

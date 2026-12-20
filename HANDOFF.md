@@ -1012,6 +1012,22 @@ completed fixes.
   legacy bulk-discharge, strategy and grid-import threshold fields are hidden
   and retained only for old controllers. Unused `target_soc_at_cheap_start`
   and `tariffs.ioctgo.min_discharge_current` settings were removed.
+- **Config category navigation and search (branch
+  `feature/config-panel-layout`, based on `release/v1.2.0`).** The config
+  page now has a sticky left-hand category navigator (Wallbox, Shelly &
+  monitors, EV & charging, Battery & SoC, Tariff & pricing, Learning & DP,
+  OCPP handoff, Integrations, Dashboard & logs) with only the selected
+  category's sections shown in the form on the right. A client-side **Find a
+  setting** search filters form groups across all categories, shows per-tab
+  match counts, opens matching `<details>` disclosures, and restores the
+  selected category view when cleared. Hidden inputs stay enabled and are
+  still submitted; browser `invalid` events switch to the category containing
+  the invalid field. Existing setup-checklist anchors reveal the containing
+  category before scrolling. All 18 server-rendered sections carry a
+  `data-config-group`; sections absent for a tariff hide their empty category
+  tab. The page is wider (up to 1440px) with responsive collapse to two columns
+  and then one. Tests: `tests/test_config_page_visibility.py` covers the
+  navigation/search markup and category mapping.
 - Local full test suite: **1193 passed, 1 skipped, 24 subtests passed**.
 - No PR: `gh` is not authenticated on this machine (`HTTP 401`).
 
