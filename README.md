@@ -1817,7 +1817,9 @@ adjacent fixed action pairs. Near-ties are marked.
 
 The policy action space now includes fixed half-hour currents plus follow
 modes. Each fixed arc is scored using the **expected grid cost over the slot's
-grid-load histogram**, not just the median. The follow arcs apply a per-sample
+grid-load histogram**, not just the median. The sparse 25 W histogram is
+passed through unchanged: every non-empty bin is one time-weighted sample at
+its bin centre, with no grouping cap. The follow arcs apply a per-sample
 rule: follow-house discharges to cover positive grid load above the
 heuristic's conservative/aggressive activation gate; follow-solar charges from
 negative net load (surplus). A bidirectional follow arc applies both rules to
