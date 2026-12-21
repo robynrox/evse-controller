@@ -2038,7 +2038,9 @@ Two tables are built from the local daily JSONL files:
   but are not split into invented intermediate rows. The first transition
   after connection/reconnection or a telemetry gap is marked and excluded, as
   is the first transition after a true charge/discharge direction change;
-  intervals with mixed direction are discarded. The raw transition still
+  intervals with mixed direction are discarded. A SoC change while charging
+  or discharging was dormant is marked and excluded, and arms exclusion of
+  the next transition regardless of direction. The raw transition still
   records the exclusion reason.
 - **Power by SoC and current setpoint** — a time-weighted mean AC power in
   each SoC/current cell, plus DC power and efficiency in the hover text. The

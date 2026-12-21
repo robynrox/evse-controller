@@ -597,7 +597,10 @@ completed fixes.
   raw log but are not split across missing levels, and transitions tagged
   after connection, reconnection, a telemetry gap or a true direction change
   are excluded. Mixed-direction intervals are discarded rather than netted.
-  The raw record keeps the skip reason for audit and future analysis.
+  An SoC change while charging or discharging was dormant is marked and
+  excluded, and arms exclusion of the next transition regardless of
+  direction. The raw record keeps the skip reason for audit and future
+  analysis.
 - The continuous SoC estimator (`planner/soc_estimator.py`) integrates the
   measured Wallbox AC power through the efficiency model and anchors to the
   coarse Wallbox report with a capped Kalman correction. It is persisted in

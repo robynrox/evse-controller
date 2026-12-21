@@ -22,7 +22,9 @@ control decision.  Two datasets are kept:
     empirical "Wh per SoC point" table, which can replace the current linear
     fraction of pack capacity.  Multi-point jumps and intervals spanning a
     connection or direction change stay in the raw log but are excluded from
-    the one-point table.
+    the one-point table.  A SoC change while charging/discharging was dormant
+    is excluded and arms exclusion of the next transition regardless of its
+    direction.
 
 The files are append-only JSONL by local day, matching the planner history.
 The recorder is deliberately best-effort: a failed write must never affect
@@ -853,6 +855,24 @@ class BatteryTelemetryRecorder:
                 desired=self._last_desired,
             )
 
+            # The interval just closed used the previous observation's
+            # direction and power.  A SoC change while that interval was not
+            # actively charging or discharging is a BMS recalibration or a
+            # missed trip, not usable battery data: exclude it and also arm
+            # the next transition to be skipped regardless of direction.
+            previous_direction = (
+                "charge"
+                if self._last_setpoint > MIN_ACTIVE_CURRENT_A
+                else "discharge"
+                if self._last_setpoint < -MIN_ACTIVE_CURRENT_A
+                else None
+            )
+            previous_active = previous_direction is not None and (
+                abs(self._last_ac_power) >= MIN_ACTIVE_POWER_W
+                or abs(self._last_dc_power) >= MIN_ACTIVE_POWER_W
+            )
+            dormant_change = not previous_active
+
             if direction is not None and self._soc_direction is None:
                 self._soc_direction = direction
             direction_changed = (
@@ -864,15 +884,26 @@ class BatteryTelemetryRecorder:
                 skip_reason = self._soc_skip_reason
                 if direction_changed:
                     skip_reason = "after_direction_change"
+                elif skip_reason is None and dormant_change:
+                    skip_reason = "dormant_soc_change"
                 self._record_soc_transition(
                     timestamp, soc_int, skip_reason=skip_reason
                 )
-                self._reset_soc_interval_locked(timestamp, soc_int)
+                self._reset_soc_interval_locked(
+                    timestamp,
+                    soc_int,
+                    skip_reason=(
+                        "after_dormant_soc_change"
+                        if dormant_change
+                        else None
+                    ),
+                )
                 if direction is not None:
                     self._soc_direction = direction
                 # If direction changed on the same observation as the SoC
                 # change, that transition was the skipped one.  Do not skip
-                # the following transition as well.
+                # the following transition as well, unless the interval was
+                # dormant, in which case the dormant-change flag stays armed.
                 direction_changed = False
             if direction_changed:
                 self._reset_soc_interval_locked(
@@ -946,20 +977,38 @@ def aggregate_soc_steps(
     split into invented intermediate one-point rows: we did not observe those
     intermediate SoC levels.  Transitions marked with a ``skip_reason`` (for
     example the first transition after connection or a direction change) are
-    also excluded.
+    also excluded.  An SoC change during a dormant interval arms the skip of
+    the next transition regardless of direction; this also covers older raw
+    rows that predate the skip_reason tag.
     """
     charge: dict[int, list[float]] = defaultdict(list)
     discharge: dict[int, list[float]] = defaultdict(list)
+    skip_next = False
 
     for item in transitions:
-        if item.get("skip_reason"):
-            continue
         start = _number(item.get("start_soc"))
         end = _number(item.get("end_soc"))
         energy = _number(item.get("energy_wh"))
         duration = _number(item.get("duration_s"))
         avg_dc = _number(item.get("avg_dc_power_w"))
         if None in (start, end, energy, duration, avg_dc):
+            continue
+        if skip_next:
+            skip_next = False
+            continue
+        avg_setpoint = _number(item.get("avg_setpoint_a"))
+        dormant_change = abs(avg_dc) < min_abs_dc_power_w or (
+            avg_setpoint is not None
+            and abs(avg_setpoint) <= MIN_ACTIVE_CURRENT_A
+        )
+        if dormant_change:
+            # A reported SoC change with no active charge/discharge is a
+            # recalibration or missed trip.  Its own record is unusable and
+            # the first transition after it is excluded regardless of
+            # direction.
+            skip_next = True
+            continue
+        if item.get("skip_reason"):
             continue
         start_int = int(round(start))
         end_int = int(round(end))
