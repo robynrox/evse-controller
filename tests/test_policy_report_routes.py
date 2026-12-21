@@ -14,6 +14,7 @@ from evse_controller.web.policy_report_routes import (
     _build_context,
     _fmt_action_current,
     _fmt_gate,
+    _fmt_price,
     _hedge_note,
     _path_rows,
     _sample_lookup,
@@ -41,8 +42,44 @@ def test_path_rows_include_soc_decision_prices_and_value():
     assert row["kind"] == "idle"
     assert row["import_p"] == 10.0
     assert row["export_p"] == 0.0
+    assert row["import_price_known"] is True
+    assert row["export_price_known"] is True
     assert row["value_p"] == 0.0
     assert row["comfort_p"] == 0.0
+
+
+def test_unknown_price_shows_question_mark_and_known_zero_stays_zero(tmp_path):
+    run = _run(with_params=True)
+    second = dict(run["actions"][0])
+    second["slot"] = 1
+    run["actions"].append(second)
+    run["inputs"][0]["export_p"] = 0.0
+    run["inputs"][0]["export_price_known"] = False
+    run["inputs"][1]["export_p"] = 0.0
+    run["inputs"][1]["export_price_known"] = True
+
+    store = PlannerHistory(tmp_path / "unknown-prices")
+    store.record_run(DAY, run)
+    app = Flask(__name__, template_folder=str(TEMPLATES))
+    register_policy_report_routes(app, history=store)
+    app.config.update(TESTING=True)
+
+    response = app.test_client().get(
+        f"/reports/policy?date={DAY.isoformat()}"
+    )
+
+    assert response.status_code == 200
+    body = response.get_data(as_text=True)
+    assert "<td>?</td>" in body
+    assert "<td>0.00p</td>" in body
+    assert "00:00 · import 10.0p · export ?</title>" in body
+    assert "00:30 · import 10.0p · export 0.0p</title>" in body
+    assert "export is ?," in body
+    assert _fmt_price(0.0, known=False) == "?"
+    assert _fmt_price(0.0, known=True) == "0.0p"
+    assert (
+        _fmt_price(0.0, known=True, unit="p/kWh") == "0.0p/kWh"
+    )
 
 
 def test_sample_lookup_does_not_collide_across_midnight():

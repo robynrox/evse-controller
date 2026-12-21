@@ -5971,6 +5971,8 @@ class TestShadowPlannerAndEstimator:
         assert run["actions"][-1]["slot"] == 47
         assert run["inputs"][0]["slot"] == 24
         assert run["inputs"][-1]["slot"] == 47
+        assert all(item["import_price_known"] for item in run["inputs"])
+        assert all(item["export_price_known"] for item in run["inputs"])
         assert run["planner"]["capacity_kwh"] > 0
         assert run["planner"]["soc_step_percent"] == 0.1
         assert run["planner"]["load_fallback_kw"] == pytest.approx(0.72)
@@ -5991,6 +5993,46 @@ class TestShadowPlannerAndEstimator:
         assert decisions[0]["slot"] == 24
         assert decisions[0]["mode"]
         assert decisions[0]["control_state"]
+
+    def test_shadow_run_records_unknown_price_flags(self):
+        from types import SimpleNamespace
+        from evse_controller.planner.dp import PlannerSlot
+
+        tariff = _build_tariff()
+        now = _fixed_test_now()
+        slot = PlannerSlot(
+            start=now,
+            import_p=20.0,
+            export_p=0.0,
+            slot=24,
+            horizon_index=0,
+            export_price_known=False,
+        )
+        planner_input = SimpleNamespace(
+            initial_soc=60.0,
+            target_soc=None,
+            forecast_days=0,
+            horizon_end_slot=24,
+            horizon_end_date=now.date(),
+            horizon_limited_by_export=False,
+            source_name="test",
+            load_fallback_kw=0.0,
+            slots=(slot,),
+        )
+        result = SimpleNamespace(
+            success=True,
+            relaxed=False,
+            final_soc=60.0,
+            total_cost_p=0.0,
+            comfort_cost_p=0.0,
+            actions=(),
+        )
+
+        run = tariff._shadow_run_dict(now, 24, 60.0, planner_input, result)
+
+        row = run["inputs"][0]
+        assert row["import_price_known"] is True
+        assert row["export_price_known"] is False
 
     @pytest.mark.parametrize("soc_step", [0.5, 1.0])
     def test_shadow_plan_records_configured_soc_grid(

@@ -3767,6 +3767,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     "start": slot.start.isoformat(),
                     "import_p": slot.import_p,
                     "export_p": slot.export_p,
+                    "import_price_known": slot.import_price_known,
+                    "export_price_known": slot.export_price_known,
                     "load_kw": slot.load_kw,
                     "voltage": round(
                         float(

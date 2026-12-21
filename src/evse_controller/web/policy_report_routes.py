@@ -120,6 +120,15 @@ def _fmt_pence(value) -> str:
     return f"{sign}{abs(value):,.1f}p"
 
 
+def _fmt_price(
+    value, *, known: bool = True, digits: int = 1, unit: str = "p"
+) -> str:
+    """A slot price, or ? when the source had no price for the slot."""
+    if not known:
+        return "?"
+    return f"{float(value):.{digits}f}{unit}"
+
+
 def _fmt_gate(value) -> str:
     """Format a follow arc's activation gate."""
     if value is None or value >= 1e8:
@@ -290,6 +299,12 @@ def _build_context(run: dict) -> RunContext:
             slot = int(item["slot"])
             import_p = float(item["import_p"])
             export_p = float(item["export_p"])
+            import_price_known = bool(
+                item.get("import_price_known", True)
+            )
+            export_price_known = bool(
+                item.get("export_price_known", True)
+            )
         except (KeyError, TypeError, ValueError):
             continue
         load_kw = _number(item.get("load_kw"), 0.0) or 0.0
@@ -306,6 +321,8 @@ def _build_context(run: dict) -> RunContext:
                 slot=slot,
                 import_p=import_p,
                 export_p=export_p,
+                import_price_known=import_price_known,
+                export_price_known=export_price_known,
                 load_kw=load_kw,
                 max_charge_current_a=max_charge,
                 max_discharge_current_a=max_discharge,
@@ -695,6 +712,8 @@ def _path_rows(ctx: RunContext) -> list[dict]:
                     ),
                     "import_p": slot.import_p,
                     "export_p": slot.export_p,
+                    "import_price_known": slot.import_price_known,
+                    "export_price_known": slot.export_price_known,
                     "load_kw": slot.load_kw,
                     "cost_p": cost,
                     "value_p": -cost,
@@ -724,6 +743,8 @@ def _path_rows(ctx: RunContext) -> list[dict]:
                 "current_max_a": action.current_max_a,
                 "import_p": slot.import_p,
                 "export_p": slot.export_p,
+                "import_price_known": slot.import_price_known,
+                "export_price_known": slot.export_price_known,
                 "load_kw": slot.load_kw,
                 "cost_p": action.cost_p,
                 "value_p": -action.cost_p,
@@ -884,7 +905,10 @@ def _heatmap(ctx: RunContext, states, view: str) -> str:
         ) * (price_h - 4)
         parts = [
             f'<g><title>{slot.start.strftime("%H:%M")} · import '
-            f'{slot.import_p:.1f}p · export {slot.export_p:.1f}p</title>',
+            f'{_fmt_price(slot.import_p, known=slot.import_price_known)} '
+            f'· export '
+            f'{_fmt_price(slot.export_p, known=slot.export_price_known)}'
+            '</title>',
             f'<rect x="{x + 1:.1f}" y="{price_base - import_height:.1f}" '
             f'width="{cell_w - 2}" height="{import_height:.1f}" '
             'class="price-import"/>',
@@ -1418,8 +1442,11 @@ def _why_text(ctx, slot_index, cell, options) -> str:
         f"At {slot.start.strftime('%H:%M')} and {cell.soc_percent:.1f}% SoC, "
         f"{_mode_label(best.kind)} at "
         f"{_fmt_action_current(best.kind, best.current_a, best.current_min_a, best.current_max_a)} "
-        f"is best: {comparison}. Import is {slot.import_p:.1f}p/kWh, "
-        f"export is {slot.export_p:.1f}p/kWh, load is "
+        f"is best: {comparison}. Import is "
+        f"{_fmt_price(slot.import_p, known=slot.import_price_known, unit='p/kWh')}, "
+        f"export is "
+        f"{_fmt_price(slot.export_p, known=slot.export_price_known, unit='p/kWh')}, "
+        f"load is "
         f"{slot.load_kw:.2f} kW. {target}"
     )
 

@@ -106,6 +106,11 @@ class PlannerSlot:
     #: percentage points.  Negative for an EV Away trip.  Applied to the next
     #: state for every action in the slot, including forced idle.
     exogenous_soc_delta_percent: float = 0.0
+    #: False when the tariff source had no price and a fallback was used for
+    #: the DP.  Reports show "?" instead of presenting the fallback as a known
+    #: price; a real zero price remains known.
+    import_price_known: bool = True
+    export_price_known: bool = True
 
 
 @dataclass(frozen=True)
