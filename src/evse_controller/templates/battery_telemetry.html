@@ -227,8 +227,10 @@
         points is kept in the raw log but is not split into invented
         intermediate one-point rows. The first transition after connection,
         reconnection or a telemetry gap is excluded, as is the first
-        transition after a charge/discharge direction change. Intervals that
-        mix charge and discharge energy are discarded rather than netted.
+        transition after a charge/discharge direction change. A SoC change
+        while charging/discharging was dormant is excluded and also ignores
+        the next transition, regardless of direction. Intervals that mix
+        charge and discharge energy are discarded rather than netted.
     </p>
     {% if charge_soc_count == 0 and discharge_soc_count == 0 %}
         <div class="empty">

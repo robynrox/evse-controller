@@ -336,6 +336,41 @@ def test_soc_steps_exclude_marked_transitions():
     assert result["charge"][51].mean == pytest.approx(282.0)
 
 
+def test_aggregate_soc_steps_skips_the_transition_after_a_dormant_change():
+    result = aggregate_soc_steps(
+        [
+            {
+                "start_soc": 69,
+                "end_soc": 62,
+                "energy_wh": 0.0,
+                "duration_s": 18.9,
+                "avg_dc_power_w": 0.0,
+                "avg_setpoint_a": 0.0,
+                "skip_reason": "first_after_connect",
+            },
+            {
+                "start_soc": 62,
+                "end_soc": 61,
+                "energy_wh": -480.0,
+                "duration_s": 600.0,
+                "avg_dc_power_w": -2880.0,
+                "avg_setpoint_a": -11.0,
+            },
+            {
+                "start_soc": 61,
+                "end_soc": 60,
+                "energy_wh": -470.0,
+                "duration_s": 600.0,
+                "avg_dc_power_w": -2820.0,
+                "avg_setpoint_a": -11.0,
+            },
+        ]
+    )
+
+    assert 62 not in result["discharge"]
+    assert result["discharge"][61].mean == pytest.approx(470.0)
+
+
 def test_recorder_skips_connect_direction_and_reconnect_transitions(tmp_path):
     store = BatteryTelemetryStore(tmp_path)
     recorder = BatteryTelemetryRecorder(store)
@@ -407,6 +442,122 @@ def test_recorder_skips_connect_direction_and_reconnect_transitions(tmp_path):
     assert sorted(steps["discharge"]) == [19, 26]
     assert steps["discharge"][26].samples == 1
     assert steps["discharge"][19].samples == 1
+
+
+def test_dormant_soc_change_without_disconnect_arms_the_next_skip(tmp_path):
+    store = BatteryTelemetryStore(tmp_path)
+    recorder = BatteryTelemetryRecorder(store)
+    base = BASE
+
+    def observe(second, soc, setpoint):
+        active = setpoint != 0
+        recorder.observe(
+            now=base + float(second),
+            soc=soc,
+            setpoint_a=setpoint,
+            ac_power_w=setpoint * 300.0 if active else 0.0,
+            dc_power_w=setpoint * 280.0 if active else 0.0,
+            state="CHARGING" if active else "PAUSED",
+        )
+
+    # One normal transition consumes the initial first_after_connect skip.
+    observe(0, 50, 10.0)
+    observe(60, 50, 10.0)
+    observe(120, 51, 10.0)
+
+    # The car stays connected but the charger is dormant; the SoC falls.
+    observe(180, 51, 0.0)
+    observe(240, 50, 0.0)
+
+    # Charging starts again; the change itself and the next transition are
+    # ignored, regardless of the new transition's direction.
+    observe(300, 50, -10.0)
+    observe(360, 49, -10.0)
+    observe(420, 48, -10.0)
+
+    transitions = store.soc_transitions(days=7, today=DAY)
+    assert [
+        (item["start_soc"], item["end_soc"], item["skip_reason"])
+        for item in transitions
+    ] == [
+        (50, 51, "first_after_connect"),
+        (51, 50, "dormant_soc_change"),
+        (50, 49, "after_direction_change"),
+        (49, 48, None),
+    ]
+    steps = aggregate_soc_steps(transitions)
+    assert sorted(steps["charge"]) == []
+    assert sorted(steps["discharge"]) == [49]
+
+
+def test_reconnect_dormant_soc_jump_skips_next_active_transition(tmp_path):
+    store = BatteryTelemetryStore(tmp_path)
+    recorder = BatteryTelemetryRecorder(store)
+    base = BASE
+
+    def observe(second, soc, setpoint):
+        active = setpoint != 0
+        recorder.observe(
+            now=base + float(second),
+            soc=soc,
+            setpoint_a=setpoint,
+            ac_power_w=setpoint * 240.0 if active else 0.0,
+            dc_power_w=setpoint * 220.0 if active else 0.0,
+            state="DISCHARGING" if active else "PAUSED",
+        )
+
+    # Reconnect with a cached SoC, then a dormant jump before discharge.
+    observe(0, 69, 0.0)
+    observe(20, 62, -11.0)
+    observe(100, 62, -11.0)
+    observe(153, 61, -11.0)
+    observe(400, 60, -11.0)
+
+    transitions = store.soc_transitions(days=7, today=DAY)
+    assert [
+        (item["start_soc"], item["end_soc"], item["skip_reason"])
+        for item in transitions
+    ] == [
+        (69, 62, "first_after_connect"),
+        (62, 61, "after_dormant_soc_change"),
+        (61, 60, None),
+    ]
+    steps = aggregate_soc_steps(transitions)
+    assert 62 not in steps["discharge"]
+    assert steps["discharge"][61].mean == pytest.approx(
+        2420.0 * 247.0 / 3600.0
+    )
+
+
+def test_ocpp_charging_with_active_power_is_recorded(tmp_path):
+    store = BatteryTelemetryStore(tmp_path)
+    recorder = BatteryTelemetryRecorder(store)
+    base = BASE
+
+    def observe(second, soc):
+        recorder.observe(
+            now=base + float(second),
+            soc=soc,
+            setpoint_a=10.0,
+            ac_power_w=3000.0,
+            dc_power_w=2500.0,
+            state="FREERUN",
+        )
+
+    observe(0, 50)
+    observe(60, 50)
+    observe(120, 51)
+    observe(180, 51)
+    observe(240, 52)
+
+    transitions = store.soc_transitions(days=7, today=DAY)
+    assert [
+        (item["start_soc"], item["end_soc"], item["skip_reason"])
+        for item in transitions
+    ] == [
+        (50, 51, "first_after_connect"),
+        (51, 52, None),
+    ]
 
 
 def test_power_aggregation_is_weighted_by_segment_duration():
