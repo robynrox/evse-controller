@@ -612,7 +612,8 @@ completed fixes.
   resets the SoC estimator/retained DP/policy caches/ledger/savings and saves
   a fresh state file. Site data is untouched. The active Agile tariff loads
   its effective capacity and efficiency model from the current profile.
-- Passive battery telemetry (`battery_telemetry.py`) records settled power
+  Merged with `release/v1.2.0` on 2026-12-21; the vehicle profile card sits
+  in the **Battery & SoC** category and is included in category search.
 - Passive battery telemetry (`battery_telemetry.py`) records settled power
   segments and SoC-step transitions. The one-point energy table uses only
   directly observed adjacent SoC transitions: multi-point jumps stay in the

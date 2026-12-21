@@ -337,6 +337,19 @@ def test_vehicle_capacity_setting_is_replaced_by_vehicle_profile(app):
     assert "75% of the normalised size" in body
 
 
+def test_vehicle_profile_section_joins_category_navigation(app):
+    body = _render(app, "iog_agile")
+
+    assert 'id="vehicle-profile" data-config-group="battery"' in body
+    # The profile card has its own POST forms, so it sits after the main
+    # config form; category navigation and search must still cover it.
+    assert (
+        "configMain.querySelectorAll('.config-section[data-config-group]')"
+        in body
+    )
+    assert "configMain.contains(target)" in body
+
+
 def test_config_checklist_checks_simulator_before_an_empty_address(app):
     body = _render(app, "iog_agile")
 
