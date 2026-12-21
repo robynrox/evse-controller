@@ -2033,10 +2033,13 @@ Two tables are built from the local daily JSONL files:
 - **Energy per one-point SoC step** — the mean measured DC energy for a 1%
   charge or discharge step, with sample count and standard deviation. This is
   intended to replace the planner's linear fraction of pack capacity once
-  enough data has accumulated. When the reported SoC jumps by 2–5 points, the
-  measured energy is split evenly across the missing one-point steps; jumps
-  larger than 5 points are ignored because they are more likely to be a
-  recalibration or a missed reading. The raw transition is still stored.
+  enough data has accumulated. Only directly observed adjacent transitions are
+  used. Multi-point jumps remain in the raw log for later capacity analysis
+  but are not split into invented intermediate rows. The first transition
+  after connection/reconnection or a telemetry gap is marked and excluded, as
+  is the first transition after a true charge/discharge direction change;
+  intervals with mixed direction are discarded. The raw transition still
+  records the exclusion reason.
 - **Power by SoC and current setpoint** — a time-weighted mean AC power in
   each SoC/current cell, plus DC power and efficiency in the hover text. The
   first 30 seconds of each charge or discharge run are ignored so the Wallbox

@@ -591,6 +591,13 @@ completed fixes.
   heuristic's control decision.
   `ENABLE_SHADOW_PLANNER` turns it off globally; tests disable it and enable
   it per instance.
+- Passive battery telemetry (`battery_telemetry.py`) records settled power
+  segments and SoC-step transitions. The one-point energy table uses only
+  directly observed adjacent SoC transitions: multi-point jumps stay in the
+  raw log but are not split across missing levels, and transitions tagged
+  after connection, reconnection, a telemetry gap or a true direction change
+  are excluded. Mixed-direction intervals are discarded rather than netted.
+  The raw record keeps the skip reason for audit and future analysis.
 - The continuous SoC estimator (`planner/soc_estimator.py`) integrates the
   measured Wallbox AC power through the efficiency model and anchors to the
   coarse Wallbox report with a capped Kalman correction. It is persisted in

@@ -18,9 +18,11 @@ control decision.  Two datasets are kept:
 
 ``YYYY-MM-DD.soc_steps.jsonl``
     One record each time the reported SoC changes, with the integrated DC
-    energy over that interval.  Splitting a transition into one-percent steps
-    later gives an empirical "Wh per SoC point" table, which can replace the
-    current linear fraction of pack capacity.
+    energy over that interval.  Directly observed adjacent transitions give an
+    empirical "Wh per SoC point" table, which can replace the current linear
+    fraction of pack capacity.  Multi-point jumps and intervals spanning a
+    connection or direction change stay in the raw log but are excluded from
+    the one-point table.
 
 The files are append-only JSONL by local day, matching the planner history.
 The recorder is deliberately best-effort: a failed write must never affect
@@ -114,6 +116,8 @@ class SocTransition:
     avg_ac_power_w: float
     avg_setpoint_a: float
     samples: int
+    #: Why this transition is excluded from the one-point table, if any.
+    skip_reason: Optional[str] = None
 
     @property
     def delta_soc(self) -> int:
@@ -366,6 +370,8 @@ class BatteryTelemetryRecorder:
         self._soc_setpoint_dt = 0.0
         self._soc_duration_s = 0.0
         self._soc_samples = 0
+        self._soc_direction: Optional[str] = None
+        self._soc_skip_reason: Optional[str] = None
 
         # Current settled power segment.
         self._run_key: Optional[tuple[str, int]] = None
@@ -424,6 +430,8 @@ class BatteryTelemetryRecorder:
         self._last_efficiency = 0.0
         self._last_setpoint = 0.0
         self._last_desired = 0.0
+        self._soc_direction = None
+        self._soc_skip_reason = None
         self._reset_soc_interval_locked(None, None)
         self._reset_power_run_locked()
 
@@ -451,7 +459,11 @@ class BatteryTelemetryRecorder:
         self._last_desired = desired
 
     def _reset_soc_interval_locked(
-        self, timestamp: Optional[float], soc: Optional[int]
+        self,
+        timestamp: Optional[float],
+        soc: Optional[int],
+        *,
+        skip_reason: Optional[str] = None,
     ) -> None:
         self._soc_started = timestamp
         self._soc_value = soc
@@ -462,6 +474,7 @@ class BatteryTelemetryRecorder:
         self._soc_setpoint_dt = 0.0
         self._soc_duration_s = 0.0
         self._soc_samples = 0
+        self._soc_skip_reason = skip_reason
 
     def _reset_power_accumulators_locked(self) -> None:
         self._segment_duration_s = 0.0
@@ -668,7 +681,11 @@ class BatteryTelemetryRecorder:
         self._segment_started = None
 
     def _record_soc_transition(
-        self, timestamp: float, end_soc: int
+        self,
+        timestamp: float,
+        end_soc: int,
+        *,
+        skip_reason: Optional[str] = None,
     ) -> None:
         if (
             self._soc_value is None
@@ -696,6 +713,7 @@ class BatteryTelemetryRecorder:
                 self._soc_setpoint_dt / self._soc_duration_s
             ),
             samples=self._soc_samples,
+            skip_reason=skip_reason,
         )
         self.store.record_soc_transition(transition)
 
@@ -772,7 +790,12 @@ class BatteryTelemetryRecorder:
                     setpoint=setpoint,
                     desired=desired,
                 )
-                self._reset_soc_interval_locked(timestamp, soc_int)
+                self._reset_soc_interval_locked(
+                    timestamp,
+                    soc_int,
+                    skip_reason="first_after_connect",
+                )
+                self._soc_direction = direction
                 if active:
                     self._start_power_run_locked(
                         timestamp, soc_int, direction, setpoint, desired
@@ -799,7 +822,10 @@ class BatteryTelemetryRecorder:
                     setpoint=setpoint,
                     desired=desired,
                 )
-                self._reset_soc_interval_locked(timestamp, soc_int)
+                self._reset_soc_interval_locked(
+                    timestamp, soc_int, skip_reason="after_gap"
+                )
+                self._soc_direction = direction
                 if active:
                     self._start_power_run_locked(
                         timestamp, soc_int, direction, setpoint, desired
@@ -827,9 +853,34 @@ class BatteryTelemetryRecorder:
                 desired=self._last_desired,
             )
 
+            if direction is not None and self._soc_direction is None:
+                self._soc_direction = direction
+            direction_changed = (
+                direction is not None
+                and self._soc_direction is not None
+                and direction != self._soc_direction
+            )
             if soc_int != self._soc_value:
-                self._record_soc_transition(timestamp, soc_int)
+                skip_reason = self._soc_skip_reason
+                if direction_changed:
+                    skip_reason = "after_direction_change"
+                self._record_soc_transition(
+                    timestamp, soc_int, skip_reason=skip_reason
+                )
                 self._reset_soc_interval_locked(timestamp, soc_int)
+                if direction is not None:
+                    self._soc_direction = direction
+                # If direction changed on the same observation as the SoC
+                # change, that transition was the skipped one.  Do not skip
+                # the following transition as well.
+                direction_changed = False
+            if direction_changed:
+                self._reset_soc_interval_locked(
+                    timestamp,
+                    soc_int,
+                    skip_reason="after_direction_change",
+                )
+                self._soc_direction = direction
 
             if not active or direction is None:
                 self._flush_power_segment(timestamp)
@@ -885,16 +936,24 @@ def aggregate_soc_steps(
     min_wh_per_step: float = MIN_WH_PER_STEP,
     min_abs_dc_power_w: float = MIN_ABS_DC_POWER_W,
 ) -> dict:
-    """Split transitions into one-point steps and average them.
+    """Average directly observed adjacent one-point SoC transitions.
 
     Returns ``{"charge": {soc: Stat}, "discharge": {soc: Stat}}``.  For a
     charge step, the key is the lower SoC; for a discharge step, the key is
     the higher SoC.  That matches the table row wording "SoC → next".
+
+    Multi-point jumps are retained in the raw transition log but are not
+    split into invented intermediate one-point rows: we did not observe those
+    intermediate SoC levels.  Transitions marked with a ``skip_reason`` (for
+    example the first transition after connection or a direction change) are
+    also excluded.
     """
     charge: dict[int, list[float]] = defaultdict(list)
     discharge: dict[int, list[float]] = defaultdict(list)
 
     for item in transitions:
+        if item.get("skip_reason"):
+            continue
         start = _number(item.get("start_soc"))
         end = _number(item.get("end_soc"))
         energy = _number(item.get("energy_wh"))
@@ -905,21 +964,19 @@ def aggregate_soc_steps(
         start_int = int(round(start))
         end_int = int(round(end))
         delta = end_int - start_int
-        if delta == 0 or abs(delta) > max_delta_soc:
+        if abs(delta) != 1 or abs(delta) > max_delta_soc:
             continue
         if duration < min_duration_s:
             continue
         if abs(avg_dc) < min_abs_dc_power_w:
             continue
-        per_step = abs(energy) / abs(delta)
+        per_step = abs(energy)
         if per_step < min_wh_per_step:
             continue
         if delta > 0 and energy > 0:
-            for soc in range(start_int, end_int):
-                charge[soc].append(per_step)
+            charge[start_int].append(per_step)
         elif delta < 0 and energy < 0:
-            for soc in range(start_int, end_int, -1):
-                discharge[soc].append(per_step)
+            discharge[start_int].append(per_step)
 
     return {
         "charge": {

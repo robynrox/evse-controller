@@ -121,6 +121,8 @@ def test_recorder_integrates_dc_energy_and_records_a_settled_segment(
     assert transition["energy_wh"] == pytest.approx(500.0)
     assert transition["avg_dc_power_w"] == pytest.approx(3000.0)
     assert transition["duration_s"] == pytest.approx(600.0)
+    assert transition["skip_reason"] == "first_after_connect"
+    assert aggregate_soc_steps(transitions)["charge"] == {}
 
     segments = store.power_segments(days=7, today=DAY)
     assert len(segments) == 1
@@ -253,7 +255,7 @@ def test_recorder_does_not_carry_soc_energy_across_a_disconnect(tmp_path):
     assert store.soc_transitions(days=7, today=DAY) == []
 
 
-def test_soc_steps_split_jumps_and_reject_implausible_energy():
+def test_soc_steps_only_use_adjacent_transitions_and_reject_implausible_energy():
     transitions = [
         {
             "start_soc": 50,
@@ -280,30 +282,131 @@ def test_soc_steps_split_jumps_and_reject_implausible_energy():
 
     result = aggregate_soc_steps(transitions)
 
-    assert result["charge"][50].mean == pytest.approx(500.0)
-    assert result["charge"][51].mean == pytest.approx(500.0)
-    assert result["charge"][52].mean == pytest.approx(500.0)
+    assert result["charge"] == {}
     assert 60 not in result["charge"]
     assert result["discharge"][70].mean == pytest.approx(480.0)
 
 
-def test_two_point_soc_jump_is_split_across_both_steps():
+def test_two_point_soc_jump_is_not_split_into_one_point_steps():
+    result = aggregate_soc_steps(
+        [
+            {
+                "start_soc": 22,
+                "end_soc": 24,
+                "energy_wh": 65.6,
+                "duration_s": 151.0,
+                "avg_dc_power_w": 1564.0,
+            },
+            {
+                "start_soc": 26,
+                "end_soc": 28,
+                "energy_wh": 578.0,
+                "duration_s": 749.0,
+                "avg_dc_power_w": 2777.0,
+            },
+        ]
+    )
+
+    assert result["charge"] == {}
+
+
+def test_soc_steps_exclude_marked_transitions():
     result = aggregate_soc_steps(
         [
             {
                 "start_soc": 50,
-                "end_soc": 52,
-                "energy_wh": 1000.0,
+                "end_soc": 51,
+                "energy_wh": 280.0,
                 "duration_s": 600.0,
-                "avg_dc_power_w": 6000.0,
-            }
+                "avg_dc_power_w": 2000.0,
+                "skip_reason": "after_direction_change",
+            },
+            {
+                "start_soc": 51,
+                "end_soc": 52,
+                "energy_wh": 282.0,
+                "duration_s": 600.0,
+                "avg_dc_power_w": 2000.0,
+                "skip_reason": None,
+            },
         ]
     )
 
-    assert result["charge"][50].mean == pytest.approx(500.0)
-    assert result["charge"][51].mean == pytest.approx(500.0)
-    assert result["charge"][50].samples == 1
-    assert result["charge"][51].samples == 1
+    assert 50 not in result["charge"]
+    assert result["charge"][51].mean == pytest.approx(282.0)
+
+
+def test_recorder_skips_connect_direction_and_reconnect_transitions(tmp_path):
+    store = BatteryTelemetryStore(tmp_path)
+    recorder = BatteryTelemetryRecorder(store)
+    base = BASE
+
+    def observe(second, soc, setpoint):
+        active = setpoint != 0
+        direction = "CHARGING" if setpoint > 0 else "DISCHARGING"
+        recorder.observe(
+            now=base + float(second),
+            soc=soc,
+            setpoint_a=setpoint,
+            ac_power_w=setpoint * 300.0 if active else 0.0,
+            dc_power_w=setpoint * 280.0 if active else 0.0,
+            state=direction if active else "PAUSED",
+        )
+
+    # Plug in at 25%, charge to 27%: the first 25 -> 26 transition is skipped.
+    observe(0, 25, 10.0)
+    observe(60, 25, 10.0)
+    observe(120, 26, 10.0)
+    observe(180, 26, 10.0)
+    observe(240, 27, 10.0)
+
+    # Direction change at 27%: the first 27 -> 26 transition is skipped.
+    observe(270, 27, -10.0)
+    observe(330, 27, -10.0)
+    observe(390, 26, -10.0)
+    observe(450, 25, -10.0)
+
+    # Direction change back at 25%: the next 25 -> 26 charge is skipped.
+    observe(480, 25, 10.0)
+    observe(540, 25, 10.0)
+    observe(600, 26, 10.0)
+    observe(660, 27, 10.0)
+
+    # Disconnect and reconnect at 20%, then discharge to 18%: the first
+    # reconnect transition 20 -> 19 is skipped.
+    recorder.observe(
+        now=base + 700.0,
+        soc=20,
+        setpoint_a=0.0,
+        connected=False,
+        state="DISCONNECTED",
+    )
+    observe(800, 20, -10.0)
+    observe(860, 20, -10.0)
+    observe(920, 19, -10.0)
+    observe(980, 18, -10.0)
+
+    transitions = store.soc_transitions(days=7, today=DAY)
+    assert [
+        (item["start_soc"], item["end_soc"], item["skip_reason"])
+        for item in transitions
+    ] == [
+        (25, 26, "first_after_connect"),
+        (26, 27, None),
+        (27, 26, "after_direction_change"),
+        (26, 25, None),
+        (25, 26, "after_direction_change"),
+        (26, 27, None),
+        (20, 19, "first_after_connect"),
+        (19, 18, None),
+    ]
+
+    steps = aggregate_soc_steps(transitions)
+    assert sorted(steps["charge"]) == [26]
+    assert steps["charge"][26].samples == 2
+    assert sorted(steps["discharge"]) == [19, 26]
+    assert steps["discharge"][26].samples == 1
+    assert steps["discharge"][19].samples == 1
 
 
 def test_power_aggregation_is_weighted_by_segment_duration():
