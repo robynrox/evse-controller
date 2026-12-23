@@ -55,6 +55,7 @@ from evse_controller.energy_sessions import (
     floor_to_slot,
     session_store,
 )
+from evse_controller.ev_readiness import ev_readiness_store
 from evse_controller.ev_readiness_schedule import ev_readiness_scheduler
 from evse_controller.ocpp_auto import maybe_schedule_auto_ocpp
 from evse_controller.ocpp_timing import (
@@ -72,6 +73,7 @@ from evse_controller.planner.history import (
     planner_history,
     planner_history_archiver,
 )
+from evse_controller.vehicle_profiles import vehicle_profiles
 from evse_controller.weather import weather_refresher
 
 # Setup logging
