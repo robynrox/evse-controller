@@ -12332,6 +12332,34 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             now, slot, planned_idle, min(actions), max(actions)
         )
 
+    def _dp_idle_kind_at(
+        self,
+        run: dict,
+        policy: Optional[dict],
+        slot: int,
+        soc: Optional[float],
+        day,
+    ) -> Optional[str]:
+        """Best DP action kind for *slot* at the live SoC estimate.
+
+        The live policy cell is the primary control surface, so the idle
+        window must follow it rather than only the recorded run path.  The
+        recorded path remains the fallback when no policy surface exists.
+        """
+        cells = policy.get((day, slot)) if policy else None
+        if cells and soc is not None:
+            step = float(self._soc_step_percent())
+            if step > 0:
+                index = int(round(float(soc) / step))
+                index = max(0, min(len(cells) - 1, index))
+                option = cells[index].action
+                if option is not None:
+                    return str(option.kind)
+        action = self._dp_action_for_slot(run, slot, day)
+        if action is None:
+            return None
+        return str(action.get("kind") or "")
+
     def _dp_idle_window(
         self, now: datetime
     ) -> Optional[tuple[datetime, datetime]]:
@@ -12343,7 +12371,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         if not self._dp_run_usable(run, current_slot, now):
             return None
 
-        actions: dict[int, str] = {}
+        action_slots: list[int] = []
         for item in run.get("actions") or []:
             try:
                 when = datetime.fromisoformat(str(item.get("start")))
@@ -12353,8 +12381,34 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 continue
             slot = item.get("slot")
             if isinstance(slot, int) and 0 <= slot <= 47:
-                actions[slot] = str(item.get("kind") or "")
-        if not actions or actions.get(current_slot) != "idle":
+                action_slots.append(slot)
+        if not action_slots:
+            return None
+
+        policy = self._selected_policy()
+        soc: Optional[float] = None
+        if self._soc_estimator is not None:
+            soc = self._soc_estimator.soc_percent
+            if (
+                ev_readiness_store.active() is not None
+                and self._readiness_soc_stale(now)
+            ):
+                soc = self._soc_estimator.lower_bound()
+        elif self._last_reported_soc is not None:
+            soc = float(self._last_reported_soc)
+
+        live_action = self._last_dp_action
+        if (
+            isinstance(live_action, dict)
+            and live_action.get("slot") == current_slot
+            and live_action.get("kind")
+        ):
+            current_kind = str(live_action.get("kind"))
+        else:
+            current_kind = self._dp_idle_kind_at(
+                run, policy, current_slot, soc, now.date()
+            )
+        if current_kind != "idle":
             return None
 
         free, grid, away = self._session_slots_for_day(now.date())
@@ -12364,10 +12418,19 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 return False
             if self.is_off_peak(index * 30):
                 return False
-            return actions.get(index) == "idle"
+            return (
+                self._dp_idle_kind_at(
+                    run, policy, index, soc, now.date()
+                )
+                == "idle"
+            )
 
         return self._idle_run_window(
-            now, current_slot, planned_idle, min(actions), max(actions)
+            now,
+            current_slot,
+            planned_idle,
+            min(action_slots),
+            max(action_slots),
         )
 
     def should_enable_ocpp_due_to_soc(self, state):
