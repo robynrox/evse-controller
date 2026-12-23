@@ -828,8 +828,11 @@ completed fixes.
   history may make decisions unreasonable. The DP prunes only arcs that cannot
   be feasible or are dominated: unidirectional follows when a bidirectional
   arc is feasible, direction arcs at the cap/floor, and fixed currents that
-  round to the same SoC step. The filtered list is cached per SoC band; the
-  plan and policy costs are unchanged against the unpruned filter.
+  round to the same SoC step.  For fixed charging the highest current in a
+  collision is retained, because it delivers more actual energy at no worse
+  charging efficiency; fixed discharging retains the cheapest current.  The
+  filtered list is cached per SoC band; the plan and policy costs are
+  unchanged against the unpruned filter.
 - **Whole sparse load histograms (branch `feature/dp-histogram-input`).**
   Every non-empty bin in the merged profile becomes one time-weighted sample
   at its bin centre; the former 24-group condensation cap is removed, so the

@@ -308,6 +308,34 @@ def test_fixed_templates_are_unique_per_soc_step():
     assert len(keys) == len(set(keys))
 
 
+def test_fixed_charge_dedupe_keeps_the_highest_current_per_soc_step():
+    p = DpPlanner(
+        capacity_kwh=44.25,
+        soc_step_percent=0.1,
+        min_current_a=3.0,
+        target_soc_percent=90.0,
+    )
+    templates = [
+        template
+        for template in p._plan_templates(
+            slot(0, max_charge=16.0, max_discharge=16.0)
+        )
+        if template.kind == "charge"
+    ]
+    charge_by_steps = {
+        template.delta_steps: template.current_a
+        for template in templates
+    }
+
+    # 15 A and 16 A both round to 3.1%; keep 16 A because it delivers more
+    # actual energy at no worse charging efficiency.  Likewise 14 A over 13 A
+    # for the 3.0% step.
+    assert charge_by_steps[31] == pytest.approx(16.0)
+    assert charge_by_steps[30] == pytest.approx(14.0)
+    assert 15.0 not in charge_by_steps.values()
+    assert 13.0 not in charge_by_steps.values()
+
+
 class _UnprunedPlanner(DpPlanner):
     """The pre-prune bidirectional filter, for an equivalence check."""
 
@@ -715,7 +743,8 @@ def test_unreachable_target_relaxes_to_the_highest_soc():
 
 def test_unreachable_target_uses_the_full_current_when_steps_collide():
     # A 100 kWh pack makes 7-10 A round to the same 0.5% SoC step.
-    # The normal DP dedupes to the cheapest 7 A; surety must still use 10 A.
+    # The normal charge dedupe keeps the highest current, and surety also
+    # requires the maximum 10 A rather than a cheaper lower current.
     p = planner(capacity_kwh=100.0, target_soc_percent=95.0)
     slots = [slot(0, import_p=10.0, export_p=0.0, load_kw=0.0)]
 

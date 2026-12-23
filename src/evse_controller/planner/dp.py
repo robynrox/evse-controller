@@ -1300,12 +1300,14 @@ class DpPlanner:
     def _dedupe_fixed_templates(
         templates: list[_ActionTemplate],
     ) -> list[_ActionTemplate]:
-        """Keep only the cheapest fixed current for each SoC step.
+        """Keep one fixed current for each SoC step.
 
-        Two integer currents can round to the same state-grid step.  Their
-        future value is identical, so the higher-cost one can never be part of
-        an optimal plan.  Follow arcs are left alone: their kind and floor are
-        part of the action, not just the resulting SoC.
+        Two integer currents can round to the same state-grid step.  For
+        charging, keep the highest current: it delivers more actual energy at
+        at least as good efficiency while reaching the same modelled state.
+        For discharging, keep the cheapest current.  Follow arcs are left
+        alone: their kind and floor are part of the action, not just the
+        resulting SoC.
         """
         seen: dict[tuple[str, int], int] = {}
         result: list[_ActionTemplate] = []
@@ -1318,7 +1320,20 @@ class DpPlanner:
             if index is None:
                 seen[key] = len(result)
                 result.append(template)
-            elif template.cost_p < result[index].cost_p - 1e-12:
+                continue
+            existing = result[index]
+            if template.kind == "charge":
+                better = (
+                    template.current_a > existing.current_a + 1e-12
+                    or (
+                        abs(template.current_a - existing.current_a)
+                        <= 1e-12
+                        and template.cost_p < existing.cost_p - 1e-12
+                    )
+                )
+            else:
+                better = template.cost_p < existing.cost_p - 1e-12
+            if better:
                 result[index] = template
         return result
 
