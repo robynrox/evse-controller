@@ -8921,6 +8921,81 @@ class TestIdleOcppWindow:
 
         assert agile_tariff.idle_ocpp_window(now) is None
 
+    @staticmethod
+    def _policy_cells(kind):
+        from evse_controller.planner.dp import PolicyCell, PolicyOption
+
+        option = PolicyOption(
+            kind=kind,
+            current_a=0.0,
+            ac_power_kw=0.0,
+            soc_after=0.0,
+            immediate_cost_p=0.0,
+            future_cost_p=0.0,
+            total_cost_p=0.0,
+            policy_cost_p=0.0,
+        )
+        return tuple(
+            PolicyCell(
+                slot=0,
+                state_index=index,
+                soc_percent=index * 0.1,
+                action=option,
+                cost_to_go_p=0.0,
+                advantage_p=None,
+                second_best_p=None,
+                target_reachable=True,
+            )
+            for index in range(1001)
+        )
+
+    def test_live_policy_idle_arms_ocpp_despite_non_idle_recorded_path(
+        self, agile_tariff, monkeypatch
+    ):
+        """A 26% SoC policy cell can be idle after a 35% solve wasn't.
+
+        The recorded run path still says follow_house_conservative, but the
+        live component policy loses headroom as the SoC estimate falls and
+        switches to idle.  The OCPP idle handoff must follow the live policy
+        action that the controller is actually executing.
+        """
+        from evse_controller.planner.soc_estimator import SocEstimator
+
+        monkeypatch.setattr(config, "OCPP_IDLE_ENABLED", True)
+        agile_tariff._learning_mode = "control_comp"
+        agile_tariff._shadow_enabled = True
+        today = agile_tariff.get_current_datetime().date()
+        now = agile_tariff.get_current_datetime().replace(
+            hour=12, minute=5, second=0, microsecond=0
+        )
+        agile_tariff._soc_estimator = SocEstimator(
+            26.4,
+            capacity_kwh=agile_tariff.SOC_CAPACITY_KWH,
+            at=now,
+        )
+        agile_tariff._last_reported_soc = 26.0
+        agile_tariff._last_component_shadow_run = self._dp_run(
+            agile_tariff, 24, idle_slots=set()
+        )
+        agile_tariff._component_live_policy_cells = {
+            (today, 24): self._policy_cells("idle"),
+            (today, 25): self._policy_cells("idle"),
+            (today, 26): self._policy_cells("charge"),
+        }
+        monkeypatch.setattr(agile_tariff, "_shadow_plan", lambda *args: None)
+
+        result = agile_tariff.get_control_state(
+            create_test_state(26), 12 * 60
+        )
+
+        assert result[0] == ControlState.DORMANT
+        assert result[3] == "DP: Idle"
+        window = agile_tariff.idle_ocpp_window(now)
+
+        assert window is not None
+        assert window[0].strftime("%H:%M") == "12:00"
+        assert window[1].strftime("%H:%M") == "13:00"
+
     def test_dp_fallback_uses_the_heuristic_idle_window(
         self, agile_tariff, monkeypatch
     ):
