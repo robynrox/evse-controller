@@ -2311,11 +2311,13 @@ class Config:
                 "name": "Channel 1",
                 "abbreviation": "Ch1",
                 "in_use": True,
+                "power_scale": 1.0,
             },
             "channel2": {
                 "name": "Channel 2",
                 "abbreviation": "Ch2",
                 "in_use": True,
+                "power_scale": 1.0,
             },
         }
         shelly = self._config_data.get("shelly", {})
@@ -2433,6 +2435,43 @@ class Config:
         channel_key = f"channel{channel}"
         self._config_data["shelly"]["channels"][device][channel_key]["in_use"] = in_use
 
+    def get_channel_power_scale(self, device: str, channel: int) -> float:
+        """Get the calibration scaling factor for a Shelly channel."""
+        self._ensure_initialized()
+        channel_key = f"channel{channel}"
+        try:
+            raw = self._config_data["shelly"]["channels"][device][
+                channel_key
+            ].get("power_scale", 1.0)
+        except (KeyError, TypeError, AttributeError):
+            return 1.0
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return 1.0
+        return value if math.isfinite(value) and value > 0.0 else 1.0
+
+    def set_channel_power_scale(
+        self, device: str, channel: int, power_scale
+    ):
+        """Set the calibration scaling factor for a Shelly channel."""
+        self._ensure_initialized()
+        try:
+            value = float(power_scale)
+        except (TypeError, ValueError):
+            raise ValueError(
+                "Shelly channel scaling factor must be a number"
+            ) from None
+        if not math.isfinite(value) or value <= 0.0:
+            raise ValueError(
+                "Shelly channel scaling factor must be greater than 0"
+            )
+        self._ensure_channel_structure(device, channel)
+        channel_key = f"channel{channel}"
+        self._config_data["shelly"]["channels"][device][channel_key][
+            "power_scale"
+        ] = value
+
     def _ensure_channel_structure(self, device: str, channel: int):
         """Ensure the channel structure exists in the configuration.
 
@@ -2451,8 +2490,15 @@ class Config:
             self._config_data["shelly"]["channels"][device][channel_key] = {
                 "name": f"Channel {channel}",
                 "abbreviation": f"Ch{channel}",
-                "in_use": True
+                "in_use": True,
+                "power_scale": 1.0,
             }
+        elif "power_scale" not in self._config_data["shelly"]["channels"][
+            device
+        ][channel_key]:
+            self._config_data["shelly"]["channels"][device][channel_key][
+                "power_scale"
+            ] = 1.0
 
     def __getattr__(self, name):
         """Handle attributes not explicitly defined."""

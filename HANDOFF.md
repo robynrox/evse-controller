@@ -537,6 +537,9 @@ completed fixes.
   checklist use each channel's configured name and abbreviation rather than
   the generic Shelly/channel numbers, a channel can be named even when it is
   not marked in use, and empty labels fall back to `Channel N`/`ChN`.
+  Each Shelly channel also has an advanced `power_scale` calibration factor
+  (default 1.0) applied in the Shelly driver to reported watts and accumulated
+  energy, for correcting a wrong-size CT clamp.
   Import and export prices are frozen into each slot when it closes; the
   shared `slot_prices.price_book` reads or fetches the Agile cache in
   `data/state/agile_rates/YYYY-MM-DD.json`. `slot_prices` replicates the

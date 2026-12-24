@@ -124,6 +124,10 @@ class EvseController(PowerMonitorObserver):
         self.pmon = PowerMonitorShelly(
             lambda: config.SHELLY_PRIMARY_URL,
             fallback=self._make_shelly_fallback("primary"),
+            channel_scale_getter=lambda: (
+                config.get_channel_power_scale("primary", 1),
+                config.get_channel_power_scale("primary", 2),
+            ),
         )
         debug(f"Initializing primary Shelly with URL: {config.SHELLY_PRIMARY_URL}")
 
@@ -131,6 +135,10 @@ class EvseController(PowerMonitorObserver):
         self.pmon2 = PowerMonitorShelly(
             lambda: config.SHELLY_SECONDARY_URL,
             fallback=self._make_shelly_fallback("secondary"),
+            channel_scale_getter=lambda: (
+                config.get_channel_power_scale("secondary", 1),
+                config.get_channel_power_scale("secondary", 2),
+            ),
         )
         debug(f"Initializing secondary Shelly with URL: {config.SHELLY_SECONDARY_URL}")
 
