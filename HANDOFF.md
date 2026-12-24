@@ -639,7 +639,10 @@ completed fixes.
   An SoC change while charging or discharging was dormant is marked and
   excluded, and arms exclusion of the next transition regardless of
   direction. The raw record keeps the skip reason for audit and future
-  analysis.
+  analysis. The battery telemetry page filters rows to the active profile
+  timeline and displays a robust charge-session capacity estimate alongside
+  the active profile's effective capacity; the estimate groups contiguous
+  same-direction transitions so paired BMS reporting jumps cancel.
 - The continuous SoC estimator (`planner/soc_estimator.py`) integrates the
   measured Wallbox AC power through the efficiency model and anchors to the
   coarse Wallbox report with a capped Kalman correction. It is persisted in

@@ -11,7 +11,7 @@ shows:
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from typing import Optional
 
 from flask import render_template, request
@@ -21,7 +21,9 @@ from evse_controller.battery_telemetry import (
     aggregate_power,
     aggregate_power_by_current,
     aggregate_soc_steps,
+    estimate_capacity_from_transitions,
 )
+from evse_controller.vehicle_profiles import vehicle_profiles
 
 
 WINDOW_CHOICES = (7, 30, 90, 365)
@@ -72,6 +74,44 @@ def _requested_window() -> tuple[Optional[int], str]:
     return days, str(days)
 
 
+def _parse_timestamp(value) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.replace(tzinfo=None)
+    return parsed
+
+
+def _profile_window(
+    profile: dict,
+) -> tuple[Optional[datetime], Optional[datetime]]:
+    return (
+        _parse_timestamp(profile.get("started_at")),
+        _parse_timestamp(profile.get("ended_at")),
+    )
+
+
+def _in_profile_window(
+    item: dict,
+    started: Optional[datetime],
+    ended: Optional[datetime],
+) -> bool:
+    if started is None and ended is None:
+        return True
+    stamp = _parse_timestamp(item.get("ts"))
+    if stamp is None:
+        return False
+    if started is not None and stamp < started:
+        return False
+    if ended is not None and stamp >= ended:
+        return False
+    return True
+
+
 def _date_range(days: list[date]) -> str:
     if not days:
         return "—"
@@ -87,10 +127,30 @@ def register_battery_telemetry_routes(app, store=None) -> None:
     @app.route("/reports/battery-telemetry")
     def battery_telemetry_page():
         days, window_label = _requested_window()
-        segments = telemetry.power_segments(days=days)
-        transitions = telemetry.soc_transitions(days=days)
+        profile = vehicle_profiles.current_profile()
+        started, ended = _profile_window(profile)
+        segments = [
+            item
+            for item in telemetry.power_segments(days=days)
+            if _in_profile_window(item, started, ended)
+        ]
+        transitions = [
+            item
+            for item in telemetry.soc_transitions(days=days)
+            if _in_profile_window(item, started, ended)
+        ]
         steps = aggregate_soc_steps(transitions)
+        capacity_estimate = estimate_capacity_from_transitions(transitions)
         available = telemetry.available_days()
+        if started is not None or ended is not None:
+            start_day = started.date() if started is not None else None
+            end_day = ended.date() if ended is not None else None
+            available = [
+                day
+                for day in available
+                if (start_day is None or day >= start_day)
+                and (end_day is None or day <= end_day)
+            ]
         if days is None:
             visible_days = available
         else:
@@ -138,6 +198,13 @@ def register_battery_telemetry_routes(app, store=None) -> None:
             charge_power=charge_power,
             discharge_power=discharge_power,
             current_rows=current_rows,
+            capacity_estimate=capacity_estimate,
+            vehicle_label=profile.get("label") or profile.get("id") or "Vehicle",
+            profile_effective_kwh=float(
+                profile.get("effective_soc_capacity_kwh") or 0.0
+            ),
+            profile_soh_percent=profile.get("soh_percent"),
+            profile_started_at=profile.get("started_at"),
             fmt_wh=_fmt_wh,
             fmt_w=_fmt_w,
             fmt_wpa=_fmt_wpa,

@@ -14,6 +14,7 @@ from evse_controller.battery_telemetry import (
     aggregate_power,
     aggregate_power_by_current,
     aggregate_soc_steps,
+    estimate_capacity_from_transitions,
 )
 from evse_controller.web.battery_telemetry_routes import (
     register_battery_telemetry_routes,
@@ -632,6 +633,98 @@ def test_page_renders_empty_state(tmp_path):
     assert "No settled charge power segments yet" in body
 
 
+def _transition_dict(
+    *,
+    started_s: float,
+    ended_s: float,
+    start_soc: int,
+    end_soc: int,
+    energy_wh: float,
+    duration_s: float = 600.0,
+    avg_dc_power_w: float = 3000.0,
+    avg_setpoint_a: float = 10.0,
+    skip_reason=None,
+) -> dict:
+    return {
+        "ts": _ts(ended_s),
+        "started_ts": _ts(started_s),
+        "start_soc": start_soc,
+        "end_soc": end_soc,
+        "energy_wh": energy_wh,
+        "duration_s": duration_s,
+        "avg_dc_power_w": avg_dc_power_w,
+        "avg_setpoint_a": avg_setpoint_a,
+        "skip_reason": skip_reason,
+    }
+
+
+def test_capacity_estimate_groups_contiguous_charge_steps():
+    transitions = [
+        _transition_dict(
+            started_s=0,
+            ended_s=600,
+            start_soc=50,
+            end_soc=51,
+            energy_wh=1000.0,
+        ),
+        _transition_dict(
+            started_s=600,
+            ended_s=1200,
+            start_soc=51,
+            end_soc=53,
+            energy_wh=450.0,
+        ),
+        _transition_dict(
+            started_s=1200,
+            ended_s=1800,
+            start_soc=53,
+            end_soc=54,
+            energy_wh=550.0,
+        ),
+    ]
+
+    estimate = estimate_capacity_from_transitions(transitions)
+
+    assert estimate is not None
+    assert estimate["kwh"] == pytest.approx(50.0)
+    assert estimate["wh_per_percent"] == pytest.approx(500.0)
+    assert estimate["energy_kwh"] == pytest.approx(2.0)
+    assert estimate["delta_soc"] == 4
+    assert estimate["sessions"] == 1
+    assert estimate["transitions"] == 3
+
+
+def test_capacity_estimate_ignores_skipped_and_short_sessions():
+    transitions = [
+        _transition_dict(
+            started_s=0,
+            ended_s=600,
+            start_soc=50,
+            end_soc=52,
+            energy_wh=1000.0,
+            skip_reason="first_after_connect",
+        ),
+        _transition_dict(
+            started_s=600,
+            ended_s=1200,
+            start_soc=52,
+            end_soc=53,
+            energy_wh=500.0,
+        ),
+        _transition_dict(
+            started_s=1200,
+            ended_s=1800,
+            start_soc=53,
+            end_soc=55,
+            energy_wh=1000.0,
+            avg_dc_power_w=0.0,
+            avg_setpoint_a=0.0,
+        ),
+    ]
+
+    assert estimate_capacity_from_transitions(transitions) is None
+
+
 def test_page_renders_the_tables(tmp_path):
     store = BatteryTelemetryStore(tmp_path)
     store.record_soc_transition(
@@ -660,3 +753,81 @@ def test_page_renders_the_tables(tmp_path):
     assert "10 A" in body
     assert "93.6%" in body
     assert "10 min" in body
+    assert "Estimated capacity (charge)" in body
+    assert "Profile capacity" in body
+
+
+def test_page_filters_telemetry_to_the_active_vehicle_profile(
+    tmp_path, monkeypatch
+):
+    from evse_controller.vehicle_profiles import vehicle_profiles
+
+    store = BatteryTelemetryStore(tmp_path)
+    old = _transition_dict(
+        started_s=0,
+        ended_s=600,
+        start_soc=40,
+        end_soc=41,
+        energy_wh=400.0,
+    )
+    old["ts"] = "2026-12-03T00:10:00"
+    old["started_ts"] = "2026-12-03T00:00:00"
+    new = [
+        _transition_dict(
+            started_s=1200,
+            ended_s=1800,
+            start_soc=50,
+            end_soc=51,
+            energy_wh=500.0,
+        ),
+        _transition_dict(
+            started_s=1800,
+            ended_s=2400,
+            start_soc=51,
+            end_soc=52,
+            energy_wh=500.0,
+        ),
+        _transition_dict(
+            started_s=2400,
+            ended_s=3000,
+            start_soc=52,
+            end_soc=53,
+            energy_wh=500.0,
+        ),
+    ]
+    for row in [old, *new]:
+        store.record_soc_transition(SocTransition(
+            ts=row["ts"],
+            started_ts=row["started_ts"],
+            start_soc=row["start_soc"],
+            end_soc=row["end_soc"],
+            energy_wh=row["energy_wh"],
+            ac_energy_wh=row["energy_wh"] / 0.9,
+            duration_s=row["duration_s"],
+            avg_dc_power_w=row["avg_dc_power_w"],
+            avg_ac_power_w=row["avg_dc_power_w"] / 0.9,
+            avg_setpoint_a=row["avg_setpoint_a"],
+            samples=10,
+        ))
+    monkeypatch.setattr(
+        vehicle_profiles,
+        "current_profile",
+        lambda: {
+            "id": "new-car",
+            "label": "New Leaf",
+            "started_at": "2026-12-03T00:15:00",
+            "ended_at": None,
+            "effective_soc_capacity_kwh": 47.26,
+            "soh_percent": 90.56,
+        },
+    )
+
+    response = _client(store).get("/reports/battery-telemetry?days=all")
+
+    assert response.status_code == 200
+    body = response.get_data(as_text=True)
+    assert "New Leaf" in body
+    assert "47.26 kWh" in body
+    assert "50.0 kWh" in body
+    assert "3 SoC points" in body
+    assert "400 Wh" not in body

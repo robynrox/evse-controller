@@ -151,6 +151,13 @@
             the first 30 seconds of every run are ignored.
         </p>
         <p class="muted">
+            Active vehicle: <strong>{{ vehicle_label }}</strong>
+            {% if profile_started_at %} · showing data from {{ profile_started_at }}{% endif %}
+            · profile effective capacity {{ '%.2f'|format(profile_effective_kwh) }} kWh
+            {% if profile_soh_percent %} (SOH {{ '%.2f'|format(profile_soh_percent) }}%){% endif %}.
+            Earlier vehicle telemetry is kept on disk but hidden here.
+        </p>
+        <p class="muted">
             A power cell is only shown once there is settled data for that
             SoC and current pair. Each cell is a time-weighted average, not a
             count of instant samples. There is currently no temperature sensor
@@ -212,6 +219,27 @@
             <div class="value">{{ charge_soc_count }} / {{ discharge_soc_count }}</div>
             <div class="note">charge / discharge</div>
         </div>
+        <div class="card">
+            <div class="label">Estimated capacity (charge)</div>
+            {% if capacity_estimate %}
+            <div class="value">{{ '%.1f'|format(capacity_estimate.kwh) }} kWh</div>
+            <div class="note">
+                {{ fmt_wh(capacity_estimate.wh_per_percent) }} per SoC point ·
+                {{ capacity_estimate.sessions }} session{{ '' if capacity_estimate.sessions == 1 else 's' }} ·
+                {{ capacity_estimate.delta_soc }} SoC points
+            </div>
+            {% else %}
+            <div class="value">—</div>
+            <div class="note">needs a charge session spanning at least 3 SoC points</div>
+            {% endif %}
+        </div>
+        <div class="card">
+            <div class="label">Profile capacity</div>
+            <div class="value">{{ '%.2f'|format(profile_effective_kwh) }} kWh</div>
+            <div class="note">
+                {{ vehicle_label }}{% if profile_soh_percent %} · SOH {{ '%.2f'|format(profile_soh_percent) }}%{% endif %}
+            </div>
+        </div>
     </div>
 
     <h2>Energy per one-point SoC step</h2>
@@ -231,6 +259,12 @@
         while charging/discharging was dormant is excluded and also ignores
         the next transition, regardless of direction. Intervals that mix
         charge and discharge energy are discarded rather than netted.
+    </p>
+    <p class="legend">
+        The capacity card groups contiguous same-direction charge transitions
+        into sessions so paired 1%/2% BMS reporting steps cancel, then takes
+        the SoC-point-weighted median session slope. Raw discharge slopes are
+        not used because they include the vehicle's auxiliary load.
     </p>
     {% if charge_soc_count == 0 and discharge_soc_count == 0 %}
         <div class="empty">

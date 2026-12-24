@@ -2100,6 +2100,14 @@ reported SoC, the DC energy flowing into or out of the pack, the commanded
 current setpoint and the measured AC/DC power. Nothing on this page changes a
 control decision.
 
+The page is filtered to the active vehicle profile's timeline, so earlier
+vehicles' telemetry is retained on disk but hidden from the current report.
+A capacity card shows the active profile's effective capacity alongside a
+robust charge-session estimate: contiguous same-direction charge transitions
+are grouped so paired 1%/2% BMS reporting steps cancel, and the
+SoC-point-weighted median session slope is reported in kWh. Raw discharge
+slopes are not used because they include the vehicle's auxiliary load.
+
 Two tables are built from the local daily JSONL files:
 
 - **Energy per one-point SoC step** — the mean measured DC energy for a 1%

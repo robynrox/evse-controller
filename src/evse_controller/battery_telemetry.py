@@ -1039,6 +1039,164 @@ def aggregate_soc_steps(
     }
 
 
+def _weighted_median(pairs: Iterable[tuple[float, float]]) -> Optional[float]:
+    ordered = sorted(
+        (float(value), float(weight))
+        for value, weight in pairs
+        if float(weight) > 0 and math.isfinite(float(value))
+    )
+    total = sum(weight for _value, weight in ordered)
+    if total <= 0:
+        return None
+    accumulated = 0.0
+    for value, weight in ordered:
+        accumulated += weight
+        if accumulated >= total / 2.0:
+            return value
+    return ordered[-1][0]
+
+
+def estimate_capacity_from_transitions(
+    transitions: Iterable[dict],
+    *,
+    direction: str = "charge",
+    min_duration_s: float = MIN_TRANSITION_DURATION_S,
+    min_abs_dc_power_w: float = MIN_ABS_DC_POWER_W,
+    min_wh_per_step: float = MIN_WH_PER_STEP,
+    max_delta_soc: int = MAX_TRANSITION_DELTA_SOC,
+    min_session_delta_soc: int = 3,
+    max_gap_s: float = MAX_INTEGRATION_GAP_S,
+) -> Optional[dict]:
+    """Estimate effective dashboard capacity from cumulative charge sessions.
+
+    Individual 1% BMS steps are noisy and can be paired with a 2% jump on the
+    next interval.  Grouping contiguous same-direction transitions lets those
+    pairs cancel before taking the energy-per-SoC-point slope.  The returned
+    estimate is the weighted median of the session slopes, so one unusual
+    session does not dominate.  Charge is the default because raw discharge
+    intervals include the vehicle's auxiliary load and need a separate
+    correction before they are comparable.
+    """
+    if direction not in ("charge", "discharge"):
+        raise ValueError("direction must be 'charge' or 'discharge'")
+    items = sorted(
+        list(transitions),
+        key=lambda item: str(item.get("ts") or ""),
+    )
+    groups: list[dict] = []
+    current: Optional[dict] = None
+    skip_next = False
+
+    def flush() -> None:
+        nonlocal current
+        if current is not None and current["delta_soc"] > 0:
+            groups.append(current)
+        current = None
+
+    for item in items:
+        start = _number(item.get("start_soc"))
+        end = _number(item.get("end_soc"))
+        energy = _number(item.get("energy_wh"))
+        duration = _number(item.get("duration_s"))
+        avg_dc = _number(item.get("avg_dc_power_w"))
+        if None in (start, end, energy, duration, avg_dc):
+            flush()
+            continue
+        avg_setpoint = _number(item.get("avg_setpoint_a"))
+        dormant_change = abs(avg_dc) < min_abs_dc_power_w or (
+            avg_setpoint is not None
+            and abs(avg_setpoint) <= MIN_ACTIVE_CURRENT_A
+        )
+        if skip_next:
+            skip_next = False
+            flush()
+            continue
+        if dormant_change:
+            skip_next = True
+            flush()
+            continue
+        if item.get("skip_reason"):
+            flush()
+            continue
+        start_int = int(round(start))
+        end_int = int(round(end))
+        delta = end_int - start_int
+        if delta == 0 or abs(delta) > max_delta_soc:
+            flush()
+            continue
+        row_direction = (
+            "charge" if delta > 0 and energy > 0
+            else "discharge" if delta < 0 and energy < 0
+            else None
+        )
+        if row_direction != direction:
+            flush()
+            continue
+        if duration < min_duration_s or abs(avg_dc) < min_abs_dc_power_w:
+            flush()
+            continue
+        if abs(energy) < min_wh_per_step:
+            flush()
+            continue
+        if avg_setpoint is not None and abs(avg_setpoint) <= MIN_ACTIVE_CURRENT_A:
+            flush()
+            continue
+
+        try:
+            started = datetime.fromisoformat(str(item.get("started_ts")))
+            ended = datetime.fromisoformat(str(item.get("ts")))
+        except (TypeError, ValueError):
+            started = ended = None
+        contiguous = (
+            current is not None
+            and current["end"] == start_int
+            and current["last_ts"] is not None
+            and started is not None
+            and (started - current["last_ts"]).total_seconds() <= max_gap_s
+        )
+        if contiguous:
+            current["energy_wh"] += abs(energy)
+            current["delta_soc"] += abs(delta)
+            current["transitions"] += 1
+            current["end"] = end_int
+            current["last_ts"] = ended
+            continue
+        flush()
+        current = {
+            "start": start_int,
+            "end": end_int,
+            "energy_wh": abs(energy),
+            "delta_soc": abs(delta),
+            "transitions": 1,
+            "last_ts": ended,
+        }
+    flush()
+
+    sessions = [
+        group for group in groups
+        if group["delta_soc"] >= min_session_delta_soc
+    ]
+    if not sessions:
+        return None
+    wh_per_percent = _weighted_median(
+        (group["energy_wh"] / group["delta_soc"], group["delta_soc"])
+        for group in sessions
+    )
+    if wh_per_percent is None:
+        return None
+    return {
+        "direction": direction,
+        "kwh": round(wh_per_percent / 10.0, 3),
+        "wh_per_percent": round(wh_per_percent, 1),
+        "energy_kwh": round(
+            sum(group["energy_wh"] for group in sessions) / 1000.0, 3
+        ),
+        "delta_soc": sum(group["delta_soc"] for group in sessions),
+        "sessions": len(sessions),
+        "transitions": sum(group["transitions"] for group in sessions),
+    }
+
+
 def _segment_direction(item: dict) -> Optional[str]:
     direction = str(item.get("direction") or "")
     if direction in ("charge", "discharge"):
