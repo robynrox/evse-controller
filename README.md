@@ -179,8 +179,8 @@ Python 3.12 and Poetry are only needed for the development/source path.
   A. Web Interface (recommended):
   Start the controller, then open the URL printed by the installer (normally
   http://localhost:5000/config, or a free port if 5000 was already in use).
-  The setup wizard covers device discovery, tariff and SoC floors, and the main
-  control options. In a default container install the
+  The setup wizard covers device discovery, tariff and SoC floors, the first
+  vehicle's battery capacity, and the main control options. In a default container install the
   config file lives in the named data volume; use the web interface, or install
   with `--data-dir /path/to/data` if you want to edit it on the host.
 
@@ -404,7 +404,7 @@ category switch to that category before scrolling.
 ### First-run setup wizard
 
 The dashboard links to **Setup Wizard** (`/setup`), a single guided form for a
-new installation. It has five steps:
+new installation. It has six steps:
 
 1. **Hardware** — scan the LAN, test each address, and assign the Wallbox,
    Shelly 1/Shelly 2, grid monitor and EVSE monitor. Enter `simulator` instead
@@ -420,10 +420,21 @@ new installation. It has five steps:
    bulk bands, ordered `absolute floor ≤ buffer floor ≤ bulk floor <
    bulk ceiling ≤ buffer ceiling ≤ absolute cap`. Reasonable defaults are
    pre-filled and can be changed later.
-4. **Control** — Preview, `control_hist`, `control_comp` or Free run. Preview
+4. **Vehicle** — the first vehicle's label (optional), **nominal battery
+   capacity** (required), optional LeafSpy SOH percentage and optional notes.
+   Effective dashboard capacity is derived by the same 80% prior or SOH
+   relationship as the vehicle profile card. This step is asked only while the
+   first vehicle is unconfigured: on a fresh install it writes the existing
+   legacy profile in place without resetting the stored-energy ledger, and on
+   later wizard runs it shows the configured profile read-only. Recalibration
+   and guarded vehicle changes stay on the configuration page.
+5. **Control** — Preview, `control_hist`, `control_comp` or Free run. Preview
    is the safe default: the heuristic keeps control while the DP records its
    plan for comparison.
-5. **Review** — a read-only summary before saving.
+6. **Review** — a read-only summary before saving.
+
+The dashboard setup checklist also shows a **Vehicle profile** item until the
+first vehicle is configured.
 
 Each step validates before **Next**, and the server repeats the validation on
 submit so a direct POST cannot bypass it. The wizard writes only the settings
@@ -637,7 +648,12 @@ legacy installation but is no longer shown in the web configuration.
 
 The controller starts with one legacy profile covering existing history and
 the measured Leaf calibration (48.292 kWh effective dashboard capacity for
-the 59 kWh reference pack). On the configuration page, under **Vehicle
+the 59 kWh reference pack). The first-run setup wizard asks for the first
+vehicle's label, nominal capacity, optional LeafSpy SOH percentage and notes
+when no vehicle has been configured yet, updating that legacy profile in place
+so existing history and ledger stay attached. A profile counts as configured
+once the wizard, a calibration or a vehicle change has explicitly set it; an
+untouched legacy default is not. On the configuration page, under **Vehicle
 profile**, an explicit guarded **Change vehicle** form asks for a label,
 nominal pack size, optional LeafSpy SOH percentage and optional notes, and
 requires confirmation of the reset. The card also lets the active profile's

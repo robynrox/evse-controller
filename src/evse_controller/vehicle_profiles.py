@@ -160,6 +160,24 @@ class VehicleProfileStore:
                 return dict(profile)
         return dict(data["vehicles"][0])
 
+    @staticmethod
+    def _profile_is_configured(profile: dict) -> bool:
+        """Whether a profile was explicitly set up, calibrated or changed."""
+        if profile.get("configured_at"):
+            return True
+        if str(profile.get("id") or "") != "legacy":
+            return True
+        return profile.get("soh_percent") is not None
+
+    def first_vehicle_configured(self) -> bool:
+        """True once the first vehicle has explicit user-supplied details."""
+        data = self._read()
+        if data.get("pending_change"):
+            return True
+        return self._profile_is_configured(
+            self._current_in_data(data)
+        )
+
     def pending_change(self) -> Optional[dict]:
         data = self._read()
         pending = data.get("pending_change")
@@ -233,6 +251,75 @@ class VehicleProfileStore:
             self._write(data)
             return True
 
+    def configure_first_vehicle(
+        self,
+        *,
+        label: str = "",
+        nominal_capacity_kwh: float,
+        notes: str = "",
+        soh_percent: Optional[float] = None,
+        configured_at: Optional[datetime] = None,
+    ) -> dict:
+        """Set up the initial vehicle profile from first-run answers.
+
+        Unlike a guarded vehicle change this updates the existing legacy
+        profile in place: there is no previous car to archive, and any
+        existing history or stored-energy ledger stays attached to it.  Once
+        configured, later edits use calibration or the guarded change.
+        """
+        with self._lock:
+            data = self._read()
+            if data.get("pending_change"):
+                raise ValueError(
+                    "Cancel the pending vehicle change before configuring "
+                    "the first vehicle"
+                )
+            profile = self._current_in_data(data)
+            if self._profile_is_configured(profile):
+                raise ValueError(
+                    "The first vehicle is already configured; use the "
+                    "vehicle profile form to change it"
+                )
+            clean_label = str(label or "").strip() or str(
+                profile.get("label") or "Vehicle 1"
+            )
+            if len(clean_label) > 80:
+                raise ValueError(
+                    "Vehicle label must be at most 80 characters"
+                )
+            nominal = float(nominal_capacity_kwh)
+            if not math.isfinite(nominal) or nominal <= 0:
+                raise ValueError("Nominal battery capacity must be positive")
+            normalized = normalize_nominal_capacity(nominal)
+            soh = None
+            if soh_percent is not None and str(soh_percent).strip() != "":
+                soh = _validated_soh(soh_percent)
+            effective = (
+                soh_effective_capacity(nominal, soh)
+                if soh is not None
+                else provisional_effective_capacity(nominal)
+            )
+            clean_notes = str(notes or "").strip()
+            if len(clean_notes) > 500:
+                raise ValueError(
+                    "Vehicle notes must be at most 500 characters"
+                )
+            stamp = (configured_at or datetime.now()).isoformat()
+            profile["label"] = clean_label
+            profile["nominal_capacity_kwh"] = nominal
+            profile["normalized_capacity_kwh"] = normalized
+            profile["effective_soc_capacity_kwh"] = effective
+            profile["soh_percent"] = soh
+            profile["calibration_status"] = "provisional"
+            profile["notes"] = clean_notes
+            profile["efficiency_model"] = _efficiency_model_payload(
+                profile, effective
+            )
+            profile["configured_at"] = stamp
+            profile["capacity_updated_at"] = stamp
+            self._write(data)
+            return dict(profile)
+
     def update_current_capacity(
         self,
         *,
@@ -263,9 +350,9 @@ class VehicleProfileStore:
             profile["efficiency_model"] = _efficiency_model_payload(
                 profile, effective
             )
-            profile["capacity_updated_at"] = (
-                updated_at or datetime.now()
-            ).isoformat()
+            stamp = (updated_at or datetime.now()).isoformat()
+            profile["capacity_updated_at"] = stamp
+            profile.setdefault("configured_at", stamp)
             self._write(data)
             return dict(profile)
 
@@ -306,6 +393,7 @@ class VehicleProfileStore:
                 "requested_at": pending.get("requested_at"),
                 "started_at": applied_at.isoformat(),
                 "ended_at": None,
+                "configured_at": applied_at.isoformat(),
                 "efficiency_model": pending.get("efficiency_model")
                 or _efficiency_model_payload(
                     previous,
@@ -337,6 +425,7 @@ class VehicleProfileStore:
             "requested_at": None,
             "started_at": None,
             "ended_at": None,
+            "configured_at": None,
             "efficiency_model": _battery_model_class()(
                 capacity_kwh=effective
             ).as_dict(),

@@ -90,6 +90,43 @@ def _monitor_item(
     )
 
 
+def _vehicle_item() -> SetupItem:
+    from evse_controller.vehicle_profiles import vehicle_profiles
+
+    profile = vehicle_profiles.current_profile()
+    configured = vehicle_profiles.first_vehicle_configured()
+    label = _text(profile.get("label")) or "Vehicle 1"
+    if configured:
+        try:
+            detail = (
+                f"{label} · "
+                f"{float(profile.get('nominal_capacity_kwh')):.1f} kWh "
+                "nominal · "
+                f"{float(profile.get('effective_soc_capacity_kwh')):.3f} "
+                "kWh effective"
+            )
+        except (TypeError, ValueError):
+            detail = label
+        status = _text(profile.get("calibration_status"))
+        if status:
+            detail += f" · {status}"
+        if profile.get("soh_percent") is not None:
+            try:
+                detail += f" · SOH {float(profile['soh_percent']):.2f}%"
+            except (TypeError, ValueError):
+                pass
+    else:
+        detail = "Not configured — using the legacy capacity default"
+    return SetupItem(
+        "vehicle",
+        "Vehicle profile",
+        detail,
+        configured,
+        not configured,
+        "#vehicle-profile",
+    )
+
+
 def _price_text(value) -> str:
     try:
         return f"{float(value):.1f}p"
@@ -100,9 +137,10 @@ def _price_text(value) -> str:
 def build_setup_checklist(config) -> list[SetupItem]:
     """Return the dashboard's first-run items.
 
-    Missing hardware blocks the card.  The tariff, floor and control entries
-    are normally review links, but an invalid value also keeps the card
-    visible so a broken configuration cannot be hidden.
+    Missing hardware and an unconfigured first vehicle block the card.  The
+    tariff, floor and control entries are normally review links, but an
+    invalid value also keeps the card visible so a broken configuration
+    cannot be hidden.
     """
     wallbox_url = _text(getattr(config, "WALLBOX_URL", ""))
     simulator = bool(
@@ -226,6 +264,7 @@ def build_setup_checklist(config) -> list[SetupItem]:
             not floors_ready,
             "#soc-floors",
         ),
+        _vehicle_item(),
         SetupItem(
             "control",
             "Control mode",

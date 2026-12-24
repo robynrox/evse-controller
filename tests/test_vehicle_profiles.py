@@ -93,6 +93,86 @@ def test_legacy_profile_is_created_with_existing_measurement(tmp_path):
     assert profile["calibration_status"] == "measured"
     assert model_for_profile(profile).capacity_kwh == pytest.approx(48.292)
     assert store.pending_change() is None
+    assert store.first_vehicle_configured() is False
+
+
+def test_configure_first_vehicle_updates_the_legacy_profile_in_place(tmp_path):
+    store = VehicleProfileStore(tmp_path / "vehicles.json")
+
+    profile = store.configure_first_vehicle(
+        label="Delivery Leaf",
+        nominal_capacity_kwh=62,
+        soh_percent=90.56,
+        notes="delivery check",
+        configured_at=datetime(2026, 12, 24, 16, 0),
+    )
+
+    assert profile["id"] == "legacy"
+    assert profile["label"] == "Delivery Leaf"
+    assert profile["nominal_capacity_kwh"] == pytest.approx(62.0)
+    assert profile["normalized_capacity_kwh"] == pytest.approx(59.0)
+    assert profile["effective_soc_capacity_kwh"] == pytest.approx(
+        47.264, abs=0.002
+    )
+    assert profile["soh_percent"] == pytest.approx(90.56)
+    assert profile["calibration_status"] == "provisional"
+    assert profile["notes"] == "delivery check"
+    assert profile["configured_at"] == "2026-12-24T16:00:00"
+    assert model_for_profile(profile).capacity_kwh == pytest.approx(
+        47.264, abs=0.002
+    )
+    assert store.first_vehicle_configured() is True
+    assert [item["id"] for item in store.profiles()] == ["legacy"]
+
+    with pytest.raises(ValueError, match="already configured"):
+        store.configure_first_vehicle(label="Again", nominal_capacity_kwh=40)
+
+
+def test_configure_first_vehicle_without_soh_uses_the_80_percent_prior(
+    tmp_path,
+):
+    store = VehicleProfileStore(tmp_path / "vehicles.json")
+
+    profile = store.configure_first_vehicle(
+        label="", nominal_capacity_kwh=40, notes=""
+    )
+
+    assert profile["label"] == "Vehicle 1"
+    assert profile["normalized_capacity_kwh"] == pytest.approx(39.0)
+    assert profile["effective_soc_capacity_kwh"] == pytest.approx(31.2)
+    assert profile["soh_percent"] is None
+    assert store.first_vehicle_configured() is True
+
+
+def test_configure_first_vehicle_rejects_bad_answers(tmp_path):
+    store = VehicleProfileStore(tmp_path / "vehicles.json")
+
+    with pytest.raises(ValueError, match="positive"):
+        store.configure_first_vehicle(nominal_capacity_kwh=0)
+    with pytest.raises(ValueError, match="SOH"):
+        store.configure_first_vehicle(
+            nominal_capacity_kwh=59, soh_percent=101
+        )
+    with pytest.raises(ValueError, match="label"):
+        store.configure_first_vehicle(
+            label="x" * 81, nominal_capacity_kwh=59
+        )
+    with pytest.raises(ValueError, match="notes"):
+        store.configure_first_vehicle(
+            nominal_capacity_kwh=59, notes="x" * 501
+        )
+    assert store.first_vehicle_configured() is False
+
+
+def test_existing_named_or_calibrated_profile_counts_as_configured(tmp_path):
+    named = VehicleProfileStore(tmp_path / "named.json")
+    named.request_change(label="Replacement", nominal_capacity_kwh=40)
+    named.complete_pending_change()
+    assert named.first_vehicle_configured() is True
+
+    calibrated = VehicleProfileStore(tmp_path / "calibrated.json")
+    calibrated.update_current_capacity(soh_percent=90.56)
+    assert calibrated.first_vehicle_configured() is True
 
 
 def test_change_request_is_guarded_and_persisted(tmp_path):

@@ -477,30 +477,37 @@ completed fixes.
   shows them in a separate Power column.
 - **Dashboard quick-start checklist.** `web/setup_checklist.py` inspects the
   config and returns the Wallbox address, Shelly address, grid/EVSE monitor
-  assignments, tariff/prices, SoC floors and control mode as status items.
-  The four hardware items always block the dashboard card; the review items
-  block only when their value is invalid. The card disappears when everything
-  blocking is ready. `index()` wraps the check so a configuration error can
-  never stop the dashboard rendering. The config page embeds a sticky live
-  version in its right-hand column: the browser re-evaluates the form on every
-  input/change, uses the Wallbox/Shelly connection-test state, and turns each
-  item red or green with a summary count. The config page anchors are
-  `#wallbox`, `#shelly`, `#device-assignment`, `#soc-floors`,
-  `#tariff-prices` and `#learning-mode`.
+  assignments, tariff/prices, SoC floors, vehicle profile and control mode as
+  status items. The four hardware items always block the dashboard card; a
+  review item blocks when its value is invalid, and the vehicle profile item
+  blocks until the first vehicle is explicitly configured. The card
+  disappears when everything blocking is ready. `index()` wraps the check so a
+  configuration error can never stop the dashboard rendering. The config page
+  embeds a sticky live version in its right-hand column: the browser
+  re-evaluates the form on every input/change, uses the Wallbox/Shelly
+  connection-test state, and turns each item red or green with a summary
+  count. The config page anchors are `#wallbox`, `#shelly`,
+  `#device-assignment`, `#soc-floors`, `#vehicle-profile`, `#tariff-prices`
+  and `#learning-mode`.
 - **Guided first-run setup wizard.** `web/setup_routes.py` serves `/setup` and
-  the five-step `templates/setup.html` form: hardware (discovery, connection
-  tests, monitor assignments), tariff/prices, battery floors, control mode and
-  review. It reads the current settings as defaults, validates each step in the
-  browser, repeats the validation on POST (including `hard ≤ buffer ≤ bulk`,
-  the charge cap and the monitor/address pairing), and saves through the
-  normal `Config` properties and `config.save()`. It writes only the fields it
-  presents. `simulator` in the Wallbox field is stored as
-  `wallbox.use_simulator` with an empty URL, so the driver really uses the
-  simulator. The wizard deliberately defaults to Preview and treats the EVSE
-  monitor as required, matching the dashboard checklist. The completion page
-  links to the dashboard, configuration and EV Readiness; the running
-  controller may need a restart to use the new addresses and learning mode.
-  Tests: `tests/test_setup_routes.py`.
+  the six-step `templates/setup.html` form: hardware (discovery, connection
+  tests, monitor assignments), tariff/prices, battery floors, first vehicle
+  profile, control mode and review. It reads the current settings as defaults,
+  validates each step in the browser, repeats the validation on POST
+  (including `hard ≤ buffer ≤ bulk`, the charge cap and the monitor/address
+  pairing), and saves through the normal `Config` properties and
+  `config.save()`. The vehicle step asks for label, nominal capacity, optional
+  LeafSpy SOH and notes only while `vehicle_profiles.first_vehicle_configured()`
+  is false; it updates the legacy profile in place via
+  `configure_first_vehicle()` and leaves an already configured profile
+  read-only. It writes only the fields it presents. `simulator` in the
+  Wallbox field is stored as `wallbox.use_simulator` with an empty URL, so the
+  driver really uses the simulator. The wizard deliberately defaults to
+  Preview and treats the EVSE monitor as required, matching the dashboard
+  checklist. The completion page links to the dashboard, configuration and EV
+  Readiness; the running controller may need a restart to use the new
+  addresses, learning mode and vehicle capacity. Tests:
+  `tests/test_setup_routes.py`.
 - **Dashboard power history.** `history_store.py` keeps a one-hour raw ring
   and a 24-hour 10-second bucket ring. The dashboard's **Graph period**
   selector covers 5 min–24 h; the server downsamples each request to roughly
@@ -618,6 +625,11 @@ completed fixes.
   its effective capacity and efficiency model from the current profile.
   Merged with `release/v1.2.0` on 2026-12-21; the vehicle profile card sits
   in the **Battery & SoC** category and is included in category search.
+  The first-run wizard's **Vehicle** step now sets up the first vehicle in
+  place when the legacy profile has not been explicitly configured (marker
+  `configured_at`, or a non-legacy id / SOH / pending change for old files),
+  and otherwise shows the profile read-only. The setup checklist includes a
+  blocking **Vehicle profile** item until it is configured.
 - Passive battery telemetry (`battery_telemetry.py`) records settled power
   segments and SoC-step transitions. The one-point energy table uses only
   directly observed adjacent SoC transitions: multi-point jumps stay in the

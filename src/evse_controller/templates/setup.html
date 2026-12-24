@@ -272,16 +272,17 @@
     <div class="setup-complete">
         <h2>Setup saved</h2>
         <p>
-            The controller now has the hardware addresses, tariff, SoC floors
-            and control mode it needs. The dashboard setup checklist should be
-            green.
+            The controller now has the hardware addresses, tariff, vehicle
+            capacity, SoC floors and control mode it needs. The dashboard
+            setup checklist should be green.
         </p>
         <p>
             The recommended first step is to leave the controller observing in
             <strong>Preview</strong> for a day, then review the DP reports
             before switching to DP control. You can set an EV readiness target
             whenever you need one. If the controller is already running,
-            restart it so it uses the new addresses and control mode.
+            restart it so it uses the new addresses, vehicle profile and
+            control mode.
         </p>
         <a href="{{ url_for('index') }}">Go to dashboard →</a>
         <a href="{{ url_for('ev_readiness_page') }}">Set an EV readiness target →</a>
@@ -290,8 +291,8 @@
     {% else %}
     <p class="setup-intro">
         A short guided path through the essentials: hardware, tariff, battery
-        limits and control mode. You can change everything later on the
-        configuration page.
+        and vehicle profile, and control mode. You can change everything later
+        on the configuration page.
     </p>
 
     {% if error %}
@@ -302,8 +303,9 @@
         <span class="setup-progress-step" data-progress="1">1 · Hardware</span>
         <span class="setup-progress-step" data-progress="2">2 · Tariff</span>
         <span class="setup-progress-step" data-progress="3">3 · Battery</span>
-        <span class="setup-progress-step" data-progress="4">4 · Control</span>
-        <span class="setup-progress-step" data-progress="5">5 · Review</span>
+        <span class="setup-progress-step" data-progress="4">4 · Vehicle</span>
+        <span class="setup-progress-step" data-progress="5">5 · Control</span>
+        <span class="setup-progress-step" data-progress="6">6 · Review</span>
     </div>
 
     <form id="setupForm" method="post" action="{{ url_for('setup_page') }}">
@@ -553,7 +555,89 @@
         </section>
 
         <section class="setup-step" data-step="4">
-            <h2>4. Control</h2>
+            <h2>4. Vehicle</h2>
+            {% if vehicle_configured %}
+            <p>
+                A vehicle profile is already configured. Setup leaves it
+                unchanged; later updates use the configuration page.
+            </p>
+            <div class="notification">
+                <strong>{{ vehicle_state.label }}</strong><br>
+                Nominal capacity:
+                {{ '%.1f'|format(vehicle_state.nominal_capacity_kwh|float) }} kWh ·
+                effective dashboard-SoC capacity:
+                {{ '%.3f'|format(vehicle_state.effective_soc_capacity_kwh|float) }} kWh ·
+                calibration: {{ vehicle_state.calibration_status or 'unknown' }}
+                {% if vehicle_state.soh_percent is not none %}
+                · SOH {{ '%.2f'|format(vehicle_state.soh_percent|float) }}%
+                {% endif %}
+                {% if vehicle_state.notes %}
+                <br><small>{{ vehicle_state.notes }}</small>
+                {% endif %}
+            </div>
+            <p><small>
+                Calibrate capacity from a new LeafSpy SOH reading or arm a
+                guarded change on the
+                <a href="{{ url_for('config_page') }}#vehicle-profile">configuration page</a>.
+            </small></p>
+            {% else %}
+            <p>
+                The software needs the first vehicle's battery capacity to
+                anchor SoC and stored-energy accounting. Other details are
+                optional and can be edited later on the configuration page.
+            </p>
+            <div class="form-row">
+                <div>
+                    <label for="vehicle_label">Vehicle label (optional)</label>
+                    <input type="text" id="vehicle_label" name="vehicle_label"
+                           maxlength="80" value="{{ values.vehicle_label }}"
+                           placeholder="e.g. 2022 Leaf">
+                </div>
+                <div>
+                    <label for="vehicle_nominal_capacity_kwh">Nominal battery capacity (kWh)</label>
+                    <input type="number" id="vehicle_nominal_capacity_kwh"
+                           name="vehicle_nominal_capacity_kwh" required
+                           min="0.1" max="300" step="0.1"
+                           value="{{ values.vehicle_nominal_capacity_kwh }}">
+                    <small>
+                        Enter the marketed pack size. Leaf/e-NV200 40 kWh maps
+                        to the 39 kWh reference class and 60/62 kWh maps to 59;
+                        30 kWh stays 30. Without SOH the provisional effective
+                        capacity is 80% of the normalised size: 30 → 24.0,
+                        39/40 → 31.2, 59/62 → 47.2 kWh.
+                    </small>
+                </div>
+            </div>
+            <div class="form-row">
+                <div>
+                    <label for="vehicle_soh_percent">LeafSpy SOH (%) (optional)</label>
+                    <input type="number" id="vehicle_soh_percent"
+                           name="vehicle_soh_percent" min="0.1" max="100"
+                           step="0.01" value="{{ values.vehicle_soh_percent }}"
+                           placeholder="e.g. 90.56">
+                    <small>
+                        When supplied, effective capacity is set from
+                        normalised size × 0.8846 × SOH instead of the 80%
+                        prior.
+                    </small>
+                </div>
+                <div>
+                    <label for="vehicle_notes">Notes (optional)</label>
+                    <input type="text" id="vehicle_notes" name="vehicle_notes"
+                           maxlength="500" value="{{ values.vehicle_notes }}"
+                           placeholder="e.g. pack details or delivery SOH">
+                </div>
+            </div>
+            <p><small>
+                This updates the existing legacy profile in place without
+                resetting the stored-energy ledger. Use the configuration page
+                later to recalibrate from SOH or arm a guarded vehicle change.
+            </small></p>
+            {% endif %}
+        </section>
+
+        <section class="setup-step" data-step="5">
+            <h2>5. Control</h2>
             <p>
                 Start in Preview if this is a new installation: the heuristic
                 keeps control while the DP records its plan, so you can compare
@@ -584,8 +668,8 @@
             {% endfor %}
         </section>
 
-        <section class="setup-step" data-step="5">
-            <h2>5. Review and save</h2>
+        <section class="setup-step" data-step="6">
+            <h2>6. Review and save</h2>
             <div id="setup-review" class="setup-review"></div>
             <p><small>
                 After saving, the dashboard checklist should be green. You can
@@ -617,6 +701,9 @@
     const setupNext = document.getElementById('setup-next');
     const setupSave = document.getElementById('setup-save');
     const setupError = document.getElementById('step-error');
+    const setupLastStep = 6;
+    const setupVehicleConfigured = {{ 'true' if vehicle_configured else 'false' }};
+    const setupVehicleState = {{ vehicle_state|tojson }};
     let setupStep = {{ initial_step|int }};
 
     function setupValue(id) {
@@ -631,7 +718,7 @@
     }
 
     function showSetupStep(step) {
-        setupStep = Math.max(1, Math.min(5, step));
+        setupStep = Math.max(1, Math.min(setupLastStep, step));
         setupSteps.forEach(section => {
             section.classList.toggle(
                 'active', Number(section.dataset.step) === setupStep
@@ -643,13 +730,13 @@
             );
         });
         if (setupBack) setupBack.hidden = setupStep === 1;
-        if (setupNext) setupNext.hidden = setupStep === 5;
-        if (setupSave) setupSave.hidden = setupStep !== 5;
+        if (setupNext) setupNext.hidden = setupStep === setupLastStep;
+        if (setupSave) setupSave.hidden = setupStep !== setupLastStep;
         if (setupError) {
             setupError.hidden = true;
             setupError.textContent = '';
         }
-        if (setupStep === 5) renderSetupReview();
+        if (setupStep === setupLastStep) renderSetupReview();
         window.scrollTo({top: 0, behavior: 'smooth'});
     }
 
@@ -739,7 +826,30 @@
                 return 'Use the order: absolute floor ≤ buffer floor ≤ bulk floor < bulk ceiling ≤ buffer ceiling ≤ absolute cap.';
             }
         }
-        if (step === 4) {
+        if (step === 4 && !setupVehicleConfigured) {
+            const nominalText = setupValue('vehicle_nominal_capacity_kwh');
+            if (!nominalText) {
+                return "Enter the vehicle's nominal battery capacity.";
+            }
+            const nominal = Number(nominalText);
+            if (!Number.isFinite(nominal) || nominal <= 0) {
+                return 'Enter a valid positive nominal battery capacity.';
+            }
+            if (setupValue('vehicle_label').length > 80) {
+                return 'Vehicle label must be at most 80 characters.';
+            }
+            const sohText = setupValue('vehicle_soh_percent');
+            if (sohText !== '') {
+                const soh = Number(sohText);
+                if (!Number.isFinite(soh) || soh <= 0 || soh > 100) {
+                    return 'Enter a valid SOH percentage over 0 and up to 100, or leave it blank.';
+                }
+            }
+            if (setupValue('vehicle_notes').length > 500) {
+                return 'Vehicle notes must be at most 500 characters.';
+            }
+        }
+        if (step === 5) {
             const selected = document.querySelector(
                 'input[name="control_mode"]:checked'
             );
@@ -816,6 +926,36 @@
         add('Absolute cap', `${setupValue('max_charge_percent')}%`);
         add('Buffer', `${setupValue('buffer_floor_soc')}–${setupValue('buffer_ceiling_soc')}%`);
         add('Bulk', `${setupValue('bulk_floor_soc')}–${setupValue('bulk_ceiling_soc')}%`);
+        if (setupVehicleConfigured) {
+            const state = setupVehicleState;
+            add('Vehicle', state.label || 'Vehicle 1');
+            add(
+                'Nominal capacity',
+                `${Number(state.nominal_capacity_kwh).toFixed(1)} kWh`
+            );
+            add(
+                'Effective capacity',
+                `${Number(state.effective_soc_capacity_kwh).toFixed(3)} kWh`
+            );
+            if (state.soh_percent != null) {
+                add('LeafSpy SOH', `${Number(state.soh_percent).toFixed(2)}%`);
+            }
+        } else {
+            const vehicleLabel = setupValue('vehicle_label') || 'Vehicle 1';
+            const nominalText = setupValue('vehicle_nominal_capacity_kwh');
+            const sohText = setupValue('vehicle_soh_percent');
+            add('Vehicle', vehicleLabel);
+            add(
+                'Nominal capacity',
+                nominalText !== '' ? `${Number(nominalText).toFixed(1)} kWh` : ''
+            );
+            if (sohText !== '') {
+                add('LeafSpy SOH', `${Number(sohText).toFixed(2)}%`);
+            }
+            if (setupValue('vehicle_notes')) {
+                add('Vehicle notes', setupValue('vehicle_notes'));
+            }
+        }
         const selectedMode = document.querySelector(
             'input[name="control_mode"]:checked'
         );

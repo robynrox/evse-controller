@@ -10,6 +10,7 @@ from flask import redirect, render_template, request, url_for
 from evse_controller.discovery_service import default_scan_networks
 from evse_controller.price_tiers import PRESETS
 from evse_controller.utils.config import config
+from evse_controller.vehicle_profiles import vehicle_profiles
 
 
 CONTROL_MODES = {
@@ -96,7 +97,18 @@ def _current_values() -> dict[str, str]:
         "simulator", "simulated"
     )
     simulator = bool(config.USE_WALLBOX_SIMULATOR) or legacy_simulator
+    profile = vehicle_profiles.current_profile()
+    vehicle_configured = vehicle_profiles.first_vehicle_configured()
+    soh = profile.get("soh_percent")
     values = {
+        "vehicle_label": str(profile.get("label") or "Vehicle 1"),
+        "vehicle_nominal_capacity_kwh": str(
+            profile.get("nominal_capacity_kwh") or ""
+        ),
+        "vehicle_soh_percent": "" if soh in (None, "") else str(soh),
+        "vehicle_notes": (
+            str(profile.get("notes") or "") if vehicle_configured else ""
+        ),
         "wallbox_url": "" if legacy_simulator else wallbox_url,
         "use_wallbox_simulator": "1" if simulator else "",
         "wallbox_serial": (
@@ -184,6 +196,8 @@ def _monitor_error(
 
 def _validate(
     values: dict[str, str],
+    *,
+    vehicle_configured: bool = False,
 ) -> tuple[list[tuple[int, str]], dict[str, Any]]:
     errors: list[tuple[int, str]] = []
     parsed: dict[str, Any] = {}
@@ -271,8 +285,59 @@ def _validate(
             )
         parsed.update(bands)
 
+    if not vehicle_configured:
+        label = values.get("vehicle_label", "").strip() or "Vehicle 1"
+        notes = values.get("vehicle_notes", "").strip()
+        if len(label) > 80:
+            errors.append(
+                (4, "Vehicle label must be at most 80 characters.")
+            )
+        if len(notes) > 500:
+            errors.append(
+                (4, "Vehicle notes must be at most 500 characters.")
+            )
+        nominal = None
+        nominal_text = values.get("vehicle_nominal_capacity_kwh", "").strip()
+        if not nominal_text:
+            errors.append(
+                (4, "Enter the vehicle's nominal battery capacity.")
+            )
+        else:
+            try:
+                nominal = float(nominal_text)
+                if not math.isfinite(nominal) or nominal <= 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                errors.append(
+                    (4, "Enter a valid positive nominal battery capacity.")
+                )
+                nominal = None
+        soh = None
+        soh_text = values.get("vehicle_soh_percent", "").strip()
+        if soh_text:
+            try:
+                soh = float(soh_text)
+                if not math.isfinite(soh) or not 0 < soh <= 100:
+                    raise ValueError
+            except (TypeError, ValueError):
+                errors.append(
+                    (
+                        4,
+                        "Enter a valid SOH percentage over 0 and up to 100, "
+                        "or leave it blank.",
+                    )
+                )
+                soh = None
+        if nominal is not None:
+            parsed["vehicle"] = {
+                "label": label,
+                "nominal_capacity_kwh": nominal,
+                "soh_percent": soh,
+                "notes": notes,
+            }
+
     if values["control_mode"] not in CONTROL_MODES:
-        errors.append((4, "Choose a control mode."))
+        errors.append((5, "Choose a control mode."))
     parsed["control_mode"] = values["control_mode"]
 
     if values["wallbox_serial"]:
@@ -284,7 +349,12 @@ def _validate(
     return errors, parsed
 
 
-def _save(values: dict[str, str], parsed: dict[str, Any]) -> None:
+def _save(
+    values: dict[str, str],
+    parsed: dict[str, Any],
+    *,
+    vehicle_configured: bool = False,
+) -> None:
     wallbox = values["wallbox_url"].strip()
     legacy_simulator = wallbox.lower() in ("simulator", "simulated")
     simulator = (
@@ -340,6 +410,8 @@ def _save(values: dict[str, str], parsed: dict[str, Any]) -> None:
         config.STARTUP_MODE = "SMART"
         config.LEARNING_MODE = control
     config.save()
+    if not vehicle_configured and "vehicle" in parsed:
+        vehicle_profiles.configure_first_vehicle(**parsed["vehicle"])
 
 
 def register_setup_routes(app) -> None:
@@ -348,23 +420,50 @@ def register_setup_routes(app) -> None:
         done = request.args.get("done") == "1"
         error = None
         initial_step = 1
+        vehicle_configured = vehicle_profiles.first_vehicle_configured()
         values = _current_values()
         if request.method == "POST":
+            vehicle_configured = vehicle_profiles.first_vehicle_configured()
             values = _submitted_values()
-            errors, parsed = _validate(values)
+            errors, parsed = _validate(
+                values, vehicle_configured=vehicle_configured
+            )
             if errors:
                 initial_step = errors[0][0]
                 error = " ".join(message for _step, message in errors)
             else:
                 try:
-                    _save(values, parsed)
+                    _save(
+                        values,
+                        parsed,
+                        vehicle_configured=vehicle_configured,
+                    )
                 except Exception as exc:
                     error = f"Could not save the setup: {exc}"
                 else:
                     return redirect(url_for("setup_page", done="1"))
+        profile = vehicle_profiles.current_profile()
+        soh = profile.get("soh_percent")
+        vehicle_state = {
+            "configured": bool(vehicle_configured),
+            "label": str(profile.get("label") or "Vehicle 1"),
+            "nominal_capacity_kwh": profile.get("nominal_capacity_kwh"),
+            "effective_soc_capacity_kwh": profile.get(
+                "effective_soc_capacity_kwh"
+            ),
+            "soh_percent": soh,
+            "calibration_status": str(
+                profile.get("calibration_status") or ""
+            ),
+            "notes": (
+                str(profile.get("notes") or "") if vehicle_configured else ""
+            ),
+        }
         return render_template(
             "setup.html",
             values=values,
+            vehicle_configured=vehicle_configured,
+            vehicle_state=vehicle_state,
             control_modes=CONTROL_MODES,
             price_presets=PRESETS,
             price_fields=PRICE_FIELDS,
