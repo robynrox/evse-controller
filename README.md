@@ -211,19 +211,23 @@ Python 3.12 and Poetry are only needed for the development/source path.
             name: "Shelly 1 Channel 1" # Custom name for the channel
             abbreviation: "S1C1"       # Short name for display
             in_use: true               # Whether this channel is active
+            power_scale: 1.0           # Calibration multiplier (advanced; default 1.0)
           channel2:
             name: "Shelly 1 Channel 2"
             abbreviation: "S1C2"
             in_use: true
+            power_scale: 1.0
         secondary:                     # Shelly 2 channels, if configured
           channel1:
             name: "Shelly 2 Channel 1"
             abbreviation: "S2C1"
             in_use: true
+            power_scale: 1.0
           channel2:
             name: "Shelly 2 Channel 2"
             abbreviation: "S2C2"
             in_use: true
+            power_scale: 1.0
       grid:
         device: "primary"              # primary = Shelly 1, secondary = Shelly 2
         channel: 1                     # 1 or 2
@@ -477,6 +481,7 @@ At startup the Wallbox driver reads register `0x200` (maximum available current 
 - `secondary_url`: IP address or hostname of Shelly 2 (optional; internal key `secondary`)
 - `grid`, `evse`, `solar`, `heatpump`: each role has a `device` and `channel` assignment. The config page shows these as one dropdown: Shelly 1/2 · Channel 1/2.
 - `solar.available` / `heatpump.available`: whether the property has solar generation or a heat pump. If a component is present but no monitoring channel is assigned, the component forecast treats it as zero rather than failing.
+- `channels.<primary|secondary>.channel<N>.power_scale`: optional per-channel calibration multiplier (default 1.0), shown under **Advanced: Shelly channel power calibration** on the Shelly & monitors config page. It multiplies that channel's reported watts and accumulated energy to correct a wrong-size CT clamp: use 2.0 if the channel reads half the true power, or 0.5 if it reads double.
 
 #### InfluxDB Section
 - `enabled`: Whether to enable InfluxDB logging (true/false)

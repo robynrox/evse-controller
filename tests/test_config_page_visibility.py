@@ -171,6 +171,21 @@ def test_start_stop_hysteresis_is_advanced_and_populated(app):
     assert _field_value(body, "start_stop_hysteresis_a") == "0.2"
 
 
+def test_shelly_channel_power_scaling_is_advanced_and_populated(app):
+    body = _render(app, "iog_agile")
+
+    assert "Advanced: Shelly channel power calibration" in body
+    assert (
+        'name="shelly[channels][primary][channel1][power_scale]"' in body
+    )
+    assert (
+        'name="shelly[channels][primary][channel2][power_scale]"' in body
+    )
+    assert _field_value(body, "primary_channel1_power_scale") == "1.0"
+    assert _field_value(body, "primary_channel2_power_scale") == "1.0"
+    assert "CT clamp" in body
+
+
 def test_soc_floors_are_visible_and_populated(app):
     body = _render(app, "iog_agile")
 

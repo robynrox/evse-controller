@@ -1190,6 +1190,16 @@ def config_page():
                             channel,
                             request.form.get(abbr_key) or "",
                         )
+                    scale_key = (
+                        f'shelly[channels][{device}][{channel_key}]'
+                        '[power_scale]'
+                    )
+                    if scale_key in request.form:
+                        config.set_channel_power_scale(
+                            device,
+                            channel,
+                            request.form.get(scale_key),
+                        )
 
             # Three-tier prices.  The preset supplies the windows; the form
             # normally edits only these six prices.  The old import/export
