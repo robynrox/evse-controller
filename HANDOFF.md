@@ -977,7 +977,11 @@ completed fixes.
   histogram (`load_samples`), not just the median. The sparse histograms are
   passed through the input builder unchanged: every non-empty bin becomes one
   time-weighted sample at its bin centre, with no grouping cap, so the
-  observed shape and tails reach the planner.
+  observed shape and tails reach the planner. An experimental extreme-tail
+  hedge (two synthetic 0.1% peak-import/lower-tail samples) was rejected and
+  its branch deleted; rationale, replay results and caveats are retained in
+  [`reports/dp/TAIL_HEDGE.md`](reports/dp/TAIL_HEDGE.md). The live planner
+  uses follow-first discharge in aggressive mode instead.
 - The DP now adds follow arcs when the heuristic's follow gates are present:
   `follow_house_conservative`, `follow_house_aggressive`, `follow_solar` and
   two bidirectional variants. A bidirectional arc charges on negative load

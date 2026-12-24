@@ -1847,11 +1847,20 @@ the optimal action for every half-hour slot and every SoC state:
   available without assuming the event is certain; the policy page shows the
   assumed weight. It is only added in daylight when solar is configured, and
   never in forced or supplier-session slots.
+- **Abandoned extreme-tail hedge:** an experiment added two 0.1% synthetic
+  peak-import and lower-tail samples to distinguish fixed from follow arcs at
+  load extremes. It was not merged: the 22-day replay gave −7.87p net
+  (3 better / 5 worse) and tail-weight sensitivity was noisy. Follow-first
+  discharge then removed intermediate fixed arcs from live control, removing
+  the original motivation. Details are retained in
+  [`reports/dp/TAIL_HEDGE.md`](reports/dp/TAIL_HEDGE.md).
 - **Follow modes:** where the heuristic's economic gate is available, the map
   can choose *follow house conservative*, *follow house aggressive*, *follow
   bidirectional conservative/aggressive* or *follow solar*. Fixed
-  charge/discharge arcs remain available, so the planner can still prefer an
-  exact current. A feasible bidirectional arc replaces the corresponding
+  charge arcs remain available; fixed discharge arcs remain available at
+  maximum current and in non-aggressive modes, while aggressive follow-first
+  mode removes intermediate fixed discharge currents so floor-follow does not
+  compete with near-tied fixed currents. A feasible bidirectional arc replaces the corresponding
   one-direction follows; the one-direction arcs return only when the
   bidirectional arc cannot reach that SoC's floor or cap. The selected slot
   shows the conservative and aggressive house-import gates and floors.
