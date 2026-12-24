@@ -631,6 +631,7 @@ def test_page_renders_empty_state(tmp_path):
     assert "Battery telemetry" in body
     assert "No SoC-step data yet" in body
     assert "No settled charge power segments yet" in body
+    assert "needs a charge session spanning at least 3 SoC points" in body
 
 
 def _transition_dict(
@@ -755,6 +756,7 @@ def test_page_renders_the_tables(tmp_path):
     assert "10 min" in body
     assert "Estimated capacity (charge)" in body
     assert "Profile capacity" in body
+    assert "needs a charge session spanning at least 3 SoC points" in body
 
 
 def test_page_filters_telemetry_to_the_active_vehicle_profile(
