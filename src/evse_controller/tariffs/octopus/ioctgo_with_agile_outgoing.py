@@ -12494,9 +12494,20 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 or bool(self._planned_slot_actions)
             )
         run = self._selected_dp_run()
-        return (
-            self._dp_run_usable(run, current_slot, now)
-            or bool(self._last_dp_blocked)
+        if self._dp_run_usable(run, current_slot, now):
+            return True
+        # A fallback heuristic only counts as a usable plan once it has
+        # actually produced a plan for the current slot.  The blocked flag is
+        # set by the first failed DP attempt after restart, which can happen
+        # while SoC is still unknown and no heuristic plan exists yet;
+        # treating that as ready releases a restored idle OCPP handoff and
+        # re-arms it when the DP plan arrives.
+        return bool(
+            self._last_dp_blocked
+            and (
+                self._last_plan_slot == current_slot
+                or bool(self._planned_slot_actions)
+            )
         )
 
     @staticmethod

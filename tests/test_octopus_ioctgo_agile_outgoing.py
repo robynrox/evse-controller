@@ -9156,6 +9156,17 @@ class TestIdleOcppWindow:
         agile_tariff._last_dp_blocked = False
         assert agile_tariff.idle_ocpp_plan_ready(now) is False
 
+        # A restart's first blocked DP attempt with unknown SoC sets the
+        # blocked flag before any heuristic plan exists; it must stay pending.
+        agile_tariff._last_dp_blocked = True
+        agile_tariff._last_plan_slot = -1
+        agile_tariff._planned_slot_actions = {}
+        assert agile_tariff.idle_ocpp_plan_ready(now) is False
+        agile_tariff._planned_slot_actions = {24: "charge"}
+        assert agile_tariff.idle_ocpp_plan_ready(now) is True
+        agile_tariff._last_dp_blocked = False
+        agile_tariff._planned_slot_actions = {}
+
         agile_tariff._last_component_shadow_run = self._dp_run(
             agile_tariff, 24, idle_slots={24}
         )
