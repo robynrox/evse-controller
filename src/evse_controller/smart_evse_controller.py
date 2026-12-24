@@ -92,6 +92,7 @@ _idle_ocpp_key: Optional[datetime] = None
 _idle_ocpp_rng = random.Random()
 _idle_ocpp_retry_after: Optional[datetime] = None
 _idle_ocpp_dismissed_key: Optional[datetime] = None
+_idle_ocpp_waiting_plan = False
 _session_ocpp_windows: dict[str, OcppSwitchWindow] = {}
 
 #: Deadline for the post-OCPP unplug settle.  While set and in the future,
@@ -958,17 +959,35 @@ def _dismiss_idle_ocpp() -> None:
 def _check_idle_ocpp(now: Optional[datetime] = None) -> None:
     """Arm or release OCPP for the current planned-idle run."""
     global _idle_ocpp_window, _idle_ocpp_key, _idle_ocpp_retry_after
-    global _idle_ocpp_dismissed_key
+    global _idle_ocpp_dismissed_key, _idle_ocpp_waiting_plan
 
     now = now or datetime.now()
     tariff = tariffManager.get_tariff()
     window = tariff.idle_ocpp_window(now) if tariff is not None else None
     if window is None:
+        plan_ready = getattr(tariff, "idle_ocpp_plan_ready", None)
+        plan_pending = (
+            active_override is not None
+            and active_override.source == "idle_ocpp"
+            and callable(plan_ready)
+            and not plan_ready(now)
+            and active_override.is_active(now)
+        )
+        if plan_pending:
+            if not _idle_ocpp_waiting_plan:
+                info(
+                    "CONTROL Idle OCPP window pending: waiting for a usable "
+                    "tariff plan after restart"
+                )
+                _idle_ocpp_waiting_plan = True
+            return
+        _idle_ocpp_waiting_plan = False
         _idle_ocpp_window = None
         _idle_ocpp_key = None
         _idle_ocpp_retry_after = None
         _release_idle_ocpp("idle slot window ended")
         return
+    _idle_ocpp_waiting_plan = False
     if _idle_ocpp_retry_after is not None and now < _idle_ocpp_retry_after:
         return
 

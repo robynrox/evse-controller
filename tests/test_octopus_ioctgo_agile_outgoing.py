@@ -9075,6 +9075,29 @@ class TestIdleOcppWindow:
             base.replace(minute=5, second=1)
         ) is not None
 
+    def test_idle_ocpp_plan_ready_follows_the_selected_plan(
+        self, agile_tariff
+    ):
+        now = agile_tariff.get_current_datetime().replace(
+            hour=12, minute=5, second=0, microsecond=0
+        )
+        agile_tariff._learning_mode = "control_comp"
+        agile_tariff._last_component_shadow_run = None
+        agile_tariff._last_dp_blocked = False
+        assert agile_tariff.idle_ocpp_plan_ready(now) is False
+
+        agile_tariff._last_component_shadow_run = self._dp_run(
+            agile_tariff, 24, idle_slots={24}
+        )
+        assert agile_tariff.idle_ocpp_plan_ready(now) is True
+
+        agile_tariff._learning_mode = "preview"
+        agile_tariff._planned_slot_actions = {}
+        agile_tariff._last_plan_slot = -1
+        assert agile_tariff.idle_ocpp_plan_ready(now) is False
+        agile_tariff._last_plan_slot = 24
+        assert agile_tariff.idle_ocpp_plan_ready(now) is True
+
     def test_idle_source_follows_the_control_selection(self, agile_tariff):
         agile_tariff._learning_mode = "preview"
         assert agile_tariff.idle_ocpp_source() == "heuristic"

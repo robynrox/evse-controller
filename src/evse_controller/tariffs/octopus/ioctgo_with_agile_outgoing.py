@@ -12275,6 +12275,23 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             return None
         return self._export_plan_idle_window(now)
 
+    def idle_ocpp_plan_ready(
+        self, now: datetime | None = None
+    ) -> bool:
+        """Whether the tariff has a usable plan for the current slot."""
+        now = now or self.get_current_datetime()
+        current_slot = now.hour * 2 + (1 if now.minute >= 30 else 0)
+        if not self._dp_control_enabled:
+            return (
+                self._last_plan_slot == current_slot
+                or bool(self._planned_slot_actions)
+            )
+        run = self._selected_dp_run()
+        return (
+            self._dp_run_usable(run, current_slot, now)
+            or bool(self._last_dp_blocked)
+        )
+
     @staticmethod
     def _idle_run_window(
         now: datetime,
