@@ -1574,10 +1574,18 @@ def change_vehicle():
         except (TypeError, ValueError):
             raise ValueError("Enter a numeric nominal battery capacity") from None
         notes = request.form.get('vehicle[notes]') or ''
+        raw_soh = request.form.get('vehicle[soh_percent]')
+        soh = None
+        if raw_soh is not None and str(raw_soh).strip() != '':
+            try:
+                soh = float(raw_soh)
+            except (TypeError, ValueError):
+                raise ValueError("Enter a numeric SOH percentage") from None
         pending = vehicle_profiles.request_change(
             label=label,
             nominal_capacity_kwh=nominal,
             notes=notes,
+            soh_percent=soh,
         )
         if _vehicle_is_disconnected():
             profile = complete_pending_vehicle_change()
@@ -1602,6 +1610,44 @@ def change_vehicle():
     except Exception as exc:
         logging.error(f"Error changing vehicle: {exc}")
         flash(f"Error changing vehicle: {exc}", 'error')
+    return redirect(url_for('config_page'))
+
+
+@app.route('/config/vehicle/calibrate', methods=['POST'])
+def calibrate_vehicle():
+    """Update the active vehicle's capacity prior from a LeafSpy SOH reading."""
+    try:
+        raw_soh = request.form.get('vehicle[soh_percent]')
+        try:
+            soh = float(raw_soh)
+        except (TypeError, ValueError):
+            raise ValueError("Enter a numeric SOH percentage") from None
+        profile = vehicle_profiles.update_current_capacity(
+            soh_percent=soh
+        )
+        tariff = tariffManager.get_tariff()
+        apply_calibration = (
+            getattr(tariff, "apply_vehicle_calibration", None)
+            if tariff is not None
+            else None
+        )
+        if callable(apply_calibration):
+            try:
+                apply_calibration(profile)
+            except Exception as exc:
+                logging.warning(
+                    "Could not apply vehicle calibration to the live tariff: %s",
+                    exc,
+                )
+        flash(
+            f"Vehicle capacity updated for {profile.get('label')}: "
+            f"SOH {soh:.2f}%, effective dashboard capacity "
+            f"{profile['effective_soc_capacity_kwh']:.3f} kWh.",
+            'success',
+        )
+    except Exception as exc:
+        logging.error(f"Error calibrating vehicle capacity: {exc}")
+        flash(f"Error calibrating vehicle capacity: {exc}", 'error')
     return redirect(url_for('config_page'))
 
 

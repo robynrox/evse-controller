@@ -1812,6 +1812,7 @@
     {% set vp_nominal = vp.get('nominal_capacity_kwh', 59) %}
     {% set vp_normalized = vp.get('normalized_capacity_kwh', 59) %}
     {% set vp_effective = vp.get('effective_soc_capacity_kwh', 48.292) %}
+    {% set vp_soh = vp.get('soh_percent') %}
     {% set vp_status = vp.get('calibration_status', 'measured') %}
     {% set pending = vehicle_pending_change if vehicle_pending_change is defined else none %}
     {% set history = vehicle_history if vehicle_history is defined else [] %}
@@ -1830,7 +1831,24 @@
             effective dashboard-SoC capacity:
             {{ '%.3f'|format(vp_effective|float) }} kWh ·
             calibration: {{ vp_status }}
+            {% if vp_soh %} · SOH {{ '%.2f'|format(vp_soh|float) }}%{% endif %}
         </div>
+        <form method="POST" action="/config/vehicle/calibrate">
+            <div class="form-group">
+                <label for="vehicle_calibration_soh">LeafSpy SOH (%):</label>
+                <input type="number" id="vehicle_calibration_soh"
+                       name="vehicle[soh_percent]" required
+                       min="0.1" max="100" step="0.01"
+                       value="{{ '%.2f'|format(vp_soh|float) if vp_soh else '' }}">
+                <small>
+                    Recalculates the active vehicle's effective dashboard
+                    capacity as normalised usable capacity × 0.8846 × SOH.
+                    The stored-energy ledger is preserved; the SoC estimate
+                    and retained DP plan are re-anchored.
+                </small>
+            </div>
+            <button type="submit">Update capacity from SOH</button>
+        </form>
         {% if pending %}
         <div class="notification">
             <strong>Pending vehicle change:</strong>
@@ -1866,9 +1884,22 @@
                     Enter the marketed pack size. Leaf/e-NV200 40 kWh maps to
                     the 39 kWh reference class and 62/60 kWh maps to 59 kWh;
                     30 kWh stays 30 kWh. Other sizes are accepted and scaled
-                    directly. The provisional effective dashboard capacity is
-                    75% of the normalised size: 30 → 22.5, 39/40 → 29.25,
-                    59/62 → 44.25 kWh.
+                    directly. Without SOH the provisional effective dashboard
+                    capacity is 80% of the normalised size: 30 → 24.0,
+                    39/40 → 31.2, 59/62 → 47.2 kWh. With LeafSpy SOH it is
+                    normalised × 0.8846 × SOH (for example 59 kWh at 90.56%
+                    SOH → 47.26 kWh).
+                </small>
+            </div>
+            <div class="form-group">
+                <label for="vehicle_change_soh">LeafSpy SOH (%) (optional):</label>
+                <input type="number" id="vehicle_change_soh"
+                       name="vehicle[soh_percent]"
+                       min="0.1" max="100" step="0.01"
+                       placeholder="e.g. 90.56">
+                <small>
+                    Optional. Used to seed the effective dashboard capacity
+                    from the measured SOH relationship.
                 </small>
             </div>
             <div class="form-group">

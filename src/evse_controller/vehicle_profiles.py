@@ -8,9 +8,11 @@ profiles and starts a new one.
 
 Nominal Leaf/e-NV200 capacities are normalised to the reference pack classes
 30, 39 and 59 kWh (40 -> 39, 62/60 -> 59).  A new profile starts from a
-conservative provisional effective dashboard capacity equal to 75% of that
-normalised nominal size until live telemetry measures the real value.  Other
-entered capacities are accepted and scaled directly.
+provisional effective dashboard capacity equal to 80% of that normalised
+nominal size until live telemetry measures the real value.  When LeafSpy SOH
+is supplied, the prior is scaled by the measured legacy relationship
+(``effective = normalised * 0.8846 * SOH``) instead.  Other entered capacities
+are accepted and scaled directly.
 """
 
 from __future__ import annotations
@@ -28,8 +30,11 @@ from evse_controller.utils.logging_config import warning
 
 
 STORE_VERSION = 1
-#: Conservative starting effective capacity for a new vehicle: 75% of nominal.
-PROVISIONAL_EFFECTIVE_FRACTION = 0.75
+#: Starting effective capacity for a new vehicle: 80% of normalised nominal.
+PROVISIONAL_EFFECTIVE_FRACTION = 0.80
+#: Effective dashboard capacity per unit of normalised usable capacity at
+#: 100% SOH, calibrated from the measured legacy Leaf: 48.292 / (59 * 0.9253).
+SOH_EFFECTIVE_CAPACITY_FRACTION = 0.8846
 #: Nominal Leaf/e-NV200 aliases mapped to their reference usable pack class.
 NOMINAL_CAPACITY_ALIASES = {
     30.0: 30.0,
@@ -51,9 +56,26 @@ def normalize_nominal_capacity(value: float) -> float:
 
 
 def provisional_effective_capacity(value: float) -> float:
-    """Conservative initial effective dashboard capacity for a new vehicle."""
+    """Initial effective dashboard capacity for a new vehicle without SOH."""
     return round(
         normalize_nominal_capacity(value) * PROVISIONAL_EFFECTIVE_FRACTION,
+        3,
+    )
+
+
+def _validated_soh(soh_percent) -> float:
+    soh = float(soh_percent)
+    if not math.isfinite(soh) or soh <= 0.0 or soh > 100.0:
+        raise ValueError("SOH percentage must be greater than 0 and at most 100")
+    return soh
+
+
+def soh_effective_capacity(value: float, soh_percent) -> float:
+    """Effective dashboard capacity seeded from normalised size and SOH."""
+    normalized = normalize_nominal_capacity(value)
+    soh = _validated_soh(soh_percent)
+    return round(
+        normalized * SOH_EFFECTIVE_CAPACITY_FRACTION * soh / 100.0,
         3,
     )
 
@@ -151,6 +173,7 @@ class VehicleProfileStore:
         label: str,
         nominal_capacity_kwh: float,
         notes: str = "",
+        soh_percent: Optional[float] = None,
         requested_at: Optional[datetime] = None,
     ) -> dict:
         """Record a guarded change request to apply on reconnect."""
@@ -161,7 +184,14 @@ class VehicleProfileStore:
         if not math.isfinite(nominal) or nominal <= 0:
             raise ValueError("Nominal battery capacity must be positive")
         normalized = normalize_nominal_capacity(nominal)
-        effective = provisional_effective_capacity(nominal)
+        soh = None
+        if soh_percent is not None and str(soh_percent).strip() != "":
+            soh = _validated_soh(soh_percent)
+        effective = (
+            soh_effective_capacity(nominal, soh)
+            if soh is not None
+            else provisional_effective_capacity(nominal)
+        )
         requested_at = requested_at or datetime.now()
         with self._lock:
             data = self._read()
@@ -182,6 +212,7 @@ class VehicleProfileStore:
                 "nominal_capacity_kwh": nominal,
                 "normalized_capacity_kwh": normalized,
                 "effective_soc_capacity_kwh": effective,
+                "soh_percent": soh,
                 "calibration_status": "provisional",
                 "notes": str(notes or "").strip(),
                 "requested_at": requested_at.isoformat(),
@@ -201,6 +232,42 @@ class VehicleProfileStore:
             data["pending_change"] = None
             self._write(data)
             return True
+
+    def update_current_capacity(
+        self,
+        *,
+        soh_percent: float,
+        updated_at: Optional[datetime] = None,
+    ) -> dict:
+        """Recalculate the active profile's effective capacity from SOH."""
+        soh = _validated_soh(soh_percent)
+        with self._lock:
+            data = self._read()
+            if data.get("pending_change"):
+                raise ValueError(
+                    "Cancel the pending vehicle change before recalibrating "
+                    "the current vehicle"
+                )
+            profile = self._current_in_data(data)
+            nominal = float(
+                profile.get("nominal_capacity_kwh")
+                or profile.get("normalized_capacity_kwh")
+                or 59.0
+            )
+            normalized = normalize_nominal_capacity(nominal)
+            effective = soh_effective_capacity(nominal, soh)
+            profile["nominal_capacity_kwh"] = nominal
+            profile["normalized_capacity_kwh"] = normalized
+            profile["soh_percent"] = soh
+            profile["effective_soc_capacity_kwh"] = effective
+            profile["efficiency_model"] = _efficiency_model_payload(
+                profile, effective
+            )
+            profile["capacity_updated_at"] = (
+                updated_at or datetime.now()
+            ).isoformat()
+            self._write(data)
+            return dict(profile)
 
     def complete_pending_change(
         self,
@@ -231,6 +298,7 @@ class VehicleProfileStore:
                 "effective_soc_capacity_kwh": float(
                     pending["effective_soc_capacity_kwh"]
                 ),
+                "soh_percent": pending.get("soh_percent"),
                 "calibration_status": pending.get(
                     "calibration_status", "provisional"
                 ),

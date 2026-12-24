@@ -6,10 +6,12 @@ import pytest
 
 from evse_controller.vehicle_profiles import (
     PROVISIONAL_EFFECTIVE_FRACTION,
+    SOH_EFFECTIVE_CAPACITY_FRACTION,
     VehicleProfileStore,
     model_for_profile,
     normalize_nominal_capacity,
     provisional_effective_capacity,
+    soh_effective_capacity,
 )
 
 
@@ -33,19 +35,49 @@ def test_nominal_capacity_mapping_and_custom_sizes(entered, expected):
 @pytest.mark.parametrize(
     "entered, effective",
     [
-        (30.0, 22.5),
-        (39.0, 29.25),
-        (40.0, 29.25),
-        (59.0, 44.25),
-        (62.0, 44.25),
-        (50.0, 37.5),
+        (30.0, 24.0),
+        (39.0, 31.2),
+        (40.0, 31.2),
+        (59.0, 47.2),
+        (62.0, 47.2),
+        (50.0, 40.0),
     ],
 )
-def test_provisional_effective_capacity_is_75_percent_of_reference(
+def test_provisional_effective_capacity_is_80_percent_of_reference(
     entered, effective
 ):
-    assert PROVISIONAL_EFFECTIVE_FRACTION == pytest.approx(0.75)
+    assert PROVISIONAL_EFFECTIVE_FRACTION == pytest.approx(0.80)
     assert provisional_effective_capacity(entered) == pytest.approx(effective)
+
+
+@pytest.mark.parametrize(
+    "entered, soh, effective",
+    [
+        (30.0, 90.56, 24.032),
+        (39.0, 90.56, 31.242),
+        (62.0, 90.56, 47.264),
+        (62.0, 92.53, 48.292),
+    ],
+)
+def test_soh_effective_capacity_scales_the_normalised_class(
+    entered, soh, effective
+):
+    assert SOH_EFFECTIVE_CAPACITY_FRACTION == pytest.approx(0.8846)
+    assert soh_effective_capacity(entered, soh) == pytest.approx(
+        effective, abs=0.002
+    )
+
+
+def test_invalid_soh_is_rejected(tmp_path):
+    store = VehicleProfileStore(tmp_path / "vehicles.json")
+    with pytest.raises(ValueError, match="SOH"):
+        store.request_change(
+            label="Bad SOH", nominal_capacity_kwh=62, soh_percent=101
+        )
+    with pytest.raises(ValueError, match="SOH"):
+        store.request_change(
+            label="Bad SOH", nominal_capacity_kwh=62, soh_percent=0
+        )
 
 
 def test_legacy_profile_is_created_with_existing_measurement(tmp_path):
@@ -72,13 +104,17 @@ def test_change_request_is_guarded_and_persisted(tmp_path):
         label="Replacement Leaf",
         nominal_capacity_kwh=62,
         notes="same physical pack size",
+        soh_percent=90.56,
         requested_at=requested,
     )
 
     assert pending["label"] == "Replacement Leaf"
     assert pending["nominal_capacity_kwh"] == pytest.approx(62.0)
     assert pending["normalized_capacity_kwh"] == pytest.approx(59.0)
-    assert pending["effective_soc_capacity_kwh"] == pytest.approx(44.25)
+    assert pending["soh_percent"] == pytest.approx(90.56)
+    assert pending["effective_soc_capacity_kwh"] == pytest.approx(
+        47.264, abs=0.002
+    )
     assert pending["calibration_status"] == "provisional"
     assert store.current_profile()["id"] == "legacy"
     assert VehicleProfileStore(path).pending_change()["id"] == pending["id"]
@@ -114,11 +150,12 @@ def test_completing_change_archives_old_profile_and_ledger(tmp_path):
     assert profile["id"] != "legacy"
     assert profile["nominal_capacity_kwh"] == pytest.approx(40.0)
     assert profile["normalized_capacity_kwh"] == pytest.approx(39.0)
-    assert profile["effective_soc_capacity_kwh"] == pytest.approx(29.25)
+    assert profile["effective_soc_capacity_kwh"] == pytest.approx(31.2)
+    assert profile["soh_percent"] is None
     assert profile["calibration_status"] == "provisional"
     assert profile["started_at"] == "2026-12-23T11:00:00"
     assert profile["notes"] == "downsize"
-    assert model_for_profile(profile).capacity_kwh == pytest.approx(29.25)
+    assert model_for_profile(profile).capacity_kwh == pytest.approx(31.2)
 
     profiles = store.profiles()
     assert [item["id"] for item in profiles] == ["legacy", profile["id"]]
@@ -137,6 +174,40 @@ def test_cancel_pending_change_leaves_current_vehicle(tmp_path):
     assert store.pending_change() is None
     assert store.current_profile()["id"] == "legacy"
     assert store.cancel_pending_change() is False
+
+
+def test_update_current_capacity_from_soh_preserves_ledger(tmp_path):
+    store = VehicleProfileStore(tmp_path / "vehicles.json")
+    store.request_change(
+        label="Replacement Leaf",
+        nominal_capacity_kwh=62,
+        notes="at delivery",
+        soh_percent=None,
+        requested_at=datetime(2026, 12, 23, 10, 0),
+    )
+    profile = store.complete_pending_change(
+        applied_at=datetime(2026, 12, 23, 11, 0),
+        archived_ledger={"ledger": {"dc_kwh": 1.0}},
+    )
+    assert profile["effective_soc_capacity_kwh"] == pytest.approx(47.2)
+
+    updated = store.update_current_capacity(
+        soh_percent=90.56,
+        updated_at=datetime(2026, 12, 24, 12, 0),
+    )
+
+    assert updated["soh_percent"] == pytest.approx(90.56)
+    assert updated["effective_soc_capacity_kwh"] == pytest.approx(
+        47.264, abs=0.002
+    )
+    assert updated["capacity_updated_at"] == "2026-12-24T12:00:00"
+    assert model_for_profile(updated).capacity_kwh == pytest.approx(
+        47.264, abs=0.002
+    )
+    assert updated.get("archived_ledger") is None
+    assert store.profiles()[0]["archived_ledger"] == {
+        "ledger": {"dc_kwh": 1.0}
+    }
 
 
 def test_unreadable_profile_file_falls_back_to_legacy(tmp_path):

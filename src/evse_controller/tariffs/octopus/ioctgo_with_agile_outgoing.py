@@ -1034,6 +1034,27 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             f"effective {self.SOC_CAPACITY_KWH:.3f} kWh"
         )
 
+    def apply_vehicle_calibration(self, profile: Mapping[str, Any]) -> None:
+        """Apply a capacity recalibration without resetting the ledger."""
+        self.VEHICLE_PROFILE = dict(profile)
+        self.VEHICLE_ID = str(profile.get("id") or "legacy")
+        self.BATTERY_CAPACITY_KWH = float(
+            profile.get("normalized_capacity_kwh")
+            or config.IOCTGO_BATTERY_CAPACITY_KWH
+        )
+        self.SOC_CAPACITY_KWH = float(
+            profile.get("effective_soc_capacity_kwh")
+            or DASHBOARD_SOC_CAPACITY_KWH
+        )
+        self.EFFICIENCY_MODEL = model_for_profile(self.VEHICLE_PROFILE)
+        self._clear_vehicle_runtime_state()
+        self.save_state()
+        info(
+            "IOCTGO_AGILEOUT: Applied vehicle calibration "
+            f"{self.VEHICLE_ID} ({profile.get('label', 'Vehicle')}), "
+            f"effective {self.SOC_CAPACITY_KWH:.3f} kWh"
+        )
+
     def note_vehicle_departed(self) -> None:
         """Forget the pack estimate when the car leaves the charger.
 

@@ -332,9 +332,11 @@ def test_vehicle_capacity_setting_is_replaced_by_vehicle_profile(app):
     assert 'id="vehicle-profile"' in body
     assert 'name="vehicle[label]"' in body
     assert 'name="vehicle[nominal_capacity_kwh]"' in body
+    assert 'name="vehicle[soh_percent]"' in body
     assert 'name="confirm_vehicle_change"' in body
     assert "/config/vehicle/change" in body
-    assert "75% of the normalised size" in body
+    assert "/config/vehicle/calibrate" in body
+    assert "80% of the normalised size" in body
 
 
 def test_vehicle_profile_section_joins_category_navigation(app):

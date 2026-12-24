@@ -599,12 +599,16 @@ completed fixes.
   `state/vehicles.json` timeline. Existing history belongs to the `legacy`
   profile (`Vehicle 1`, nominal 59 kWh, measured 48.292 kWh effective). The
   configuration page has the only change control: a confirmed form with a
-  typed safety guard, labelled notes and nominal pack size. Leaf/e-NV200
-  nominal sizes map 30 -> 30, 39/40 -> 39 and 59/60/62 -> 59; other sizes are
-  accepted directly. New profiles start provisional at 75% of normalized
-  nominal (30 -> 22.5, 39/40 -> 29.25, 59/62 -> 44.25 kWh) and copy the
-  previous efficiency points with the new capacity for later recalibration.
-  The old `tariffs.ioctgo.battery_capacity_kwh` field was removed from the
+  typed safety guard, labelled notes, nominal pack size and optional LeafSpy
+  SOH percentage. Leaf/e-NV200 nominal sizes map 30 -> 30, 39/40 -> 39 and
+  59/60/62 -> 59; other sizes are accepted directly. New profiles start at
+  80% of normalized nominal (30 -> 24.0, 39/40 -> 31.2, 59/62 -> 47.2 kWh)
+  without SOH, or at normalized x 0.8846 x SOH when SOH is supplied (for
+  example 59 kWh at 90.56% -> 47.26 kWh), and copy the previous efficiency
+  points with the new capacity for later recalibration. The card can also
+  update the active profile's capacity from a new SOH reading while
+  preserving the stored-energy ledger. The old
+  `tariffs.ioctgo.battery_capacity_kwh` field was removed from the
   web config; its value feeds the legacy profile. If connected, the change is
   persisted as pending and completed when the new car's reconnect is
   confirmed; if disconnected it applies immediately. Completion archives the

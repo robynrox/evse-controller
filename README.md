@@ -639,28 +639,31 @@ The controller starts with one legacy profile covering existing history and
 the measured Leaf calibration (48.292 kWh effective dashboard capacity for
 the 59 kWh reference pack). On the configuration page, under **Vehicle
 profile**, an explicit guarded **Change vehicle** form asks for a label,
-nominal pack size and optional notes, and requires confirmation of the reset.
-A vehicle change archives the old profile and its stored-energy ledger,
-cancels any active one-off EV readiness target, resets the SoC estimate,
-stored-energy ledger, retained DP plan and policy caches, and saves a fresh
-provisional profile. Site data — load profile, solar/heat-pump forecasts,
-weather, tariffs, supplier sessions, recurring readiness schedules, daily
-reports and planner history — is kept.
+nominal pack size, optional LeafSpy SOH percentage and optional notes, and
+requires confirmation of the reset. The card also lets the active profile's
+capacity be recalibrated from a new LeafSpy SOH reading without resetting the
+stored-energy ledger. A vehicle change archives the old profile and its
+stored-energy ledger, cancels any active one-off EV readiness target, resets
+the SoC estimate, stored-energy ledger, retained DP plan and policy caches,
+and saves a fresh provisional profile. Site data — load profile,
+solar/heat-pump forecasts, weather, tariffs, supplier sessions, recurring
+readiness schedules, daily reports and planner history — is kept.
 
 Capacity normalisation maps the Leaf/e-NV200 marketing sizes to the reference
 classes used for scaling: 30 kWh stays 30, 39/40 kWh maps to 39, and 59/60/62
 kWh maps to 59. Other entered sizes are accepted and scaled directly. A new
-vehicle starts with a conservative provisional effective dashboard capacity
-of **75% of the normalised nominal size** (for example 30 → 22.5 kWh,
-39/40 → 29.25 kWh, 59/62 → 44.25 kWh) until live telemetry refines it. The
-legacy profile retains the measured 48.292 kWh calibration.
+vehicle starts with an effective dashboard capacity of **80% of the
+normalised nominal size** (for example 30 → 24.0 kWh, 39/40 → 31.2 kWh,
+59/62 → 47.2 kWh) when SOH is not supplied. With LeafSpy SOH it is
+`normalised × 0.8846 × SOH` (for example 59 kWh at 90.56% SOH → 47.26 kWh).
+The legacy profile retains the measured 48.292 kWh calibration.
 
 If the EV is connected when the form is submitted, the change is **armed**
 and persisted; it completes when the old car is unplugged and the new car's
 reconnect is confirmed. If the EV is already disconnected it applies
 immediately. A pending change can be cancelled from the same section.
-Per-vehicle report filtering is a later addition; the stored profile timeline
-records start/end timestamps and archived ledger snapshots for that work.
+The stored profile timeline records start/end timestamps and archived ledger
+snapshots for per-vehicle reporting and calibration.
 
 #### Smart Octopus Go Tariff Section
 The `tariffs.ioctgo` section contains parameters shared by the Intelligent and standard Octopus Go controllers. They can be edited directly in `config.yaml` or from the web interface.

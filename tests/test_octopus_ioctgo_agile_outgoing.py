@@ -9318,8 +9318,8 @@ def test_tariff_uses_current_vehicle_profile_capacity():
 
     assert tariff.VEHICLE_ID == profile["id"]
     assert tariff.BATTERY_CAPACITY_KWH == pytest.approx(39.0)
-    assert tariff.SOC_CAPACITY_KWH == pytest.approx(29.25)
-    assert tariff.EFFICIENCY_MODEL.capacity_kwh == pytest.approx(29.25)
+    assert tariff.SOC_CAPACITY_KWH == pytest.approx(31.2)
+    assert tariff.EFFICIENCY_MODEL.capacity_kwh == pytest.approx(31.2)
 
 
 def test_apply_vehicle_profile_resets_ledger_and_dp_state(agile_tariff):
@@ -9355,8 +9355,8 @@ def test_apply_vehicle_profile_resets_ledger_and_dp_state(agile_tariff):
     agile_tariff.apply_vehicle_profile(profile)
 
     assert agile_tariff.BATTERY_CAPACITY_KWH == pytest.approx(59.0)
-    assert agile_tariff.SOC_CAPACITY_KWH == pytest.approx(44.25)
-    assert agile_tariff.EFFICIENCY_MODEL.capacity_kwh == pytest.approx(44.25)
+    assert agile_tariff.SOC_CAPACITY_KWH == pytest.approx(47.2)
+    assert agile_tariff.EFFICIENCY_MODEL.capacity_kwh == pytest.approx(47.2)
     assert agile_tariff._bank_dc_kwh == 0.0
     assert agile_tariff._bank_cost_gbp == 0.0
     assert agile_tariff._bank_seeded is False
@@ -9369,3 +9369,39 @@ def test_apply_vehicle_profile_resets_ledger_and_dp_state(agile_tariff):
     assert agile_tariff._live_policy_cells is None
     assert agile_tariff._shadow_force_replan is True
     assert vehicle_profiles.profiles()[0]["archived_ledger"] == snapshot
+
+
+def test_apply_vehicle_calibration_preserves_ledger(agile_tariff):
+    from evse_controller.vehicle_profiles import vehicle_profiles
+
+    agile_tariff._bank_dc_kwh = 12.0
+    agile_tariff._bank_cost_gbp = 1.5
+    agile_tariff._bank_seeded = True
+    agile_tariff._last_shadow_run = {"run": 1}
+    agile_tariff._shadow_force_replan = False
+
+    vehicle_profiles.request_change(
+        label="Replacement Leaf",
+        nominal_capacity_kwh=62,
+        soh_percent=90.56,
+    )
+    profile = vehicle_profiles.complete_pending_change()
+    agile_tariff.apply_vehicle_profile(profile)
+    agile_tariff._bank_dc_kwh = 12.0
+    agile_tariff._bank_cost_gbp = 1.5
+    agile_tariff._bank_seeded = True
+
+    updated = vehicle_profiles.update_current_capacity(soh_percent=92.0)
+    agile_tariff.apply_vehicle_calibration(updated)
+
+    expected = 59.0 * 0.8846 * 0.92
+    assert agile_tariff.SOC_CAPACITY_KWH == pytest.approx(
+        expected, abs=0.002
+    )
+    assert agile_tariff.EFFICIENCY_MODEL.capacity_kwh == pytest.approx(
+        expected, abs=0.002
+    )
+    assert agile_tariff._bank_dc_kwh == pytest.approx(12.0)
+    assert agile_tariff._bank_cost_gbp == pytest.approx(1.5)
+    assert agile_tariff._bank_seeded is True
+    assert agile_tariff._shadow_force_replan is True
