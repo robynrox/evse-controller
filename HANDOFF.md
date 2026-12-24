@@ -645,9 +645,14 @@ completed fixes.
   same-direction transitions so paired BMS reporting jumps cancel.
 - The continuous SoC estimator (`planner/soc_estimator.py`) integrates the
   measured Wallbox AC power through the efficiency model and anchors to the
-  coarse Wallbox report with a capped Kalman correction. It is persisted in
-  the tariff state for diagnostics but deliberately not restored across a
-  restart; the first valid report seeds it. An unplug clears it, a confirmed
+  coarse Wallbox report with a capped Kalman correction. It and the last
+  reported SoC are saved in the tariff state at shutdown and restored across
+  a quick restart (within 60 seconds, same vehicle/capacity); stale restarts
+  or a vehicle/capacity change discard them, and the first valid report seeds
+  the filter. During the restart gap before the BMS reports a valid SoC, the
+  restored estimate stands in for the unknown reported value so the
+  heuristic/DP do not fall into the unknown-SoC charge branch and the
+  restored idle OCPP handoff stays stable. An unplug clears it, a confirmed
   reconnect anchors to the freshest raw/valid report, and a 10 pp or larger
   report jump while connected re-anchors it without forcing a DP re-solve;
   the policy lookup uses the re-anchored estimate. Verified on the 1.2.0
@@ -1325,8 +1330,10 @@ prices need no special case; maximum charge simply becomes optimal.
   integer.  Wallbox reports often step by 2–3%, so the estimator integrates AC
   power through the measured efficiency and applies a capped scalar Kalman
   correction when a report changes.  It carries a variance and exposes
-  lower/upper bounds for discharge/charge decisions.  The state is persisted
-  for diagnostics but not restored across a restart.  An unplug clears it; a
+  lower/upper bounds for discharge/charge decisions.  The state and reported
+  SoC are persisted and restored across quick restarts (within 60 seconds,
+  same vehicle/capacity) so a brief restart does not look like unknown SoC;
+  stale restarts or vehicle changes leave them unset.  An unplug clears it; a
   reconnect anchors to the freshest raw/valid report; a 10 pp or larger jump
   while connected re-anchors it.  The DP starts from the estimate, while the
   reported value remains the anchor.

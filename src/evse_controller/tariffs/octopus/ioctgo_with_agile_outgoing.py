@@ -419,6 +419,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
     # future loader can migrate rather than silently misread old data.
     STATE_VERSION = 1
 
+    # Restore the continuous and reported SoC across a quick restart only.
+    # Production restarts complete in about 4-5 seconds (roughly 7-8 seconds
+    # after the state save); the pack cannot have been driven during that gap.
+    SOC_RESTORE_MAX_AGE_SECONDS = 60.0
+
     # Test hook: point persistence at a temporary file.  Production uses
     # config.IOCTGO_AGILE_STATE_FILE.
     STATE_PATH = None
@@ -3529,6 +3534,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 # cleared and the next connected report will seed a new plan.
                 return
         battery = getattr(state, "battery_level", -1)
+        if (battery is None or battery < 0) and self._soc_estimator is not None:
+            # A quick restart may have restored the Kalman estimate before
+            # the Wallbox reports a valid BMS SoC again.
+            battery = self._soc_estimator.soc_percent
         if battery is None or battery < 0 or current_slot > 47:
             return
         active_target = ev_readiness_store.active()
@@ -5604,9 +5613,20 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 now = self.get_current_datetime()
                 target = now.hour * 2 + (1 if now.minute >= 30 else 0)
             saved_by_slot[target] += saved_today - total_by_slot
+        reported_soc = None
+        if self._last_reported_soc is not None:
+            try:
+                value = float(self._last_reported_soc)
+                if math.isfinite(value) and 0.0 <= value <= 100.0:
+                    reported_soc = value
+            except (TypeError, ValueError):
+                pass
         return {
             "version": self.STATE_VERSION,
             "saved_at": self.get_current_datetime().isoformat(),
+            "vehicle_id": self.VEHICLE_ID,
+            "soc_capacity_kwh": float(self.SOC_CAPACITY_KWH),
+            "reported_soc_percent": reported_soc,
             "ledger": {
                 "dc_kwh": dc_kwh,
                 "cost_gbp": cost_gbp,
@@ -5786,20 +5806,113 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._ledger_direction = 0
         self._ledger_settle_until = None
 
-        # The SoC estimator is deliberately not restored across a process
-        # restart.  The pack may have changed while the controller was
-        # offline, and carrying a stale estimate made the DP plan from an old
-        # SoC.  Seed it from the first reported SoC instead.
+        # Only a quick restart can safely reuse the previous run's SoC state.
+        # A stale estimate (or a different vehicle/capacity) is discarded and
+        # seeded from the first fresh report as before.
         self._soc_estimator = None
         self._last_reported_soc = None
         self._last_estimator_at = None
         self._last_soc_history_slot = -1
+        self._restore_recent_soc(data)
 
         info(
             f"IOCTGO_AGILEOUT: Restored tariff state from {path} "
             f"(ledger {self._bank_dc_kwh:.2f} kWh, "
             f"saved today £{self._saved_today_gbp:.4f})"
         )
+
+    def _restore_recent_soc(self, data: dict) -> bool:
+        """Restore the Kalman estimator and reported SoC on a quick restart."""
+        payload = data.get("soc_estimator")
+        if not isinstance(payload, dict):
+            return False
+        saved_text = data.get("saved_at")
+        if not isinstance(saved_text, str):
+            return False
+        try:
+            saved_at = datetime.fromisoformat(saved_text)
+            now = self.get_current_datetime()
+            age_s = (now - saved_at).total_seconds()
+        except (TypeError, ValueError):
+            return False
+        if (
+            not math.isfinite(age_s)
+            or age_s < 0.0
+            or age_s > self.SOC_RESTORE_MAX_AGE_SECONDS
+        ):
+            return False
+        saved_vehicle = data.get("vehicle_id")
+        if (
+            saved_vehicle is not None
+            and str(saved_vehicle) != self.VEHICLE_ID
+        ):
+            return False
+        raw_capacity = data.get("soc_capacity_kwh")
+        if raw_capacity is not None:
+            try:
+                saved_capacity = float(raw_capacity)
+            except (TypeError, ValueError):
+                return False
+            if (
+                not math.isfinite(saved_capacity)
+                or not math.isclose(
+                    saved_capacity,
+                    float(self.SOC_CAPACITY_KWH),
+                    rel_tol=1e-6,
+                    abs_tol=1e-6,
+                )
+            ):
+                return False
+        try:
+            soc_value = float(payload.get("soc_percent"))
+            variance = float(payload.get("variance", 0.0))
+        except (TypeError, ValueError):
+            return False
+        if (
+            not math.isfinite(soc_value)
+            or not 0.0 <= soc_value <= 100.0
+            or not math.isfinite(variance)
+            or variance < 0.0
+        ):
+            return False
+        try:
+            estimator = SocEstimator.from_dict(
+                payload, capacity_kwh=self.SOC_CAPACITY_KWH
+            )
+        except (TypeError, ValueError):
+            return False
+        reported = None
+        for candidate in (
+            data.get("reported_soc_percent"),
+            estimator.state.last_reported_soc,
+        ):
+            if candidate is None:
+                continue
+            try:
+                value = float(candidate)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(value) and 0.0 <= value <= 100.0:
+                reported = value
+                break
+        if reported is not None and estimator.state.last_reported_soc is None:
+            estimator.state.last_reported_soc = reported
+        self._soc_estimator = estimator
+        self._last_reported_soc = reported
+        # Start integrating from the restart time, not across the offline gap.
+        self._last_estimator_at = now
+        self._last_soc_history_slot = -1
+        info(
+            "IOCTGO_AGILEOUT: Restored recent SoC estimate "
+            f"{estimator.soc_percent:.2f}%"
+            + (
+                f" (reported {reported:.1f}%)"
+                if reported is not None
+                else ""
+            )
+            + f" saved {age_s:.1f}s ago"
+        )
+        return True
 
     @classmethod
     def _ledger_direction_for(cls, evse_w: float) -> int:
@@ -10782,6 +10895,15 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 f"IOCTGO_AGILEOUT: SoC estimator update failed: {exc}"
             )
 
+        # During a quick restart the driver may not yet expose the BMS SoC
+        # (raw 0 / unknown).  Use the restored continuous estimate rather than
+        # falling into the unknown-SoC 3 A charge branch.
+        if (
+            (battery_level is None or battery_level < 0)
+            and self._soc_estimator is not None
+        ):
+            battery_level = self._soc_estimator.soc_percent
+
         # Roll the dashboard saving forward with the latest power sample.
         self._accumulate_daily_savings()
 
@@ -12488,8 +12610,13 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         """Whether the tariff has a usable plan for the current slot."""
         now = now or self.get_current_datetime()
         current_slot = now.hour * 2 + (1 if now.minute >= 30 else 0)
+        try:
+            plan_soc = float(self._last_plan_soc)
+        except (TypeError, ValueError):
+            plan_soc = -1.0
+        plan_known = math.isfinite(plan_soc) and plan_soc >= 0.0
         if not self._dp_control_enabled:
-            return (
+            return plan_known and (
                 self._last_plan_slot == current_slot
                 or bool(self._planned_slot_actions)
             )
@@ -12497,13 +12624,14 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         if self._dp_run_usable(run, current_slot, now):
             return True
         # A fallback heuristic only counts as a usable plan once it has
-        # actually produced a plan for the current slot.  The blocked flag is
-        # set by the first failed DP attempt after restart, which can happen
-        # while SoC is still unknown and no heuristic plan exists yet;
+        # actually produced a plan from a known SoC for the current slot.
+        # The blocked flag can be set by the first failed DP attempt after
+        # restart while SoC is still unknown, before any fallback plan exists;
         # treating that as ready releases a restored idle OCPP handoff and
         # re-arms it when the DP plan arrives.
-        return bool(
+        return (
             self._last_dp_blocked
+            and plan_known
             and (
                 self._last_plan_slot == current_slot
                 or bool(self._planned_slot_actions)

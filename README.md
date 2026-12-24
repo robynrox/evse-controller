@@ -1474,8 +1474,10 @@ walk down from the old value. A reported jump of 10 percentage points or more
 while connected is treated the same way, because that is a real pack state
 change rather than filter noise. Repeated unchanged reports still feed the
 filter while it is catching up, then revert to freshness tracking only. The
-estimate is saved for diagnostics but deliberately not restored across a
-process restart; the first valid report seeds it.
+estimate and last reported SoC are saved at shutdown and restored when the
+controller comes back within 60 seconds for the same vehicle/capacity; a
+longer outage or vehicle/capacity change discards them and the first valid
+report seeds the filter instead.
 
 ##### Learning mode
 

@@ -3298,6 +3298,154 @@ class TestStatePersistence:
         assert second._savings_rate_gbp_per_hour == 0.0
         assert list(second._savings_rate_history) == []
 
+    def test_quick_restart_restores_the_recent_soc_state(self, tmp_path):
+        from evse_controller.planner.soc_estimator import SocEstimator
+
+        state_path = tmp_path / "tariff-state.json"
+        now = _fixed_test_now().replace(microsecond=0)
+        first = _build_tariff(state_path=state_path, now=now)
+        estimator = SocEstimator(
+            29.0,
+            capacity_kwh=first.SOC_CAPACITY_KWH,
+            at=now - timedelta(minutes=5),
+        )
+        estimator.observe(30.0, at=now - timedelta(seconds=20))
+        first._soc_estimator = estimator
+        first._last_reported_soc = 29.0
+        assert first.save_state() is True
+
+        data = json.loads(state_path.read_text())
+        assert data["vehicle_id"] == first.VEHICLE_ID
+        assert data["soc_capacity_kwh"] == pytest.approx(
+            first.SOC_CAPACITY_KWH
+        )
+        assert data["reported_soc_percent"] == pytest.approx(29.0)
+        assert data["saved_at"] == now.isoformat()
+
+        restarted_at = now + timedelta(seconds=10)
+        second = _build_tariff(
+            state_path=state_path, now=restarted_at
+        )
+
+        assert second._soc_estimator is not None
+        assert second._soc_estimator.soc_percent == pytest.approx(
+            estimator.soc_percent
+        )
+        assert second._soc_estimator.variance == pytest.approx(
+            estimator.variance
+        )
+        assert second._last_reported_soc == pytest.approx(29.0)
+        assert second._last_estimator_at == restarted_at
+
+    def test_stale_soc_state_is_not_restored(self, tmp_path):
+        from evse_controller.planner.soc_estimator import SocEstimator
+
+        state_path = tmp_path / "tariff-state.json"
+        now = _fixed_test_now().replace(microsecond=0)
+        first = _build_tariff(state_path=state_path, now=now)
+        first._soc_estimator = SocEstimator(
+            29.0, capacity_kwh=first.SOC_CAPACITY_KWH, at=now
+        )
+        first._last_reported_soc = 29.0
+        first.save_state()
+
+        second = _build_tariff(
+            state_path=state_path,
+            now=now + timedelta(seconds=61),
+        )
+
+        assert second._soc_estimator is None
+        assert second._last_reported_soc is None
+        assert second._last_estimator_at is None
+
+    def test_soc_state_from_another_vehicle_or_capacity_is_not_restored(
+        self, tmp_path
+    ):
+        from evse_controller.planner.soc_estimator import SocEstimator
+
+        state_path = tmp_path / "tariff-state.json"
+        now = _fixed_test_now().replace(microsecond=0)
+        first = _build_tariff(state_path=state_path, now=now)
+        first._soc_estimator = SocEstimator(
+            29.0, capacity_kwh=first.SOC_CAPACITY_KWH, at=now
+        )
+        first._last_reported_soc = 29.0
+        first.save_state()
+        data = json.loads(state_path.read_text())
+
+        data["vehicle_id"] = "another-vehicle"
+        state_path.write_text(json.dumps(data))
+        other_vehicle = _build_tariff(
+            state_path=state_path, now=now + timedelta(seconds=5)
+        )
+        assert other_vehicle._soc_estimator is None
+        assert other_vehicle._last_reported_soc is None
+
+        data["vehicle_id"] = first.VEHICLE_ID
+        data["soc_capacity_kwh"] = first.SOC_CAPACITY_KWH + 1.0
+        state_path.write_text(json.dumps(data))
+        other_capacity = _build_tariff(
+            state_path=state_path, now=now + timedelta(seconds=5)
+        )
+        assert other_capacity._soc_estimator is None
+
+    def test_old_state_without_vehicle_markers_restores_a_recent_soc(
+        self, tmp_path
+    ):
+        state_path = tmp_path / "tariff-state.json"
+        now = _fixed_test_now().replace(microsecond=0)
+        state_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "saved_at": now.isoformat(),
+                    "ledger": {"dc_kwh": 1.0, "cost_gbp": 0.1},
+                    "savings": {"day": now.date().isoformat()},
+                    "exported_slots": [],
+                    "soc_estimator": {
+                        "soc_percent": 29.5,
+                        "variance": 2.25,
+                        "last_reported_soc": 29.0,
+                        "last_update": (
+                            now - timedelta(seconds=5)
+                        ).isoformat(),
+                        "observations": 4,
+                    },
+                }
+            )
+        )
+
+        tariff = _build_tariff(
+            state_path=state_path, now=now + timedelta(seconds=5)
+        )
+
+        assert tariff._soc_estimator is not None
+        assert tariff._soc_estimator.soc_percent == pytest.approx(29.5)
+        assert tariff._last_reported_soc == pytest.approx(29.0)
+
+    def test_invalid_restored_soc_state_is_ignored(self, tmp_path):
+        state_path = tmp_path / "tariff-state.json"
+        now = _fixed_test_now().replace(microsecond=0)
+        state_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "saved_at": now.isoformat(),
+                    "soc_estimator": {
+                        "soc_percent": 129.0,
+                        "variance": 2.0,
+                    },
+                }
+            )
+        )
+
+        tariff = _build_tariff(
+            state_path=state_path, now=now + timedelta(seconds=5)
+        )
+
+        assert tariff._soc_estimator is None
+        assert tariff._last_reported_soc is None
+
     def test_cleanup_saves_state(self, tmp_path):
         state_path = tmp_path / "tariff-state.json"
         now = _fixed_test_now().replace(microsecond=0)
@@ -5936,6 +6084,55 @@ class TestShadowPlannerAndEstimator:
         samples = tariff._history.soc_samples_for_day(now.date())
         assert samples
         assert samples[0]["estimate"] == pytest.approx(60.0, abs=0.5)
+
+    def test_restored_estimator_covers_unknown_reported_soc(self):
+        from evse_controller.planner.soc_estimator import SocEstimator
+
+        tariff = _build_tariff()
+        now = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        tariff.set_time_functions(datetime_func=lambda: now)
+        tariff._record_soc_history = lambda now: None
+        tariff._soc_estimator = SocEstimator(
+            29.0,
+            capacity_kwh=tariff.SOC_CAPACITY_KWH,
+            at=now,
+        )
+        tariff._last_reported_soc = 29.0
+        tariff._prev_battery_level = -1
+
+        tariff._decide_control_state(create_test_state(-1), 12 * 60)
+
+        assert tariff._prev_battery_level == pytest.approx(29.0)
+        assert tariff._last_plan_soc == pytest.approx(29.0)
+
+    def test_shadow_plan_runs_with_restored_estimator_when_soc_unknown(
+        self, tmp_path
+    ):
+        from evse_controller.planner.soc_estimator import SocEstimator
+
+        tariff = _build_tariff()
+        today, _profile_dir = self._prepare_shadow_tariff(tariff, tmp_path)
+        now = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        tariff.set_time_functions(datetime_func=lambda: now)
+        tariff._soc_estimator = SocEstimator(
+            29.0,
+            capacity_kwh=tariff.SOC_CAPACITY_KWH,
+            at=now,
+        )
+        tariff._last_reported_soc = 29.0
+        tariff._last_estimator_at = now
+        tariff._record_soc_history = lambda now: None
+
+        tariff._shadow_plan(create_test_state(-1), 24, now)
+
+        runs = tariff._history.runs_for_day(today)
+        assert len(runs) == 1
+        assert runs[0]["slot"] == 24
+        assert runs[0]["estimate_soc"] == pytest.approx(29.0)
 
     def test_shadow_plan_records_a_run(self, tmp_path):
         tariff = _build_tariff()
@@ -9160,8 +9357,13 @@ class TestIdleOcppWindow:
         # blocked flag before any heuristic plan exists; it must stay pending.
         agile_tariff._last_dp_blocked = True
         agile_tariff._last_plan_slot = -1
+        agile_tariff._last_plan_soc = -1
         agile_tariff._planned_slot_actions = {}
         assert agile_tariff.idle_ocpp_plan_ready(now) is False
+        agile_tariff._last_plan_slot = 24
+        assert agile_tariff.idle_ocpp_plan_ready(now) is False
+        agile_tariff._last_plan_slot = -1
+        agile_tariff._last_plan_soc = 29.0
         agile_tariff._planned_slot_actions = {24: "charge"}
         assert agile_tariff.idle_ocpp_plan_ready(now) is True
         agile_tariff._last_dp_blocked = False
@@ -9175,8 +9377,11 @@ class TestIdleOcppWindow:
         agile_tariff._learning_mode = "preview"
         agile_tariff._planned_slot_actions = {}
         agile_tariff._last_plan_slot = -1
+        agile_tariff._last_plan_soc = -1
         assert agile_tariff.idle_ocpp_plan_ready(now) is False
         agile_tariff._last_plan_slot = 24
+        assert agile_tariff.idle_ocpp_plan_ready(now) is False
+        agile_tariff._last_plan_soc = 29.0
         assert agile_tariff.idle_ocpp_plan_ready(now) is True
 
     def test_idle_source_follows_the_control_selection(self, agile_tariff):
