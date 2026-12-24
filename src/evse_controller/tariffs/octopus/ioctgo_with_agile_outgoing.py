@@ -2859,6 +2859,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         discharge_floor_percent: Optional[float] = None,
         max_charge_below_percent: Optional[float] = None,
         charge_cap_percent: Optional[float] = None,
+        fixed_discharge_max_only: Optional[bool] = None,
     ) -> DpPlanner:
         floor = self._normal_discharge_floor()
         if discharge_floor_percent is not None:
@@ -2924,6 +2925,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             voltage_v=float(config.WALLBOX_NOMINAL_VOLTAGE),
             hybrid_unconditional=(
                 self._hybrid_discharge_mode == "aggressive"
+            ),
+            fixed_discharge_max_only=(
+                self._hybrid_discharge_mode == "aggressive"
+                if fixed_discharge_max_only is None
+                else bool(fixed_discharge_max_only)
             ),
             soft_soc_floor_percent=soft_floor,
             soft_soc_ceiling_percent=soft_ceiling,
@@ -3565,7 +3571,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             planner_input = self._with_follow_gates(planner_input)
             planner_input = self._with_direction_hedge(planner_input)
             if self._hybrid_discharge_mode == "aggressive":
-                baseline_result = self._make_shadow_planner().plan(
+                baseline_result = self._make_shadow_planner(
+                    fixed_discharge_max_only=False
+                ).plan(
                     planner_input.slots, planner_input.initial_soc
                 )
                 hybrid_floors = self._hybrid_candidate_floors(
@@ -3765,6 +3773,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             "voltage_v": float(config.WALLBOX_NOMINAL_VOLTAGE),
             "hybrid_discharge": self._hybrid_discharge_mode,
             "hybrid_unconditional": (
+                self._hybrid_discharge_mode == "aggressive"
+            ),
+            "fixed_discharge_max_only": (
                 self._hybrid_discharge_mode == "aggressive"
             ),
             "soft_soc_enabled": bool(config.SOFT_SOC_ENABLED),

@@ -1910,14 +1910,21 @@ counterpart cannot be applied.
 
 A **discharge follow** (hybrid) arc is an unconditional floor plus follow: the
 floor always discharges, and the current follows the house load above it. It
-has no activation gate. Follow arcs are generated for the fixed discharge
-currents selected by the baseline plan, plus neighbours and the fallback set;
-that candidate set is shared across the horizon. It is not generated for every
-integer current — the all-floors experiment was worse because the extra arcs
-added poor options, and a per-slot candidate set was much cheaper but gave up
-most of the saving. A floor at the slot's discharge limit has no follow
-headroom, so it is pruned: the fixed discharge arc already represents exactly
-the same action.
+has no activation gate. Follow arcs are generated from the fixed discharge
+currents selected by a baseline discovery pass, plus neighbours and the
+fallback set; that candidate set is shared across the horizon. It is not
+generated for every integer current — the all-floors experiment was worse
+because the extra arcs added poor options, and a per-slot candidate set was
+much cheaper but gave up most of the saving. A floor at the slot's discharge
+limit has no follow headroom, so it is pruned: the fixed discharge arc already
+represents exactly the same action.
+
+In aggressive hybrid mode, the final live plan removes intermediate fixed
+discharge currents and keeps only the maximum fixed discharge alongside the
+follow arcs. This makes floor-plus-follow the normal discharge action while
+retaining fixed maximum discharge for export and grid-support cases. The
+baseline discovery pass still uses the fixed arcs to choose candidate floors,
+but those intermediate fixed arcs are not offered to live control.
 
 The **live heuristic gate** uses the worst remaining planned export. The
 heuristic re-plans every 20 seconds, so the current action consumes far less

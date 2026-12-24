@@ -121,6 +121,9 @@ def _build_planner(params: dict) -> DpPlanner:
         hybrid_unconditional=bool(
             params.get("hybrid_unconditional", False)
         ),
+        fixed_discharge_max_only=bool(
+            params.get("fixed_discharge_max_only", False)
+        ),
         soft_soc_floor_percent=(
             None if soft_floor is None else float(soft_floor)
         ),

@@ -6082,6 +6082,7 @@ class TestShadowPlannerAndEstimator:
         assert len(runs) == 1
         run = runs[0]
         assert run["hybrid_discharge"] == "aggressive"
+        assert run["planner"]["fixed_discharge_max_only"] is True
         assert any(
             item["follow_hybrid_floors"] for item in run["inputs"]
         )
@@ -7074,6 +7075,28 @@ class TestShadowPlannerAndEstimator:
         assert tariff.set_hybrid_discharge_mode("aggressive") == "aggressive"
         assert tariff._hybrid_discharge_mode == "aggressive"
         assert tariff.set_hybrid_discharge_mode("off") == "off"
+
+    def test_aggressive_hybrid_restricts_live_fixed_discharge_to_maximum(
+        self,
+    ):
+        tariff = _build_tariff()
+        tariff._hybrid_discharge_mode = "off"
+        assert tariff._make_shadow_planner().fixed_discharge_max_only is False
+        assert (
+            tariff.shadow_planner_spec()["fixed_discharge_max_only"] is False
+        )
+
+        tariff._hybrid_discharge_mode = "aggressive"
+        assert tariff._make_shadow_planner().fixed_discharge_max_only is True
+        assert (
+            tariff._make_shadow_planner(
+                fixed_discharge_max_only=False
+            ).fixed_discharge_max_only
+            is False
+        )
+        assert (
+            tariff.shadow_planner_spec()["fixed_discharge_max_only"] is True
+        )
 
     def test_learning_preview_label_uses_the_current_slot_action(self):
         tariff = _build_tariff()

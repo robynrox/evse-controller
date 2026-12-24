@@ -898,6 +898,12 @@ completed fixes.
   both when recording hybrid entries and when building action templates, so
   old runs replay without the duplicate. The conditional variant is retained
   only for historical replay.
+  In aggressive hybrid mode the final live planner also records
+  `fixed_discharge_max_only`: the baseline discovery pass still uses fixed
+  currents to choose candidate floors, but the final policy offers only
+  maximum fixed discharge (for export/grid-support) alongside the follow
+  arcs. Intermediate fixed currents no longer compete with floor-follow
+  actions in live control.
   A paired 732-case SoC-aware replay on the copied prod history (conditional
   vs unconditional, baseline-selected floors) gave 157.537p net for
   conditional (102/552/78, loss 195.482p, worst −10.767p) and 283.507p net for

@@ -417,6 +417,39 @@ def test_safe_prunes_do_not_change_the_optimum(initial_soc):
         assert pruned_row == pytest.approx(unpruned_row)
 
 
+def test_fixed_discharge_max_only_keeps_the_maximum_fixed_current():
+    sample_slot = replace(
+        slot(0, import_p=25.0, export_p=10.0, load_kw=0.5),
+        load_samples=((0.5, 1.0),),
+        follow_hybrid_floors=((5.0, None, 0.0),),
+        max_discharge_current_a=10.0,
+    )
+
+    default_fixed = [
+        template.current_a
+        for template in planner()._action_templates(sample_slot)
+        if template.kind == "discharge"
+    ]
+    follow_first = planner(
+        fixed_discharge_max_only=True,
+        hybrid_unconditional=True,
+    )._action_templates(sample_slot)
+    fixed = [
+        template.current_a
+        for template in follow_first
+        if template.kind == "discharge"
+    ]
+    hybrids = [
+        template.floor_current_a
+        for template in follow_first
+        if template.kind == "follow_house_floor_aggressive"
+    ]
+
+    assert default_fixed == [3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
+    assert fixed == [10.0]
+    assert hybrids == [5.0]
+
+
 def test_hybrid_floor_arc_follows_above_the_floor():
     sample_slot = replace(
         slot(0, import_p=25.0, export_p=10.0, load_kw=0.5),

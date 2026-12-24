@@ -343,6 +343,14 @@ def test_options_table_labels_discharge_follow_and_shows_gate(tmp_path):
     assert "follow house floor" not in body
 
 
+def test_policy_report_uses_the_run_fixed_discharge_max_only_flag():
+    run = _run(with_params=True)
+    run["planner"]["fixed_discharge_max_only"] = True
+    ctx = _build_context(run)
+
+    assert ctx.planner.fixed_discharge_max_only is True
+
+
 def test_page_shows_follow_modes_and_their_gates(tmp_path):
     run = _run(with_params=True)
     run["forecast_days"] = 1

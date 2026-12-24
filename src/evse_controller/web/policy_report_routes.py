@@ -398,6 +398,9 @@ def _build_context(run: dict) -> RunContext:
             hybrid_unconditional=bool(
                 params.get("hybrid_unconditional", False)
             ),
+            fixed_discharge_max_only=bool(
+                params.get("fixed_discharge_max_only", False)
+            ),
             soft_soc_floor_percent=soft_floor,
             soft_soc_ceiling_percent=soft_ceiling,
             soft_soc_low_penalty_p_per_percent=soft_low,
