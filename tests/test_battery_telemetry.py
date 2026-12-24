@@ -629,6 +629,7 @@ def test_page_renders_empty_state(tmp_path):
     assert response.status_code == 200
     body = response.get_data(as_text=True)
     assert "Battery telemetry" in body
+    assert "max-width: none" in body
     assert "No SoC-step data yet" in body
     assert "No settled charge power segments yet" in body
     assert "needs a charge session spanning at least 3 SoC points" in body
