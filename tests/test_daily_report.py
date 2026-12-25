@@ -16,6 +16,7 @@ from evse_controller.daily_report import (
     DailyEnergyLog,
     PROFILE_BIN_WIDTH_W,
     SeriesSpec,
+    WRITE_INTERVAL_SECONDS,
     _is_clock_change,
     configured_series,
     to_csv,
@@ -131,6 +132,29 @@ class TestAccumulation:
         assert slot["energy"]["grid"]["in"] == 0.0
         assert slot["energy"]["grid"]["out"] == pytest.approx(1000 * 60 / 3_600_000)
         assert "clock_backwards" in slot["flags"]
+
+
+    def test_evse_current_summary_tracks_weighted_average_and_peak(
+        self, tmp_path
+    ):
+        log = _log(tmp_path, GRID, EVSE)
+        log.observe(
+            _at(DAY, 0, 0), {"evse": 1000.0}, currents={"evse": 10.0}
+        )
+        log.observe(
+            _at(DAY, 0, 0, 30),
+            {"evse": 1200.0},
+            currents={"evse": 12.0},
+        )
+        log.observe(
+            _at(DAY, 0, 1, 0),
+            {"evse": 800.0},
+            currents={"evse": -8.0},
+        )
+        entry = log.snapshot_for(DAY)["slots"][0]["current"]["evse"]
+        assert entry["coverage_s"] == pytest.approx(60.0)
+        assert entry["sum_a_s"] == pytest.approx(12.0 * 30 - 8.0 * 30)
+        assert entry["max_abs_a"] == pytest.approx(12.0)
 
 
 class TestLifecycle:
@@ -297,6 +321,7 @@ class TestControllerFeed:
         state = SimpleNamespace(
             battery_level=50,
             ac_power=1500.0,
+            ac_current=6.25,
             dc_voltage=400.0,
             dc_current=4.0,
             last_update=time_module.time(),
@@ -330,6 +355,11 @@ class TestControllerFeed:
         assert slot["energy"]["battery_dc"]["in"] == pytest.approx(
             1600 * 60 / 3_600_000
         )
+        assert slot["current"]["evse"]["sum_a_s"] == pytest.approx(
+            6.25 * 60
+        )
+        assert slot["current"]["evse"]["coverage_s"] == pytest.approx(60)
+        assert slot["current"]["evse"]["max_abs_a"] == pytest.approx(6.25)
         assert slot["soc"] == {"start": 50, "end": 50}
 
     def test_a_stale_device_is_null_not_last_reading(
@@ -620,6 +650,79 @@ class TestPowerProfile:
         assert evse_bins[str(int(300 / PROFILE_BIN_WIDTH_W))] == pytest.approx(
             1800.0
         )
+
+
+class TestWriteThrottling:
+    """The open slot is not rewritten on every one-second sample."""
+
+    def test_partial_slot_write_uses_the_heartbeat(self, tmp_path):
+        log = _log(tmp_path, GRID)
+        writes = []
+        original = log._write
+
+        def counting_write(force: bool = False) -> None:
+            writes.append(force)
+            original(force=force)
+
+        log._write = counting_write
+
+        log.observe(_at(DAY, 0, 0), {"grid": 1000.0})
+        log.observe(_at(DAY, 0, 0, 1), {"grid": 1000.0})
+        assert writes == [False]
+
+        # Well inside the heartbeat: no rewrite.
+        log.observe(_at(DAY, 0, 1), {"grid": 1000.0})
+        assert writes == [False]
+
+        # Past the heartbeat: the partial slot is persisted.
+        log.observe(
+            _at(DAY, 0, int(WRITE_INTERVAL_SECONDS // 60) + 1),
+            {"grid": 1000.0},
+        )
+        assert writes == [False, False]
+
+    def test_day_rollover_finalises_in_one_write(self, tmp_path):
+        log = _log(tmp_path, GRID)
+        writes = []
+        original = log._write
+
+        def counting_write(force: bool = False) -> None:
+            writes.append(force)
+            original(force=force)
+
+        log._write = counting_write
+
+        log.observe(_at(DAY, 0, 0), {"grid": 1000.0})
+        log.observe(_at(DAY, 0, 0, 1), {"grid": 1000.0})
+        log.observe(
+            _at(DAY + timedelta(days=1), 0, 0),
+            {"grid": 1000.0},
+        )
+
+        # One heartbeat, one final write for all 48 closed slots, and the
+        # first partial write for the new day.  Not one write per slot.
+        assert writes.count(True) == 1
+        assert len(writes) <= 3
+
+    def test_material_change_writes_on_the_next_sample(self, tmp_path):
+        log = _log(tmp_path, GRID)
+        writes = []
+        original = log._write
+
+        def counting_write(force: bool = False) -> None:
+            writes.append(force)
+            original(force=force)
+
+        log._write = counting_write
+
+        log.observe(_at(DAY, 0, 0), {"grid": 1000.0})
+        log.observe(_at(DAY, 0, 0, 1), {"grid": 1000.0})
+        log.observe(_at(DAY, 0, 1), {"grid": 1000.0})
+        assert writes == [False]
+
+        log.configure([GRID, EVSE])
+        log.observe(_at(DAY, 0, 1, 1), {"grid": 1000.0, "evse": 0.0})
+        assert writes == [False, False]
 
 
 class TestPowerProfileResume:

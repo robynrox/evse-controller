@@ -299,6 +299,24 @@ def test_slot_samples_keep_the_time_weighting(tmp_path):
     assert sum(weight for _, weight in slot.samples) == pytest.approx(1.0)
 
 
+def test_slot_samples_keep_every_sparse_bin(tmp_path):
+    # 30 separate 25 W bins with unequal weights; no grouping cap should drop
+    # or merge any of them.
+    bins = {index: float(index + 1) for index in range(30)}
+    _write_day(tmp_path, DAY, {0: bins})
+
+    slot = LoadProfile(tmp_path, min_days=1).for_date(DAY)[0]
+
+    total = sum(bins.values())
+    assert len(slot.samples) == 30
+    assert slot.samples[0][0] == pytest.approx(12.5)
+    assert slot.samples[-1][0] == pytest.approx(737.5)
+    assert [weight for _, weight in slot.samples] == pytest.approx(
+        [seconds / total for seconds in bins.values()]
+    )
+    assert sum(weight for _, weight in slot.samples) == pytest.approx(1.0)
+
+
 def test_available_days_are_newest_first(tmp_path):
     _write_day(tmp_path, DAY, {0: {24: 1800.0}})
     _write_day(tmp_path, DAY - timedelta(days=1), {0: {24: 1800.0}})

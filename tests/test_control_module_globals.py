@@ -8,6 +8,7 @@ start hardware threads, so the check reads the source instead.
 """
 
 import ast
+import builtins
 from pathlib import Path
 
 import pytest
@@ -73,3 +74,42 @@ def test_control_functions_declare_the_module_state_they_assign(name):
         f"{name} assigns module state without a global declaration: "
         f"{sorted(missing)}"
     )
+
+
+def test_vehicle_change_completion_references_only_defined_names():
+    tree = ast.parse(SOURCE.read_text())
+    defined = set(dir(builtins))
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                defined.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(
+            node,
+            (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef),
+        ):
+            defined.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    defined.add(target.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(
+            node.target, ast.Name
+        ):
+            defined.add(node.target.id)
+
+    function = _function(tree, "complete_pending_vehicle_change")
+    local = {
+        arg.arg
+        for arg in function.args.args + function.args.kwonlyargs
+    }
+    for node in ast.walk(function):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            local.add(node.id)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            local.add(node.name)
+    loaded = {
+        node.id
+        for node in ast.walk(function)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+    }
+    assert not loaded - defined - local

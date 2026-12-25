@@ -48,6 +48,8 @@ class Config:
                             'max_discharge_current': 32,
                             'min_charge_current': 3,
                             'min_discharge_current': 3,
+                            'start_stop_hysteresis_enabled': True,
+                            'start_stop_hysteresis_a': 0.2,
                             'simulator': {
                                 'initial_battery_level': 50,
                                 'battery_capacity_kwh': 50,
@@ -186,6 +188,12 @@ class Config:
         """Directory holding planner-run and SoC-estimator history."""
         self._ensure_initialized()
         return get_data_dir() / "state" / "planner_history"
+
+    @property
+    def VEHICLE_PROFILES_FILE(self):
+        """Vehicle epochs, calibration settings and archived ledger totals."""
+        self._ensure_initialized()
+        return get_data_dir() / "state" / "vehicles.json"
 
     @property
     def BACKTEST_JOBS_DIR(self):
@@ -992,6 +1000,31 @@ class Config:
         lambda self, value: self._set_config_value("wallbox", "min_discharge_current", value)
     )
 
+    #: Whether the load-following 0 A start/stop hysteresis is active.
+    WALLBOX_START_STOP_HYSTERESIS_ENABLED = property(
+        lambda self: bool(
+            self._get_config_value(
+                "wallbox", "start_stop_hysteresis_enabled", True
+            )
+        ),
+        lambda self, value: self._set_config_value(
+            "wallbox", "start_stop_hysteresis_enabled", bool(value)
+        ),
+    )
+
+    #: Start/stop deadband for the load-following 0 A decision, in amps.  A
+    #: stopped direction requires the tariff threshold plus this band before
+    #: it starts; once running it stops at the unmodified tariff threshold.
+    #: It never alters the chosen non-zero current, only 0 A <-> active.
+    WALLBOX_START_STOP_HYSTERESIS_A = property(
+        lambda self: float(
+            self._get_config_value("wallbox", "start_stop_hysteresis_a", 0.2)
+        ),
+        lambda self, value: self._set_config_value(
+            "wallbox", "start_stop_hysteresis_a", float(value)
+        ),
+    )
+
     #: Nominal grid voltage used by the planner's load-to-current model and
     #: as the fallback when no live voltage sample is available.  Live
     #: activation thresholds still use the measured voltage.  240 V is the
@@ -1376,6 +1409,36 @@ class Config:
             "planner.soft_soc",
             "max_penalty_p_per_slot",
             self._as_float(value, 3.0),
+        ),
+    )
+
+    #: SoC grid resolution for the DP planner in percentage points.  Offered
+    #: values are 0.1% (1001 states, default), 0.5% (201 states) and 1%
+    #: (101 states).
+    @staticmethod
+    def _soc_step_percent_value(value: Any = None) -> float:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return 0.1
+        if abs(number - 1.0) < 1e-9:
+            return 1.0
+        if abs(number - 0.5) < 1e-9:
+            return 0.5
+        if abs(number - 0.1) < 1e-9:
+            return 0.1
+        return 0.1
+
+    PLANNER_SOC_STEP_PERCENT = property(
+        lambda self: self._soc_step_percent_value(
+            self._get_config_value(
+                "planner", "soc_step_percent", 0.1
+            )
+        ),
+        lambda self, value: self._set_config_value(
+            "planner",
+            "soc_step_percent",
+            self._soc_step_percent_value(value),
         ),
     )
 
@@ -2027,6 +2090,16 @@ class Config:
         return {
             'wallbox': {
                 'url': self.WALLBOX_URL,
+                'use_simulator': self.USE_WALLBOX_SIMULATOR,
+                'simulator': {
+                    'initial_battery_level': (
+                        self.SIMULATOR_INITIAL_BATTERY_LEVEL
+                    ),
+                    'battery_capacity_kwh': (
+                        self.SIMULATOR_BATTERY_CAPACITY_KWH
+                    ),
+                    'simulation_speed': self.SIMULATOR_SPEED,
+                },
                 'username': self.WALLBOX_USERNAME,
                 'password': self.WALLBOX_PASSWORD,
                 'serial': self.WALLBOX_SERIAL,
@@ -2035,6 +2108,10 @@ class Config:
                 'limit_override': self.WALLBOX_LIMIT_OVERRIDE,
                 'min_charge_current': self.WALLBOX_MIN_CHARGE_CURRENT,
                 'min_discharge_current': self.WALLBOX_MIN_DISCHARGE_CURRENT,
+                'start_stop_hysteresis_enabled': (
+                    self.WALLBOX_START_STOP_HYSTERESIS_ENABLED
+                ),
+                'start_stop_hysteresis_a': self.WALLBOX_START_STOP_HYSTERESIS_A,
                 'nominal_voltage': self.WALLBOX_NOMINAL_VOLTAGE,
                 'address': {
                     'ip': self.WALLBOX_IP,
@@ -2173,6 +2250,7 @@ class Config:
                 'readiness': {
                     'guard_slots': self.READINESS_GUARD_SLOTS,
                 },
+                'soc_step_percent': self.PLANNER_SOC_STEP_PERCENT,
             },
             'logging': {
                 'file_level': self.FILE_LOGGING,
@@ -2239,11 +2317,13 @@ class Config:
                 "name": "Channel 1",
                 "abbreviation": "Ch1",
                 "in_use": True,
+                "power_scale": 1.0,
             },
             "channel2": {
                 "name": "Channel 2",
                 "abbreviation": "Ch2",
                 "in_use": True,
+                "power_scale": 1.0,
             },
         }
         shelly = self._config_data.get("shelly", {})
@@ -2361,6 +2441,43 @@ class Config:
         channel_key = f"channel{channel}"
         self._config_data["shelly"]["channels"][device][channel_key]["in_use"] = in_use
 
+    def get_channel_power_scale(self, device: str, channel: int) -> float:
+        """Get the calibration scaling factor for a Shelly channel."""
+        self._ensure_initialized()
+        channel_key = f"channel{channel}"
+        try:
+            raw = self._config_data["shelly"]["channels"][device][
+                channel_key
+            ].get("power_scale", 1.0)
+        except (KeyError, TypeError, AttributeError):
+            return 1.0
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return 1.0
+        return value if math.isfinite(value) and value > 0.0 else 1.0
+
+    def set_channel_power_scale(
+        self, device: str, channel: int, power_scale
+    ):
+        """Set the calibration scaling factor for a Shelly channel."""
+        self._ensure_initialized()
+        try:
+            value = float(power_scale)
+        except (TypeError, ValueError):
+            raise ValueError(
+                "Shelly channel scaling factor must be a number"
+            ) from None
+        if not math.isfinite(value) or value <= 0.0:
+            raise ValueError(
+                "Shelly channel scaling factor must be greater than 0"
+            )
+        self._ensure_channel_structure(device, channel)
+        channel_key = f"channel{channel}"
+        self._config_data["shelly"]["channels"][device][channel_key][
+            "power_scale"
+        ] = value
+
     def _ensure_channel_structure(self, device: str, channel: int):
         """Ensure the channel structure exists in the configuration.
 
@@ -2379,8 +2496,15 @@ class Config:
             self._config_data["shelly"]["channels"][device][channel_key] = {
                 "name": f"Channel {channel}",
                 "abbreviation": f"Ch{channel}",
-                "in_use": True
+                "in_use": True,
+                "power_scale": 1.0,
             }
+        elif "power_scale" not in self._config_data["shelly"]["channels"][
+            device
+        ][channel_key]:
+            self._config_data["shelly"]["channels"][device][channel_key][
+                "power_scale"
+            ] = 1.0
 
     def __getattr__(self, name):
         """Handle attributes not explicitly defined."""

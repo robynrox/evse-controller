@@ -213,6 +213,44 @@ def test_profile_samples_are_passed_through():
     )
 
 
+def test_all_profile_samples_are_passed_through():
+    samples = tuple(
+        (100.0 + 25.0 * index, (index + 1) / 465.0)
+        for index in range(30)
+    )
+    loads = [
+        SlotLoad(
+            median_w=462.5,
+            p90_w=800.0,
+            days=14,
+            coverage_s=1800,
+            samples=samples,
+        )
+    ] + [
+        SlotLoad(median_w=None, p90_w=None, days=0, coverage_s=0)
+        for _ in range(47)
+    ]
+    result = build_planner_input(
+        FakeSource(import_p=20.0, export_p=10.0),
+        FakeProfile(loads),
+        DAY,
+        current_slot=0,
+        current_soc=50,
+        target_soc=50,
+        max_charge_current_a=16,
+        max_discharge_current_a=16,
+    )
+
+    first = result.slots[0]
+    assert len(first.load_samples) == 30
+    assert [kw for kw, _ in first.load_samples] == pytest.approx(
+        [watts / 1000.0 for watts, _ in samples]
+    )
+    assert [weight for _, weight in first.load_samples] == pytest.approx(
+        [weight for _, weight in samples]
+    )
+
+
 def test_free_import_overlays_the_price_but_keeps_the_session():
     result = build_planner_input(
         FakeSource(
@@ -330,9 +368,85 @@ def test_unknown_export_uses_the_configured_fallback_for_a_fixed_tariff():
     )
 
     assert result.slots[0].export_p == 0.0
+    assert result.slots[0].import_price_known is True
+    assert result.slots[0].export_price_known is False
 
 
-def test_dynamic_export_horizon_stops_at_the_last_known_price():
+def test_zero_export_price_stays_marked_known():
+    result = build_planner_input(
+        FakeSource(
+            import_p=20.0,
+            export_p=[0.0] * 48,
+            dynamic_export=False,
+        ),
+        FakeProfile([]),
+        DAY,
+        current_slot=0,
+        current_soc=50,
+        target_soc=50,
+        max_charge_current_a=16,
+        max_discharge_current_a=16,
+    )
+
+    assert result.slots[0].export_p == 0.0
+    assert result.slots[0].export_price_known is True
+
+
+def test_horizon_end_marks_unpublished_export_unknown_but_import_known():
+    tomorrow = DAY + timedelta(days=1)
+    horizon_end = datetime.combine(tomorrow, time()) + timedelta(hours=8)
+    source = DaySource(
+        {
+            DAY: [10.0] * 48,
+            tomorrow: [None] * 48,
+        },
+        import_p=20.0,
+    )
+    result = build_planner_input(
+        source,
+        FakeProfile([]),
+        DAY,
+        current_slot=0,
+        current_soc=50,
+        target_soc=97,
+        max_charge_current_a=16,
+        max_discharge_current_a=16,
+        horizon_end=horizon_end,
+    )
+
+    today_slots = [slot for slot in result.slots if slot.start.date() == DAY]
+    tomorrow_slots = [
+        slot for slot in result.slots if slot.start.date() == tomorrow
+    ]
+    assert today_slots
+    assert len(tomorrow_slots) == 16
+    assert all(slot.export_price_known for slot in today_slots)
+    assert all(slot.export_price_known is False for slot in tomorrow_slots)
+    assert all(slot.export_p == 0.0 for slot in tomorrow_slots)
+    assert all(slot.import_price_known for slot in result.slots)
+    assert all(slot.import_p == 20.0 for slot in result.slots)
+
+
+def test_unknown_import_fallback_is_marked_unknown():
+    result = build_planner_input(
+        FakeSource(
+            import_p=[None] * 48,
+            export_p=10.0,
+            dynamic_export=False,
+        ),
+        FakeProfile([]),
+        DAY,
+        current_slot=0,
+        current_soc=50,
+        target_soc=50,
+        max_charge_current_a=16,
+        max_discharge_current_a=16,
+        unknown_import_p=20.0,
+    )
+
+    assert result.slots[0].import_p == 20.0
+    assert result.slots[0].import_price_known is False
+    assert result.slots[0].export_price_known is True
     prices = [10.0] * 24 + [None] * 24
     result = build_planner_input(
         FakeSource(import_p=20.0, export_p=prices),

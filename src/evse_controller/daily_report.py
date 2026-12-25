@@ -36,7 +36,11 @@ if TYPE_CHECKING:
 
 SLOTS_PER_DAY = 48
 GAP_CAP_SECONDS = 300.0
-WRITE_INTERVAL_SECONDS = 60.0
+#: How often the in-progress day is rewritten while a slot is still open.
+#: A slot closing, a day rollover or a material change forces a write
+#: immediately; this heartbeat only keeps the partial slot reasonably fresh
+#: without rewriting the JSON file every minute on the Pi's SD card.
+WRITE_INTERVAL_SECONDS = 300.0
 STATE_VERSION = 1
 
 
@@ -209,6 +213,7 @@ class DailyEnergyLog:
         self._slots: list = []
         self._last_observe: Optional[datetime] = None
         self._last_values: dict[str, Optional[float]] = {}
+        self._last_currents: dict[str, Optional[float]] = {}
         self._last_soc: Optional[int] = None
         self._last_write: Optional[datetime] = None
 
@@ -259,6 +264,7 @@ class DailyEnergyLog:
             self._slots = []
             self._last_observe = None
             self._last_values = {}
+            self._last_currents = {}
             self._last_soc = None
             self._last_write = None
             self._price_source = None
@@ -273,6 +279,9 @@ class DailyEnergyLog:
             self._specs = {spec.key: spec for spec in specs}
             if self._day is not None:
                 self._merge_specs()
+            # A changed set of series is a material change: do not wait for
+            # the heartbeat before persisting the new shape.
+            self._last_write = None
 
     def set_savings_provider(
         self, provider: Optional[Callable[[date, int], Optional[float]]]
@@ -290,7 +299,11 @@ class DailyEnergyLog:
         fallback pricing.
         """
         with self._lock:
+            changed = source is not self._price_source
             self._price_source = source
+            if changed:
+                # New prices affect the open slot's provisional totals.
+                self._last_write = None
 
     @property
     def price_source(self) -> Optional["TariffSource"]:
@@ -312,11 +325,14 @@ class DailyEnergyLog:
         now: datetime,
         values: dict[str, Optional[float]],
         soc: Optional[int] = None,
+        currents: Optional[dict[str, Optional[float]]] = None,
     ) -> None:
         """Add one sample of every series, in watts, at *now*.
 
         A ``None`` value means the meter was unavailable; it neither adds
-        energy nor coverage.
+        energy nor coverage.  ``currents`` optionally carries signed current
+        samples in amps (for example ``{"evse": -10.2}``) for the per-slot
+        measured-current summary.
         """
         with self._lock:
             if not self._specs:
@@ -327,10 +343,15 @@ class DailyEnergyLog:
                 for key, value in (values or {}).items()
                 if key in self._specs
             }
+            new_currents = {
+                str(key): value
+                for key, value in (currents or {}).items()
+            }
 
             if self._last_observe is None:
                 self._last_observe = now
                 self._last_values = dict(values)
+                self._last_currents = dict(new_currents)
                 self._last_soc = soc
                 self._set_soc(now, soc)
                 return
@@ -340,6 +361,7 @@ class DailyEnergyLog:
                 # Reset the baseline rather than booking negative time.
                 self._last_observe = now
                 self._last_values = dict(values)
+                self._last_currents = dict(new_currents)
                 self._last_soc = soc
                 self._flag(now, "clock_backwards")
                 return
@@ -360,10 +382,13 @@ class DailyEnergyLog:
                 values,
                 self._last_soc,
                 soc,
+                self._last_currents,
+                new_currents,
             )
 
             self._last_observe = now
             self._last_values = dict(values)
+            self._last_currents = dict(new_currents)
             self._last_soc = soc
             self._write_if_due(now)
 
@@ -375,6 +400,8 @@ class DailyEnergyLog:
         values: dict,
         previous_soc: Optional[int],
         soc: Optional[int],
+        previous_currents: Optional[dict] = None,
+        currents: Optional[dict] = None,
     ) -> None:
         """Accrue ``[start, end]``, splitting at a slot boundary."""
         # A gap that crosses local midnight must not walk back into the file
@@ -387,12 +414,18 @@ class DailyEnergyLog:
         if start < boundary and boundary > day_start:
             # The previous sample was in the slot that has just ended.  Its
             # power applies up to the boundary; the new sample applies after.
-            self._add_interval(start, boundary, previous_values, previous_soc)
+            self._add_interval(
+                start,
+                boundary,
+                previous_values,
+                previous_soc,
+                previous_currents,
+            )
             self._close_slot(_slot_index(boundary - timedelta(microseconds=1)))
             self._ensure_day(end.date())
-            self._add_interval(boundary, end, values, soc)
+            self._add_interval(boundary, end, values, soc, currents)
         else:
-            self._add_interval(start, end, values, soc)
+            self._add_interval(start, end, values, soc, currents)
 
     def _add_interval(
         self,
@@ -400,6 +433,7 @@ class DailyEnergyLog:
         end: datetime,
         values: dict,
         soc: Optional[int],
+        currents: Optional[dict] = None,
     ) -> None:
         if end <= start:
             return
@@ -420,6 +454,34 @@ class DailyEnergyLog:
             else:
                 entry["out"] += (-watts) * seconds / 3_600_000.0
             slot["coverage"][key] = slot["coverage"].get(key, 0.0) + seconds
+
+        slot_currents = slot.setdefault("current", {})
+        for key, amps in (currents or {}).items():
+            if amps is None or not math.isfinite(float(amps)):
+                continue
+            current_entry = slot_currents.setdefault(
+                str(key),
+                {
+                    "sum_a_s": 0.0,
+                    "coverage_s": 0.0,
+                    "max_abs_a": None,
+                },
+            )
+            value = float(amps)
+            current_entry["sum_a_s"] = (
+                float(current_entry.get("sum_a_s") or 0.0)
+                + value * seconds
+            )
+            current_entry["coverage_s"] = (
+                float(current_entry.get("coverage_s") or 0.0) + seconds
+            )
+            previous_max = current_entry.get("max_abs_a")
+            magnitude = abs(value)
+            current_entry["max_abs_a"] = (
+                magnitude
+                if previous_max is None
+                else max(float(previous_max), magnitude)
+            )
 
         self._add_profile_interval(_slot_index(start), values, seconds)
         self._set_soc_in_slot(slot, soc)
@@ -613,6 +675,9 @@ class DailyEnergyLog:
         flags = self._slots[_slot_index(when)].setdefault("flags", [])
         if flag not in flags:
             flags.append(flag)
+            # Data-quality flags are material and should reach disk on the
+            # next sample rather than waiting for the heartbeat.
+            self._last_write = None
 
     def flag(self, when: datetime, flag: str) -> None:
         """Mark a slot with a report flag (for example ``ocpp``).
@@ -638,7 +703,13 @@ class DailyEnergyLog:
                 for index in range(
                     _slot_index(self._last_observe), SLOTS_PER_DAY
                 ):
-                    self._close_slot(index, write_profile=False)
+                    self._close_slot(
+                        index,
+                        write_profile=False,
+                        write_report=False,
+                    )
+                # One write for the whole finalised day, not one per slot.
+                self._write(force=True)
                 self._write_profile(force=True)
         self._day = day
         loaded = self._load_day(day)
@@ -648,7 +719,12 @@ class DailyEnergyLog:
         self._ensure_profile_day(day)
         self._last_write = None
 
-    def _close_slot(self, index: int, write_profile: bool = True) -> None:
+    def _close_slot(
+        self,
+        index: int,
+        write_profile: bool = True,
+        write_report: bool = True,
+    ) -> None:
         if not self._slots or not (0 <= index < SLOTS_PER_DAY):
             return
         slot = self._slots[index]
@@ -660,7 +736,8 @@ class DailyEnergyLog:
         self._price_slot(slot)
         self._book_savings(slot)
         self._recompute_totals()
-        self._write(force=True)
+        if write_report:
+            self._write(force=True)
         if write_profile:
             self._write_profile(force=True)
 
@@ -832,6 +909,7 @@ class DailyEnergyLog:
             },
             "coverage": {key: 0.0 for key in self._specs},
             "soc": {"start": None, "end": None},
+            "current": {},
             "prices": None,
             "money": None,
             "saved_gbp": None,
@@ -979,6 +1057,7 @@ class DailyEnergyLog:
             slot.setdefault("energy", {})
             slot.setdefault("coverage", {})
             slot.setdefault("soc", {"start": None, "end": None})
+            slot.setdefault("current", {})
             slot.setdefault("prices", None)
             slot.setdefault("money", None)
             slot.setdefault("saved_gbp", None)
@@ -1109,10 +1188,10 @@ class DailyEnergyLog:
     def flush(self) -> None:
         """Persist the in-progress daily report and power profile.
 
-        The periodic write already keeps the daily report within a minute of
-        the latest sample.  The profile is normally written only when a slot
-        closes, so a graceful shutdown must flush the partial slot too; the
-        next run then continues from the same bins.
+        The periodic write keeps the daily report within the heartbeat
+        interval of the latest sample.  The profile is normally written only
+        when a slot closes, so a graceful shutdown must flush the partial slot
+        too; the next run then continues from the same bins.
         """
         with self._lock:
             self._write(force=True)

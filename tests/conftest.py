@@ -56,6 +56,72 @@ def isolated_energy_sessions(tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def isolated_ev_readiness(tmp_path):
+    """Keep live readiness targets and schedules out of unit tests.
+
+    Both stores are process-wide singletons loaded from the live data
+    directory.  An active target on the host would otherwise change the
+    tariff's targets and shadow-planner replanning decisions under test.
+    """
+    from evse_controller.ev_readiness import ev_readiness_store
+    from evse_controller.ev_readiness_schedule import (
+        ev_readiness_schedule_store,
+    )
+
+    original_path = ev_readiness_store.path
+    original_targets = ev_readiness_store.targets
+    original_schedule_path = ev_readiness_schedule_store.path
+    original_events = ev_readiness_schedule_store.events
+    original_paused_until = ev_readiness_schedule_store.paused_until
+    original_skipped = ev_readiness_schedule_store.skipped
+
+    ev_readiness_store.path = tmp_path / "ev_readiness.json"
+    ev_readiness_store.targets = []
+    ev_readiness_schedule_store.path = (
+        tmp_path / "ev_readiness_schedule.json"
+    )
+    ev_readiness_schedule_store.events = []
+    ev_readiness_schedule_store.paused_until = None
+    ev_readiness_schedule_store.skipped = set()
+    try:
+        yield ev_readiness_store
+    finally:
+        ev_readiness_store.path = original_path
+        ev_readiness_store.targets = original_targets
+        ev_readiness_schedule_store.path = original_schedule_path
+        ev_readiness_schedule_store.events = original_events
+        ev_readiness_schedule_store.paused_until = original_paused_until
+        ev_readiness_schedule_store.skipped = original_skipped
+
+
+@pytest.fixture(autouse=True)
+def isolated_live_forecast_inputs(tmp_path, monkeypatch):
+    """Keep live component models and weather cache out of unit tests.
+
+    Shadow-planner tests that do not stage these files expect the component
+    preview to be unavailable.  On a live host the real model and a recent
+    weather snapshot would otherwise make the preview run and add a second
+    history record.
+    """
+    monkeypatch.setattr(
+        Config,
+        "WEATHER_CACHE_FILE",
+        property(lambda self: tmp_path / "weather_cache.json"),
+    )
+    monkeypatch.setattr(
+        Config,
+        "LIVE_COMPONENT_MODEL_FILE",
+        property(lambda self: tmp_path / "live_model.json"),
+    )
+    monkeypatch.setattr(
+        Config,
+        "NET_GRID_MODEL_FILE",
+        property(lambda self: tmp_path / "model.json"),
+    )
+    yield
+
+
+@pytest.fixture(autouse=True)
 def isolated_tariff_state(tmp_path, monkeypatch):
     """Keep a live tariff state file out of unit tests.
 
@@ -96,6 +162,22 @@ def isolated_planner_history(tmp_path, monkeypatch):
     monkeypatch.setattr(PlannerHistory, "directory", property(temp_directory))
     monkeypatch.setattr(
         IOctGoWithAgileOutgoingTariff, "ENABLE_SHADOW_PLANNER", False
+    )
+    yield
+
+
+@pytest.fixture(autouse=True)
+def isolated_vehicle_profiles(tmp_path, monkeypatch):
+    """Keep the vehicle timeline out of the live data directory."""
+    from evse_controller.vehicle_profiles import VehicleProfileStore
+
+    def temp_path(self):
+        if self._path_override is not None:
+            return self._path_override
+        return tmp_path / "vehicles.json"
+
+    monkeypatch.setattr(
+        VehicleProfileStore, "path", property(temp_path)
     )
     yield
 

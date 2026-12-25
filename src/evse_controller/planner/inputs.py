@@ -209,6 +209,8 @@ def build_planner_input(
 
         for index in range(start_index, end_slot):
             rate = rates[index]
+            import_price_known = rate.import_p is not None
+            export_price_known = rate.export_p is not None
             import_p = _price(
                 rate.import_p,
                 fallback=unknown_import_p,
@@ -272,6 +274,7 @@ def build_planner_input(
                 session_name = session.kind
                 if session.kind == "free_import":
                     import_p = 0.0
+                    import_price_known = True
                 elif session.kind == "grid_support":
                     forced = "discharge_max"
                 elif session.kind == "ev_away":
@@ -297,6 +300,8 @@ def build_planner_input(
                     load_days=load_days,
                     horizon_index=len(slots),
                     exogenous_soc_delta_percent=exogenous_soc,
+                    import_price_known=import_price_known,
+                    export_price_known=export_price_known,
                 )
             )
 

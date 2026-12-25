@@ -3298,6 +3298,154 @@ class TestStatePersistence:
         assert second._savings_rate_gbp_per_hour == 0.0
         assert list(second._savings_rate_history) == []
 
+    def test_quick_restart_restores_the_recent_soc_state(self, tmp_path):
+        from evse_controller.planner.soc_estimator import SocEstimator
+
+        state_path = tmp_path / "tariff-state.json"
+        now = _fixed_test_now().replace(microsecond=0)
+        first = _build_tariff(state_path=state_path, now=now)
+        estimator = SocEstimator(
+            29.0,
+            capacity_kwh=first.SOC_CAPACITY_KWH,
+            at=now - timedelta(minutes=5),
+        )
+        estimator.observe(30.0, at=now - timedelta(seconds=20))
+        first._soc_estimator = estimator
+        first._last_reported_soc = 29.0
+        assert first.save_state() is True
+
+        data = json.loads(state_path.read_text())
+        assert data["vehicle_id"] == first.VEHICLE_ID
+        assert data["soc_capacity_kwh"] == pytest.approx(
+            first.SOC_CAPACITY_KWH
+        )
+        assert data["reported_soc_percent"] == pytest.approx(29.0)
+        assert data["saved_at"] == now.isoformat()
+
+        restarted_at = now + timedelta(seconds=10)
+        second = _build_tariff(
+            state_path=state_path, now=restarted_at
+        )
+
+        assert second._soc_estimator is not None
+        assert second._soc_estimator.soc_percent == pytest.approx(
+            estimator.soc_percent
+        )
+        assert second._soc_estimator.variance == pytest.approx(
+            estimator.variance
+        )
+        assert second._last_reported_soc == pytest.approx(29.0)
+        assert second._last_estimator_at == restarted_at
+
+    def test_stale_soc_state_is_not_restored(self, tmp_path):
+        from evse_controller.planner.soc_estimator import SocEstimator
+
+        state_path = tmp_path / "tariff-state.json"
+        now = _fixed_test_now().replace(microsecond=0)
+        first = _build_tariff(state_path=state_path, now=now)
+        first._soc_estimator = SocEstimator(
+            29.0, capacity_kwh=first.SOC_CAPACITY_KWH, at=now
+        )
+        first._last_reported_soc = 29.0
+        first.save_state()
+
+        second = _build_tariff(
+            state_path=state_path,
+            now=now + timedelta(seconds=61),
+        )
+
+        assert second._soc_estimator is None
+        assert second._last_reported_soc is None
+        assert second._last_estimator_at is None
+
+    def test_soc_state_from_another_vehicle_or_capacity_is_not_restored(
+        self, tmp_path
+    ):
+        from evse_controller.planner.soc_estimator import SocEstimator
+
+        state_path = tmp_path / "tariff-state.json"
+        now = _fixed_test_now().replace(microsecond=0)
+        first = _build_tariff(state_path=state_path, now=now)
+        first._soc_estimator = SocEstimator(
+            29.0, capacity_kwh=first.SOC_CAPACITY_KWH, at=now
+        )
+        first._last_reported_soc = 29.0
+        first.save_state()
+        data = json.loads(state_path.read_text())
+
+        data["vehicle_id"] = "another-vehicle"
+        state_path.write_text(json.dumps(data))
+        other_vehicle = _build_tariff(
+            state_path=state_path, now=now + timedelta(seconds=5)
+        )
+        assert other_vehicle._soc_estimator is None
+        assert other_vehicle._last_reported_soc is None
+
+        data["vehicle_id"] = first.VEHICLE_ID
+        data["soc_capacity_kwh"] = first.SOC_CAPACITY_KWH + 1.0
+        state_path.write_text(json.dumps(data))
+        other_capacity = _build_tariff(
+            state_path=state_path, now=now + timedelta(seconds=5)
+        )
+        assert other_capacity._soc_estimator is None
+
+    def test_old_state_without_vehicle_markers_restores_a_recent_soc(
+        self, tmp_path
+    ):
+        state_path = tmp_path / "tariff-state.json"
+        now = _fixed_test_now().replace(microsecond=0)
+        state_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "saved_at": now.isoformat(),
+                    "ledger": {"dc_kwh": 1.0, "cost_gbp": 0.1},
+                    "savings": {"day": now.date().isoformat()},
+                    "exported_slots": [],
+                    "soc_estimator": {
+                        "soc_percent": 29.5,
+                        "variance": 2.25,
+                        "last_reported_soc": 29.0,
+                        "last_update": (
+                            now - timedelta(seconds=5)
+                        ).isoformat(),
+                        "observations": 4,
+                    },
+                }
+            )
+        )
+
+        tariff = _build_tariff(
+            state_path=state_path, now=now + timedelta(seconds=5)
+        )
+
+        assert tariff._soc_estimator is not None
+        assert tariff._soc_estimator.soc_percent == pytest.approx(29.5)
+        assert tariff._last_reported_soc == pytest.approx(29.0)
+
+    def test_invalid_restored_soc_state_is_ignored(self, tmp_path):
+        state_path = tmp_path / "tariff-state.json"
+        now = _fixed_test_now().replace(microsecond=0)
+        state_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "saved_at": now.isoformat(),
+                    "soc_estimator": {
+                        "soc_percent": 129.0,
+                        "variance": 2.0,
+                    },
+                }
+            )
+        )
+
+        tariff = _build_tariff(
+            state_path=state_path, now=now + timedelta(seconds=5)
+        )
+
+        assert tariff._soc_estimator is None
+        assert tariff._last_reported_soc is None
+
     def test_cleanup_saves_state(self, tmp_path):
         state_path = tmp_path / "tariff-state.json"
         now = _fixed_test_now().replace(microsecond=0)
@@ -3438,6 +3586,26 @@ class TestRateFetchState:
 
         assert tariff._last_fetch_date is None
         assert tariff._have_complete_rates_for_date(_fixed_test_now().date()) is True
+
+    def test_rate_fetch_triggers_once_per_fetch_slot(self):
+        fixed = _fixed_test_now().replace(
+            hour=15, minute=50, second=0, microsecond=0
+        )
+        clock = [fixed]
+        tariff = _build_tariff(now=fixed)
+        tariff.set_time_functions(datetime_func=lambda: clock[0])
+        tariff.dynamic_export = True
+        tariff.dynamic_import = True
+        tariff._shadow_enabled = False
+        tariff._fetch_rates_async = Mock()
+        tariff._fetch_import_rates_async = Mock()
+
+        clock[0] = fixed.replace(hour=16, minute=0)
+        tariff.get_control_state(create_test_state(60), 16 * 60)
+        tariff.get_control_state(create_test_state(60), 16 * 60)
+
+        assert tariff._fetch_rates_async.call_count == 1
+        assert tariff._fetch_import_rates_async.call_count == 1
 
     def test_fetch_rates_from_api_requests_today_and_tomorrow(
         self, monkeypatch
@@ -5874,6 +6042,19 @@ class TestShadowPlannerAndEstimator:
             )
         )
 
+    @classmethod
+    def _prepare_shadow_tariff(cls, tariff, tmp_path):
+        tariff._shadow_enabled = True
+        tariff._history.set_directory(tmp_path / "history")
+        today = _fixed_test_now().date()
+        profile_dir = tmp_path / "profiles"
+        for offset in range(14):
+            cls._write_profile_day(
+                profile_dir, today - timedelta(days=offset)
+            )
+        tariff._load_profile.set_directory(profile_dir)
+        return today, profile_dir
+
     def test_soc_estimator_seeds_and_tracks_reports(self, tmp_path):
         tariff = _build_tariff()
         tariff._shadow_enabled = True
@@ -5903,6 +6084,55 @@ class TestShadowPlannerAndEstimator:
         samples = tariff._history.soc_samples_for_day(now.date())
         assert samples
         assert samples[0]["estimate"] == pytest.approx(60.0, abs=0.5)
+
+    def test_restored_estimator_covers_unknown_reported_soc(self):
+        from evse_controller.planner.soc_estimator import SocEstimator
+
+        tariff = _build_tariff()
+        now = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        tariff.set_time_functions(datetime_func=lambda: now)
+        tariff._record_soc_history = lambda now: None
+        tariff._soc_estimator = SocEstimator(
+            29.0,
+            capacity_kwh=tariff.SOC_CAPACITY_KWH,
+            at=now,
+        )
+        tariff._last_reported_soc = 29.0
+        tariff._prev_battery_level = -1
+
+        tariff._decide_control_state(create_test_state(-1), 12 * 60)
+
+        assert tariff._prev_battery_level == pytest.approx(29.0)
+        assert tariff._last_plan_soc == pytest.approx(29.0)
+
+    def test_shadow_plan_runs_with_restored_estimator_when_soc_unknown(
+        self, tmp_path
+    ):
+        from evse_controller.planner.soc_estimator import SocEstimator
+
+        tariff = _build_tariff()
+        today, _profile_dir = self._prepare_shadow_tariff(tariff, tmp_path)
+        now = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        tariff.set_time_functions(datetime_func=lambda: now)
+        tariff._soc_estimator = SocEstimator(
+            29.0,
+            capacity_kwh=tariff.SOC_CAPACITY_KWH,
+            at=now,
+        )
+        tariff._last_reported_soc = 29.0
+        tariff._last_estimator_at = now
+        tariff._record_soc_history = lambda now: None
+
+        tariff._shadow_plan(create_test_state(-1), 24, now)
+
+        runs = tariff._history.runs_for_day(today)
+        assert len(runs) == 1
+        assert runs[0]["slot"] == 24
+        assert runs[0]["estimate_soc"] == pytest.approx(29.0)
 
     def test_shadow_plan_records_a_run(self, tmp_path):
         tariff = _build_tariff()
@@ -5938,6 +6168,8 @@ class TestShadowPlannerAndEstimator:
         assert run["actions"][-1]["slot"] == 47
         assert run["inputs"][0]["slot"] == 24
         assert run["inputs"][-1]["slot"] == 47
+        assert all(item["import_price_known"] for item in run["inputs"])
+        assert all(item["export_price_known"] for item in run["inputs"])
         assert run["planner"]["capacity_kwh"] > 0
         assert run["planner"]["soc_step_percent"] == 0.1
         assert run["planner"]["load_fallback_kw"] == pytest.approx(0.72)
@@ -5958,6 +6190,72 @@ class TestShadowPlannerAndEstimator:
         assert decisions[0]["slot"] == 24
         assert decisions[0]["mode"]
         assert decisions[0]["control_state"]
+
+    def test_shadow_run_records_unknown_price_flags(self):
+        from types import SimpleNamespace
+        from evse_controller.planner.dp import PlannerSlot
+
+        tariff = _build_tariff()
+        now = _fixed_test_now()
+        slot = PlannerSlot(
+            start=now,
+            import_p=20.0,
+            export_p=0.0,
+            slot=24,
+            horizon_index=0,
+            export_price_known=False,
+        )
+        planner_input = SimpleNamespace(
+            initial_soc=60.0,
+            target_soc=None,
+            forecast_days=0,
+            horizon_end_slot=24,
+            horizon_end_date=now.date(),
+            horizon_limited_by_export=False,
+            source_name="test",
+            load_fallback_kw=0.0,
+            slots=(slot,),
+        )
+        result = SimpleNamespace(
+            success=True,
+            relaxed=False,
+            final_soc=60.0,
+            total_cost_p=0.0,
+            comfort_cost_p=0.0,
+            actions=(),
+        )
+
+        run = tariff._shadow_run_dict(now, 24, 60.0, planner_input, result)
+
+        row = run["inputs"][0]
+        assert row["import_price_known"] is True
+        assert row["export_price_known"] is False
+
+    @pytest.mark.parametrize("soc_step", [0.5, 1.0])
+    def test_shadow_plan_records_configured_soc_grid(
+        self, tmp_path, monkeypatch, soc_step
+    ):
+        tariff = _build_tariff()
+        tariff._shadow_enabled = True
+        tariff._history.set_directory(tmp_path / "history")
+        today = _fixed_test_now().date()
+        profile_dir = tmp_path / "profiles"
+        for offset in range(14):
+            self._write_profile_day(
+                profile_dir, today - timedelta(days=offset)
+            )
+        tariff._load_profile.set_directory(profile_dir)
+        TestDecisionSnapshot._set_time(tariff, 12, 0)
+        monkeypatch.setattr(
+            config, "PLANNER_SOC_STEP_PERCENT", soc_step
+        )
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        runs = tariff._history.runs_for_day(today)
+        assert runs
+        assert runs[0]["planner"]["soc_step_percent"] == soc_step
+        assert tariff._make_shadow_planner().soc_step_percent == soc_step
 
     def test_shadow_plan_records_hybrid_floors_when_enabled(self, tmp_path):
         tariff = _build_tariff()
@@ -5981,40 +6279,392 @@ class TestShadowPlannerAndEstimator:
         assert len(runs) == 1
         run = runs[0]
         assert run["hybrid_discharge"] == "aggressive"
+        assert run["planner"]["fixed_discharge_max_only"] is True
         assert any(
             item["follow_hybrid_floors"] for item in run["inputs"]
         )
 
-    def test_shadow_plan_runs_once_per_slot_regardless_of_soc(
+    def test_live_dp_action_history_records_changes_once(
         self, tmp_path
     ):
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
         with patch.object(
             IOctGoWithAgileOutgoingTariff, "_fetch_rates_async"
         ):
             tariff = _build_tariff()
-        tariff._shadow_enabled = True
         tariff._history.set_directory(tmp_path / "history")
-        today = _fixed_test_now().date()
-        profile_dir = tmp_path / "profiles"
-        for offset in range(14):
-            self._write_profile_day(
-                profile_dir, today - timedelta(days=offset)
-            )
-        tariff._load_profile.set_directory(profile_dir)
-        TestDecisionSnapshot._set_time(tariff, 12, 0)
+        tariff._shadow_enabled = True
+        tariff._learning_mode = "control_hist"
+        tariff.set_time_functions(datetime_func=lambda: fixed)
+        controller = Mock()
+        state = create_test_state(60)
+
+        tariff._last_dp_action = {"slot": 24, "kind": "idle"}
+        tariff.set_home_demand_levels(controller, state, 12 * 60)
+        tariff.set_home_demand_levels(controller, state, 12 * 60)
+
+        live = tariff._history.live_actions_for_day(fixed.date())
+        assert len(live) == 1
+        assert live[0]["slot"] == 24
+        assert live[0]["kind"] == "idle"
+        assert live[0]["soc"] == 60.0
+
+        tariff._last_dp_action = {
+            "slot": 24,
+            "kind": "charge",
+            "current_a": 10.0,
+            "current_min_a": 10.0,
+            "current_max_a": 10.0,
+        }
+        tariff.set_home_demand_levels(controller, state, 12 * 60)
+        live = tariff._history.live_actions_for_day(fixed.date())
+        assert len(live) == 2
+        assert live[-1]["kind"] == "charge"
+        assert live[-1]["current_a"] == 10.0
+
+        # A new slot records its first live action even if it is the same kind.
+        tariff._last_dp_action = {"slot": 25, "kind": "idle"}
+        tariff.set_home_demand_levels(controller, state, 12 * 60 + 30)
+        live = tariff._history.live_actions_for_day(fixed.date())
+        assert len(live) == 3
+        assert live[-1]["slot"] == 25
+
+    def test_shadow_plan_does_not_rerun_at_next_slot_or_soc_change(
+        self, tmp_path
+    ):
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        clock = [fixed]
+        with patch.object(
+            IOctGoWithAgileOutgoingTariff, "_fetch_rates_async"
+        ):
+            tariff = _build_tariff()
+        today, _ = self._prepare_shadow_tariff(tariff, tmp_path)
+        tariff.set_time_functions(datetime_func=lambda: clock[0])
 
         tariff.get_control_state(create_test_state(60), 12 * 60)
         tariff.get_control_state(create_test_state(60), 12 * 60)
         assert len(tariff._history.runs_for_day(today)) == 1
 
-        # A different SoC is a different policy state, not a reason to
-        # re-solve the horizon.  The live policy lookup handles it.
-        tariff.get_control_state(create_test_state(64), 12 * 60)
+        # A new half-hour slot is a policy lookup on the same horizon, not a
+        # reason to solve the same problem again.
+        clock[0] = fixed + timedelta(minutes=30)
+        tariff.get_control_state(
+            create_test_state(60), 12 * 60 + 30
+        )
+        assert len(tariff._history.runs_for_day(today)) == 1
+
+        # A different SoC is another policy state on the same plan.  The live
+        # policy lookup handles it.
+        tariff.get_control_state(
+            create_test_state(64), 12 * 60 + 30
+        )
         assert len(tariff._history.runs_for_day(today)) == 1
         assert tariff._live_policy_cells is not None
         assert tariff._dp_control_result(
-            create_test_state(64), 12 * 60
+            create_test_state(64), 12 * 60 + 30
         ) is not None
+
+    def test_shadow_plan_reruns_when_plan_no_longer_covers_slot(
+        self, tmp_path
+    ):
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        clock = [fixed]
+        with patch.object(
+            IOctGoWithAgileOutgoingTariff, "_fetch_rates_async"
+        ):
+            tariff = _build_tariff()
+        today, _ = self._prepare_shadow_tariff(tariff, tmp_path)
+        tariff.set_time_functions(datetime_func=lambda: clock[0])
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+        assert len(tariff._history.runs_for_day(today)) == 1
+
+        # Simulate a plan horizon that stopped at the slot it was solved in.
+        tariff._last_shadow_run["actions"] = [
+            action
+            for action in tariff._last_shadow_run["actions"]
+            if action.get("slot") == 24
+        ]
+        clock[0] = fixed + timedelta(minutes=30)
+        tariff.get_control_state(
+            create_test_state(60), 12 * 60 + 30
+        )
+
+        runs = tariff._history.runs_for_day(today)
+        assert len(runs) == 2
+        assert runs[-1]["trigger"] == "horizon"
+
+    def test_shadow_plan_reruns_when_energy_session_declared(
+        self, tmp_path
+    ):
+        from evse_controller.energy_sessions import session_store
+
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        with patch.object(
+            IOctGoWithAgileOutgoingTariff, "_fetch_rates_async"
+        ):
+            tariff = _build_tariff()
+        today, _ = self._prepare_shadow_tariff(tariff, tmp_path)
+        tariff.set_time_functions(datetime_func=lambda: fixed)
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+        assert len(tariff._history.runs_for_day(today)) == 1
+
+        session = EnergySession(
+            GRID_SUPPORT,
+            fixed.replace(hour=14, minute=0),
+            fixed.replace(hour=15, minute=0),
+        )
+        session_store.add(session)
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        runs = tariff._history.runs_for_day(today)
+        assert len(runs) == 2
+        assert runs[-1]["trigger"] == "session"
+        assert any(
+            row.get("forced") == "discharge_max"
+            for row in runs[-1]["inputs"]
+        )
+
+    def test_control_session_does_not_trigger_dp_replan(self, tmp_path):
+        from evse_controller.energy_sessions import (
+            HOME_ONLY,
+            session_store,
+        )
+
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        with patch.object(
+            IOctGoWithAgileOutgoingTariff, "_fetch_rates_async"
+        ):
+            tariff = _build_tariff()
+        today, _ = self._prepare_shadow_tariff(tariff, tmp_path)
+        tariff.set_time_functions(datetime_func=lambda: fixed)
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+        assert len(tariff._history.runs_for_day(today)) == 1
+
+        session_store.add(
+            EnergySession(
+                HOME_ONLY,
+                fixed.replace(hour=14, minute=0),
+                fixed.replace(hour=15, minute=0),
+            )
+        )
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        assert len(tariff._history.runs_for_day(today)) == 1
+
+    def test_shadow_plan_reruns_when_readiness_target_declared(
+        self, tmp_path, monkeypatch
+    ):
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        with patch.object(
+            IOctGoWithAgileOutgoingTariff, "_fetch_rates_async"
+        ):
+            tariff = _build_tariff()
+        today, _ = self._prepare_shadow_tariff(tariff, tmp_path)
+        tariff.set_time_functions(datetime_func=lambda: fixed)
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+        assert len(tariff._history.runs_for_day(today)) == 1
+
+        target = EvReadinessTarget(80, fixed + timedelta(hours=4))
+        monkeypatch.setattr(ev_readiness_store, "active", lambda: target)
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        runs = tariff._history.runs_for_day(today)
+        assert len(runs) == 2
+        assert runs[-1]["trigger"] == "target"
+        assert runs[-1]["readiness"]["target_soc"] == pytest.approx(80.0)
+
+    def test_shadow_plan_reruns_when_component_forecast_changes(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        clock = [fixed]
+        with patch.object(
+            IOctGoWithAgileOutgoingTariff, "_fetch_rates_async"
+        ):
+            tariff = _build_tariff()
+        today, _ = self._prepare_shadow_tariff(tariff, tmp_path)
+        tariff.set_time_functions(datetime_func=lambda: clock[0])
+        tariff.set_learning_mode("control_comp")
+
+        signature = [("model-a", (("12:00", 8.0, 200.0),))]
+        monkeypatch.setattr(
+            tariff,
+            "_component_forecast_signature",
+            lambda: signature[0],
+        )
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+        assert len(tariff._history.runs_for_day(today)) == 1
+
+        clock[0] = fixed + timedelta(minutes=30)
+        tariff.get_control_state(
+            create_test_state(60), 12 * 60 + 30
+        )
+        assert len(tariff._history.runs_for_day(today)) == 1
+
+        signature[0] = ("model-a", (("12:00", 7.0, 150.0),))
+        tariff.get_control_state(
+            create_test_state(60), 12 * 60 + 30
+        )
+
+        runs = tariff._history.runs_for_day(today)
+        assert len(runs) == 2
+        assert runs[-1]["trigger"] == "forecast"
+
+    def test_learn_history_ignores_component_forecast_changes(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        clock = [fixed]
+        with patch.object(
+            IOctGoWithAgileOutgoingTariff, "_fetch_rates_async"
+        ):
+            tariff = _build_tariff()
+        today, _ = self._prepare_shadow_tariff(tariff, tmp_path)
+        tariff.set_time_functions(datetime_func=lambda: clock[0])
+        tariff.set_learning_mode("control_hist")
+
+        signature = [("model-a", (("12:00", 8.0, 200.0),))]
+        monkeypatch.setattr(
+            tariff,
+            "_component_forecast_signature",
+            lambda: signature[0],
+        )
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+        assert len(tariff._history.runs_for_day(today)) == 1
+
+        signature[0] = ("model-a", (("12:00", 7.0, 150.0),))
+        clock[0] = fixed + timedelta(minutes=30)
+        tariff.get_control_state(
+            create_test_state(60), 12 * 60 + 30
+        )
+
+        assert len(tariff._history.runs_for_day(today)) == 1
+
+    def test_shadow_plan_does_not_rerun_on_large_soc_jump(
+        self, tmp_path
+    ):
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        with patch.object(
+            IOctGoWithAgileOutgoingTariff, "_fetch_rates_async"
+        ):
+            tariff = _build_tariff()
+        today, _ = self._prepare_shadow_tariff(tariff, tmp_path)
+        tariff.set_time_functions(datetime_func=lambda: fixed)
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+        assert len(tariff._history.runs_for_day(today)) == 1
+
+        tariff.get_control_state(create_test_state(80), 12 * 60)
+
+        assert tariff._soc_estimator.soc_percent == pytest.approx(80.0)
+        assert tariff._shadow_force_replan is False
+        assert len(tariff._history.runs_for_day(today)) == 1
+
+    def test_shadow_plan_reruns_when_solver_version_changes(
+        self, tmp_path
+    ):
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        with patch.object(
+            IOctGoWithAgileOutgoingTariff, "_fetch_rates_async"
+        ):
+            tariff = _build_tariff()
+        today, _ = self._prepare_shadow_tariff(tariff, tmp_path)
+        tariff.set_time_functions(datetime_func=lambda: fixed)
+
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+        assert len(tariff._history.runs_for_day(today)) == 1
+
+        tariff._last_shadow_run["solver_version"] = "dp-old-generation"
+        tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        runs = tariff._history.runs_for_day(today)
+        assert len(runs) == 2
+        assert runs[-1]["trigger"] == "solver"
+        assert runs[-1]["solver_version"] == SOLVER_VERSION
+
+    def test_component_forecast_signature_uses_values_not_fetch_time(
+        self, monkeypatch
+    ):
+        from types import SimpleNamespace
+
+        from evse_controller.tariffs.octopus import (
+            ioctgo_with_agile_outgoing as module,
+        )
+
+        tariff = _build_tariff()
+        monkeypatch.setattr(
+            tariff,
+            "_component_model_source_signature",
+            lambda: ("/model.json", 123),
+        )
+        when = datetime(2026, 12, 15, 12, 0)
+
+        def snapshot(fetched_at, temperature, gti):
+            return SimpleNamespace(
+                fetched_at=fetched_at,
+                hours=(
+                    SimpleNamespace(
+                        time=when,
+                        temperature_c=temperature,
+                        tilted_irradiance_wm2=gti,
+                    ),
+                ),
+            )
+
+        first = snapshot(when, 8.0, 200.0)
+        same_values = snapshot(when + timedelta(hours=3), 8.0, 200.0)
+        changed = snapshot(when + timedelta(hours=3), 7.0, 150.0)
+        latest = [first]
+        monkeypatch.setattr(
+            module.weather_refresher.client,
+            "latest",
+            lambda **kwargs: latest[0],
+        )
+
+        signature = tariff._component_forecast_signature()
+        latest[0] = same_values
+        assert tariff._component_forecast_signature() == signature
+
+        latest[0] = changed
+        assert tariff._component_forecast_signature() != signature
 
     def test_learning_mode_off_disables_preview(self, monkeypatch):
         monkeypatch.setattr(
@@ -6312,8 +6962,10 @@ class TestShadowPlannerAndEstimator:
             assert action.soc_after >= 80.5 - 1e-9
 
         post_cells = tariff._last_plan_policy_cells[(now.date(), 22)]
-        assert post_cells[799].action.kind == "charge"
-        assert post_cells[800].action.kind != "charge"
+        step = tariff._soc_step_percent()
+        below_target = int(round((80.0 - step) / step))
+        assert post_cells[below_target].action.kind == "charge"
+        assert post_cells[below_target + 1].action.kind != "charge"
 
     def test_readiness_policy_cells_do_not_collide_across_midnight(self):
         from evse_controller.planner.dp import PlannerSlot
@@ -6365,7 +7017,9 @@ class TestShadowPlannerAndEstimator:
         assert today_key in cells
         assert tomorrow_key in cells
         assert today_key != tomorrow_key
-        state = int(round(result.actions[0].soc_before / 0.1))
+        state = int(
+            round(result.actions[0].soc_before / tariff._soc_step_percent())
+        )
         assert (
             cells[today_key][state].action.kind
             == result.actions[0].kind
@@ -6615,9 +7269,7 @@ class TestShadowPlannerAndEstimator:
         assert hedged.load_hedge == ()
         assert hedged.load_samples == slot.load_samples
 
-    def test_unconditional_hybrid_uses_fixed_floor_below_its_output(
-        self, monkeypatch
-    ):
+    def test_unconditional_hybrid_always_uses_load_follow_range(self):
         tariff = _build_tariff()
         tariff._hybrid_discharge_mode = "aggressive"
         action = {
@@ -6625,31 +7277,17 @@ class TestShadowPlannerAndEstimator:
             "floor_current_a": 11.0,
             "current_max_a": 16.0,
         }
-        monkeypatch.setattr(
-            tariff,
-            "_read_power_snapshot",
-            lambda: {"baseline_w": 500.0, "voltage": 240.0},
-        )
-
-        result = tariff._dp_action_control(action)
-
-        assert result[0] == ControlState.DISCHARGE
-        assert result[1] == 11
-        assert result[2] == 11
-
-        monkeypatch.setattr(
-            tariff,
-            "_read_power_snapshot",
-            lambda: {"baseline_w": 3000.0, "voltage": 240.0},
-        )
 
         result = tariff._dp_action_control(action)
 
         assert result[0] == ControlState.LOAD_FOLLOW_DISCHARGE
         assert result[1] == 11
         assert result[2] == 16
+        assert result[3] == "DP: Discharge follow 11A+"
 
-    def test_unconditional_hybrid_applies_fixed_and_follow_ranges(self):
+    def test_unconditional_hybrid_applies_floor_follow_and_always_on_gate(
+        self,
+    ):
         tariff = _build_tariff()
         tariff._hybrid_discharge_mode = "aggressive"
         tariff._last_dp_action = {
@@ -6661,22 +7299,18 @@ class TestShadowPlannerAndEstimator:
         controller = Mock()
         state = create_test_state(60)
 
-        tariff._last_dp_hybrid_fixed = True
         assert tariff._apply_dp_home_demand_levels(
             controller, state, 24 * 30
         )
-        controller.setDischargeCurrentRange.assert_called_with(11, 11)
-        controller.setDischargeActivationPower.assert_called_with(0)
-
-        controller.reset_mock()
-        tariff._last_dp_hybrid_fixed = False
-        assert tariff._apply_dp_home_demand_levels(
-            controller, state, 24 * 30
+        controller.setDischargeCurrentBias.assert_called_with(
+            tariff.AGGRESSIVE_DISCHARGE_BIAS_A
         )
         controller.setDischargeCurrentRange.assert_called_with(
             11, tariff.MAX_DISCHARGE_CURRENT
         )
-        controller.setDischargeActivationPower.assert_called_with(0)
+        controller.setDischargeActivationPower.assert_called_with(
+            tariff.HYBRID_FLOOR_ALWAYS_DISCHARGE_ACTIVATION_W
+        )
 
     def test_hybrid_discharge_mode_is_off_by_default(self):
         tariff = _build_tariff()
@@ -6685,6 +7319,28 @@ class TestShadowPlannerAndEstimator:
         assert tariff.set_hybrid_discharge_mode("aggressive") == "aggressive"
         assert tariff._hybrid_discharge_mode == "aggressive"
         assert tariff.set_hybrid_discharge_mode("off") == "off"
+
+    def test_aggressive_hybrid_restricts_live_fixed_discharge_to_maximum(
+        self,
+    ):
+        tariff = _build_tariff()
+        tariff._hybrid_discharge_mode = "off"
+        assert tariff._make_shadow_planner().fixed_discharge_max_only is False
+        assert (
+            tariff.shadow_planner_spec()["fixed_discharge_max_only"] is False
+        )
+
+        tariff._hybrid_discharge_mode = "aggressive"
+        assert tariff._make_shadow_planner().fixed_discharge_max_only is True
+        assert (
+            tariff._make_shadow_planner(
+                fixed_discharge_max_only=False
+            ).fixed_discharge_max_only
+            is False
+        )
+        assert (
+            tariff.shadow_planner_spec()["fixed_discharge_max_only"] is True
+        )
 
     def test_learning_preview_label_uses_the_current_slot_action(self):
         tariff = _build_tariff()
@@ -7019,7 +7675,104 @@ class TestShadowPlannerAndEstimator:
         assert result[1] == 7
         assert result[3] == "DP: Charge 7A"
 
-    def test_control_mode_rejects_an_expired_retained_plan(
+    def test_learning_mode_change_retains_the_previous_plan(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_comp")
+        today = tariff.get_current_datetime().date().isoformat()
+        baseline = {
+            "day": today,
+            "slot": 24,
+            "actions": [
+                {
+                    "slot": 24,
+                    "kind": "charge",
+                    "current_a": 7.0,
+                    "commanded_current_a": 7,
+                }
+            ],
+            "inputs": [{"slot": 24}],
+        }
+        component = {
+            "day": today,
+            "slot": 24,
+            "actions": [
+                {
+                    "slot": 24,
+                    "kind": "discharge",
+                    "current_a": -5.0,
+                    "commanded_current_a": 5,
+                }
+            ],
+            "inputs": [{"slot": 24}],
+        }
+        tariff._last_shadow_run = baseline
+        tariff._last_component_shadow_run = component
+        tariff._live_policy_cells = {"old": "baseline"}
+        tariff._component_live_policy_cells = {"old": "component"}
+
+        tariff.set_learning_mode("control_hist")
+
+        # The old runs stay in force until the new mode has been solved; a
+        # pending solve must not create a heuristic-fallback gap.
+        assert tariff._last_shadow_run is baseline
+        assert tariff._last_component_shadow_run is component
+        assert tariff._live_policy_cells == {"old": "baseline"}
+        assert tariff._component_live_policy_cells == {"old": "component"}
+        assert tariff._shadow_force_replan is True
+        monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
+
+        result = tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        assert result[3] == "DP: Charge 7A"
+
+    def test_hybrid_mode_change_retains_the_previous_plan(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_hist")
+        today = tariff.get_current_datetime().date().isoformat()
+        old_run = {
+            "day": today,
+            "slot": 24,
+            "actions": [
+                {
+                    "slot": 24,
+                    "kind": "charge",
+                    "current_a": 7.0,
+                    "commanded_current_a": 7,
+                }
+            ],
+            "inputs": [{"slot": 24}],
+        }
+        tariff._last_shadow_run = old_run
+        tariff._live_policy_cells = {"old": "surface"}
+
+        tariff.set_hybrid_discharge_mode("aggressive")
+
+        assert tariff._last_shadow_run is old_run
+        assert tariff._live_policy_cells == {"old": "surface"}
+        assert tariff._shadow_force_replan is True
+        monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
+
+        result = tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        assert result[3] == "DP: Charge 7A"
+
+    def test_control_mode_uses_an_old_plan_that_still_covers_the_slot(
         self, tmp_path, monkeypatch
     ):
         monkeypatch.setattr(
@@ -7045,6 +7798,39 @@ class TestShadowPlannerAndEstimator:
                 }
             ],
             "inputs": [{"slot": 24}],
+        }
+        monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
+
+        result = tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        assert result[0] == ControlState.CHARGE
+        assert result[3] == "DP: Charge 7A"
+
+    def test_control_mode_rejects_a_plan_without_the_current_slot(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_hist")
+        now = tariff.get_current_datetime()
+        tariff._last_shadow_run = {
+            "day": now.date().isoformat(),
+            "slot": 23,
+            "ts": now.isoformat(),
+            "actions": [
+                {
+                    "slot": 23,
+                    "kind": "charge",
+                    "current_a": 7.0,
+                    "commanded_current_a": 7,
+                }
+            ],
+            "inputs": [{"slot": 23}],
         }
         monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
 
@@ -7449,6 +8235,53 @@ class TestShadowPlannerAndEstimator:
         }
 
         assert tariff.learning_preview_label() == "DP: Charge 7A"
+
+    def test_dp_label_shows_live_policy_action_not_recorded_path(
+        self,
+    ):
+        tariff = _build_tariff()
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=10, second=0, microsecond=0
+        )
+        tariff.set_time_functions(datetime_func=lambda: fixed)
+        tariff._learning_mode = "control_comp"
+        tariff._shadow_enabled = True
+        tariff._last_shadow_slot = 24
+        # The recorded path was solved with an aggressive gate, but the live
+        # policy lookup at the current SoC is conservative.
+        tariff._last_dp_action = {
+            "slot": 24,
+            "kind": "follow_bidirectional_conservative",
+            "current_a": -0.5,
+            "current_min_a": -4.0,
+            "current_max_a": 3.0,
+        }
+        tariff._last_component_shadow_run = {
+            "day": fixed.date().isoformat(),
+            "slot": 24,
+            "actions": [
+                {
+                    "slot": 24,
+                    "kind": "follow_bidirectional_aggressive",
+                    "current_a": 0.0,
+                    "current_min_a": -4.0,
+                    "current_max_a": 3.0,
+                }
+            ],
+            "inputs": [
+                {
+                    "slot": 24,
+                    "voltage": 245.0,
+                    "min_discharge_a": 3.0,
+                    "follow_aggressive_gate_w": 25.0,
+                    "follow_conservative_gate_w": 733.0,
+                }
+            ],
+        }
+
+        assert tariff.learning_preview_label() == (
+            "DP: Bidir solar from +3A house cons from 733W"
+        )
 
     def test_disabled_shadow_planner_records_nothing(self, tmp_path):
         tariff = _build_tariff()
@@ -8311,7 +9144,7 @@ class TestIdleOcppWindow:
         assert window[0].strftime("%H:%M") == "12:00"
         assert window[1].strftime("%H:%M") == "13:00"
 
-    def test_dp_mode_does_not_use_an_expired_retained_plan(
+    def test_dp_mode_uses_an_old_plan_that_covers_the_slot(
         self, agile_tariff, monkeypatch
     ):
         monkeypatch.setattr(config, "OCPP_IDLE_ENABLED", True)
@@ -8327,7 +9160,108 @@ class TestIdleOcppWindow:
         run["ts"] = (now - timedelta(hours=3)).isoformat()
         agile_tariff._last_shadow_run = run
 
+        window = agile_tariff.idle_ocpp_window(now)
+
+        assert window is not None
+        assert window[0].strftime("%H:%M") == "11:30"
+        assert window[1].strftime("%H:%M") == "13:00"
+
+    def test_dp_mode_does_not_use_a_plan_without_the_current_slot(
+        self, agile_tariff, monkeypatch
+    ):
+        monkeypatch.setattr(config, "OCPP_IDLE_ENABLED", True)
+        agile_tariff._learning_mode = "control_hist"
+        agile_tariff._planned_slot_actions = {24: "idle"}
+        agile_tariff._last_shadow_slot = 23
+        run = self._dp_run(
+            agile_tariff, 23, idle_slots={23, 24, 25}
+        )
+        run["actions"] = [
+            action
+            for action in run["actions"]
+            if action.get("slot") != 24
+        ]
+        now = agile_tariff.get_current_datetime().replace(
+            hour=12, minute=5, second=0, microsecond=0
+        )
+        agile_tariff._last_shadow_run = run
+
         assert agile_tariff.idle_ocpp_window(now) is None
+
+    @staticmethod
+    def _policy_cells(kind):
+        from evse_controller.planner.dp import PolicyCell, PolicyOption
+
+        option = PolicyOption(
+            kind=kind,
+            current_a=0.0,
+            ac_power_kw=0.0,
+            soc_after=0.0,
+            immediate_cost_p=0.0,
+            future_cost_p=0.0,
+            total_cost_p=0.0,
+            policy_cost_p=0.0,
+        )
+        return tuple(
+            PolicyCell(
+                slot=0,
+                state_index=index,
+                soc_percent=index * 0.1,
+                action=option,
+                cost_to_go_p=0.0,
+                advantage_p=None,
+                second_best_p=None,
+                target_reachable=True,
+            )
+            for index in range(1001)
+        )
+
+    def test_live_policy_idle_arms_ocpp_despite_non_idle_recorded_path(
+        self, agile_tariff, monkeypatch
+    ):
+        """A 26% SoC policy cell can be idle after a 35% solve wasn't.
+
+        The recorded run path still says follow_house_conservative, but the
+        live component policy loses headroom as the SoC estimate falls and
+        switches to idle.  The OCPP idle handoff must follow the live policy
+        action that the controller is actually executing.
+        """
+        from evse_controller.planner.soc_estimator import SocEstimator
+
+        monkeypatch.setattr(config, "OCPP_IDLE_ENABLED", True)
+        agile_tariff._learning_mode = "control_comp"
+        agile_tariff._shadow_enabled = True
+        today = agile_tariff.get_current_datetime().date()
+        now = agile_tariff.get_current_datetime().replace(
+            hour=12, minute=5, second=0, microsecond=0
+        )
+        agile_tariff._soc_estimator = SocEstimator(
+            26.4,
+            capacity_kwh=agile_tariff.SOC_CAPACITY_KWH,
+            at=now,
+        )
+        agile_tariff._last_reported_soc = 26.0
+        agile_tariff._last_component_shadow_run = self._dp_run(
+            agile_tariff, 24, idle_slots=set()
+        )
+        agile_tariff._component_live_policy_cells = {
+            (today, 24): self._policy_cells("idle"),
+            (today, 25): self._policy_cells("idle"),
+            (today, 26): self._policy_cells("charge"),
+        }
+        monkeypatch.setattr(agile_tariff, "_shadow_plan", lambda *args: None)
+
+        result = agile_tariff.get_control_state(
+            create_test_state(26), 12 * 60
+        )
+
+        assert result[0] == ControlState.DORMANT
+        assert result[3] == "DP: Idle"
+        window = agile_tariff.idle_ocpp_window(now)
+
+        assert window is not None
+        assert window[0].strftime("%H:%M") == "12:00"
+        assert window[1].strftime("%H:%M") == "13:00"
 
     def test_dp_fallback_uses_the_heuristic_idle_window(
         self, agile_tariff, monkeypatch
@@ -8408,6 +9342,48 @@ class TestIdleOcppWindow:
             base.replace(minute=5, second=1)
         ) is not None
 
+    def test_idle_ocpp_plan_ready_follows_the_selected_plan(
+        self, agile_tariff
+    ):
+        now = agile_tariff.get_current_datetime().replace(
+            hour=12, minute=5, second=0, microsecond=0
+        )
+        agile_tariff._learning_mode = "control_comp"
+        agile_tariff._last_component_shadow_run = None
+        agile_tariff._last_dp_blocked = False
+        assert agile_tariff.idle_ocpp_plan_ready(now) is False
+
+        # A restart's first blocked DP attempt with unknown SoC sets the
+        # blocked flag before any heuristic plan exists; it must stay pending.
+        agile_tariff._last_dp_blocked = True
+        agile_tariff._last_plan_slot = -1
+        agile_tariff._last_plan_soc = -1
+        agile_tariff._planned_slot_actions = {}
+        assert agile_tariff.idle_ocpp_plan_ready(now) is False
+        agile_tariff._last_plan_slot = 24
+        assert agile_tariff.idle_ocpp_plan_ready(now) is False
+        agile_tariff._last_plan_slot = -1
+        agile_tariff._last_plan_soc = 29.0
+        agile_tariff._planned_slot_actions = {24: "charge"}
+        assert agile_tariff.idle_ocpp_plan_ready(now) is True
+        agile_tariff._last_dp_blocked = False
+        agile_tariff._planned_slot_actions = {}
+
+        agile_tariff._last_component_shadow_run = self._dp_run(
+            agile_tariff, 24, idle_slots={24}
+        )
+        assert agile_tariff.idle_ocpp_plan_ready(now) is True
+
+        agile_tariff._learning_mode = "preview"
+        agile_tariff._planned_slot_actions = {}
+        agile_tariff._last_plan_slot = -1
+        agile_tariff._last_plan_soc = -1
+        assert agile_tariff.idle_ocpp_plan_ready(now) is False
+        agile_tariff._last_plan_slot = 24
+        assert agile_tariff.idle_ocpp_plan_ready(now) is False
+        agile_tariff._last_plan_soc = 29.0
+        assert agile_tariff.idle_ocpp_plan_ready(now) is True
+
     def test_idle_source_follows_the_control_selection(self, agile_tariff):
         agile_tariff._learning_mode = "preview"
         assert agile_tariff.idle_ocpp_source() == "heuristic"
@@ -8428,6 +9404,9 @@ class TestVehicleReturn:
         agile_tariff._last_plan_soc = 28
         agile_tariff._prev_battery_level = 28
         agile_tariff._last_dp_action = {"kind": "idle"}
+        old_run = {"slot": 24, "actions": [{"slot": 24, "kind": "idle"}]}
+        agile_tariff._last_shadow_run = old_run
+        agile_tariff._live_policy_cells = {"old": "surface"}
 
         agile_tariff.note_vehicle_returned()
 
@@ -8438,6 +9417,10 @@ class TestVehicleReturn:
         assert agile_tariff._last_plan_soc == -1
         assert agile_tariff._prev_battery_level == -1
         assert agile_tariff._last_dp_action is None
+        # Keep the old run in force until the re-anchored replacement is
+        # solved; a pending replan must not cause a heuristic-fallback gap.
+        assert agile_tariff._last_shadow_run is old_run
+        assert agile_tariff._live_policy_cells == {"old": "surface"}
 
     def test_departure_clears_the_soc_estimate(self, agile_tariff):
         from evse_controller.planner.soc_estimator import SocEstimator
@@ -8471,6 +9454,7 @@ class TestVehicleReturn:
         from evse_controller.planner.soc_estimator import SocEstimator
 
         agile_tariff._shadow_enabled = True
+        agile_tariff._shadow_force_replan = False
         agile_tariff._record_soc_history = lambda now: None
         now = agile_tariff.get_current_datetime()
         agile_tariff._soc_estimator = SocEstimator(
@@ -8487,6 +9471,7 @@ class TestVehicleReturn:
         assert agile_tariff._soc_estimator.soc_percent == pytest.approx(
             22.0
         )
+        assert agile_tariff._shadow_force_replan is False
 
     def test_disconnected_state_clears_the_estimate(self, agile_tariff):
         from evse_controller.planner.soc_estimator import SocEstimator
@@ -8505,7 +9490,7 @@ class TestVehicleReturn:
 
         assert agile_tariff._soc_estimator is None
 
-    def test_ocpp_transition_disconnected_state_is_ignored(
+    def test_ocpp_handoff_disconnected_state_is_ignored(
         self, agile_tariff, monkeypatch
     ):
         from evse_controller.planner.soc_estimator import SocEstimator
@@ -8524,22 +9509,52 @@ class TestVehicleReturn:
         state = create_test_state(94)
         state.evse_state = EvseState.FREERUN
         state._actual_modbus_state = EvseState.DISCONNECTED
+        retained_run = {"slot": 23, "trigger": "initial"}
+        agile_tariff._last_component_shadow_run = retained_run
+        agile_tariff._last_shadow_run = retained_run
+        agile_tariff._shadow_force_replan = False
 
+        # OCPP stays enabled for longer than the switch-blanking window and
+        # the Wallbox keeps reporting raw 0 in FREERUN.  That is a phantom,
+        # not a departure: the SoC estimate and retained DP run must survive.
         monkeypatch.setattr(
-            module, "_ocpp_transition_blanking", lambda: True
+            module, "_ocpp_transition_blanking", lambda: False
+        )
+        monkeypatch.setattr(
+            module, "_ocpp_handoff_active", lambda: True
         )
         agile_tariff._update_soc_estimator(state, now)
         assert agile_tariff._soc_estimator is not None
+        assert agile_tariff._last_component_shadow_run is retained_run
+        assert agile_tariff._last_shadow_run is retained_run
+        assert agile_tariff._shadow_force_replan is False
 
-        # Once the switch-blanking window ends the same reading is a real
-        # disconnect and still clears the estimate.
+        # Once OCPP releases the charger the same reading is a real
+        # disconnect and clears the estimate.
         monkeypatch.setattr(
-            module, "_ocpp_transition_blanking", lambda: False
+            module, "_ocpp_handoff_active", lambda: False
         )
         agile_tariff._update_soc_estimator(state, now)
         assert agile_tariff._soc_estimator is None
 
-    def test_ocpp_transition_disconnect_does_not_complete_readiness(
+    def test_ocpp_handoff_active_includes_confirmed_ocpp_state(
+        self, agile_tariff, monkeypatch
+    ):
+        from evse_controller.drivers.evse.ocpp_manager import ocpp_manager
+        from evse_controller.tariffs.octopus import (
+            ioctgo_with_agile_outgoing as module,
+        )
+
+        monkeypatch.setattr(
+            module, "_ocpp_transition_blanking", lambda: False
+        )
+        monkeypatch.setattr(ocpp_manager, "get_state", lambda: True)
+        assert module._ocpp_handoff_active() is True
+
+        monkeypatch.setattr(ocpp_manager, "get_state", lambda: False)
+        assert module._ocpp_handoff_active() is False
+
+    def test_ocpp_handoff_disconnect_does_not_complete_readiness(
         self, agile_tariff, monkeypatch
     ):
         from evse_controller.ev_readiness import EvReadinessTarget
@@ -8559,7 +9574,7 @@ class TestVehicleReturn:
             lambda target_id=None: completed.append(target_id) or True,
         )
         monkeypatch.setattr(
-            module, "_ocpp_transition_blanking", lambda: True
+            module, "_ocpp_handoff_active", lambda: True
         )
         state = create_test_state(90)
         state.evse_state = EvseState.DISCONNECTED
@@ -8570,8 +9585,109 @@ class TestVehicleReturn:
         assert completed == []
 
         monkeypatch.setattr(
-            module, "_ocpp_transition_blanking", lambda: False
+            module, "_ocpp_handoff_active", lambda: False
         )
         agile_tariff.get_control_state(state, 12 * 60)
 
         assert completed == [target.id]
+
+
+def test_tariff_uses_current_vehicle_profile_capacity():
+    from evse_controller.vehicle_profiles import vehicle_profiles
+
+    vehicle_profiles.request_change(
+        label="40 kWh Leaf", nominal_capacity_kwh=40
+    )
+    profile = vehicle_profiles.complete_pending_change()
+
+    tariff = _build_tariff()
+
+    assert tariff.VEHICLE_ID == profile["id"]
+    assert tariff.BATTERY_CAPACITY_KWH == pytest.approx(39.0)
+    assert tariff.SOC_CAPACITY_KWH == pytest.approx(31.2)
+    assert tariff.EFFICIENCY_MODEL.capacity_kwh == pytest.approx(31.2)
+
+
+def test_apply_vehicle_profile_resets_ledger_and_dp_state(agile_tariff):
+    from evse_controller.planner.soc_estimator import SocEstimator
+    from evse_controller.vehicle_profiles import vehicle_profiles
+
+    agile_tariff._bank_dc_kwh = 12.0
+    agile_tariff._bank_cost_gbp = 1.5
+    agile_tariff._bank_seeded = True
+    agile_tariff._exported_slots = [3]
+    agile_tariff._saved_today_gbp = 0.4
+    agile_tariff._saved_by_slot_gbp[2] = 0.4
+    agile_tariff._soc_estimator = SocEstimator(
+        55.0, agile_tariff.SOC_CAPACITY_KWH
+    )
+    agile_tariff._last_shadow_run = {"run": 1}
+    agile_tariff._last_component_shadow_run = {"run": 2}
+    agile_tariff._live_policy_cells = {1: []}
+    agile_tariff._component_live_policy_cells = {1: []}
+    agile_tariff._shadow_force_replan = False
+    snapshot = agile_tariff.vehicle_state_snapshot()
+    assert snapshot["ledger"]["dc_kwh"] == pytest.approx(12.0)
+
+    vehicle_profiles.request_change(
+        label="Replacement Leaf",
+        nominal_capacity_kwh=62,
+        notes="same physical pack",
+    )
+    profile = vehicle_profiles.complete_pending_change(
+        archived_ledger=snapshot
+    )
+
+    agile_tariff.apply_vehicle_profile(profile)
+
+    assert agile_tariff.BATTERY_CAPACITY_KWH == pytest.approx(59.0)
+    assert agile_tariff.SOC_CAPACITY_KWH == pytest.approx(47.2)
+    assert agile_tariff.EFFICIENCY_MODEL.capacity_kwh == pytest.approx(47.2)
+    assert agile_tariff._bank_dc_kwh == 0.0
+    assert agile_tariff._bank_cost_gbp == 0.0
+    assert agile_tariff._bank_seeded is False
+    assert agile_tariff._exported_slots == []
+    assert agile_tariff._saved_today_gbp == 0.0
+    assert agile_tariff._saved_by_slot_gbp == [0.0] * 48
+    assert agile_tariff._soc_estimator is None
+    assert agile_tariff._last_shadow_run is None
+    assert agile_tariff._last_component_shadow_run is None
+    assert agile_tariff._live_policy_cells is None
+    assert agile_tariff._shadow_force_replan is True
+    assert vehicle_profiles.profiles()[0]["archived_ledger"] == snapshot
+
+
+def test_apply_vehicle_calibration_preserves_ledger(agile_tariff):
+    from evse_controller.vehicle_profiles import vehicle_profiles
+
+    agile_tariff._bank_dc_kwh = 12.0
+    agile_tariff._bank_cost_gbp = 1.5
+    agile_tariff._bank_seeded = True
+    agile_tariff._last_shadow_run = {"run": 1}
+    agile_tariff._shadow_force_replan = False
+
+    vehicle_profiles.request_change(
+        label="Replacement Leaf",
+        nominal_capacity_kwh=62,
+        soh_percent=90.56,
+    )
+    profile = vehicle_profiles.complete_pending_change()
+    agile_tariff.apply_vehicle_profile(profile)
+    agile_tariff._bank_dc_kwh = 12.0
+    agile_tariff._bank_cost_gbp = 1.5
+    agile_tariff._bank_seeded = True
+
+    updated = vehicle_profiles.update_current_capacity(soh_percent=92.0)
+    agile_tariff.apply_vehicle_calibration(updated)
+
+    expected = 59.0 * 0.8846 * 0.92
+    assert agile_tariff.SOC_CAPACITY_KWH == pytest.approx(
+        expected, abs=0.002
+    )
+    assert agile_tariff.EFFICIENCY_MODEL.capacity_kwh == pytest.approx(
+        expected, abs=0.002
+    )
+    assert agile_tariff._bank_dc_kwh == pytest.approx(12.0)
+    assert agile_tariff._bank_cost_gbp == pytest.approx(1.5)
+    assert agile_tariff._bank_seeded is True
+    assert agile_tariff._shadow_force_replan is True

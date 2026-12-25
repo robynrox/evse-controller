@@ -30,11 +30,13 @@ DEFAULT_CONFIG = {
                     "name": "Primary Channel 1",
                     "abbreviation": "Pri1",
                     "in_use": True,
+                    "power_scale": 1.0,
                 },
                 "channel2": {
                     "name": "Primary Channel 2",
                     "abbreviation": "Pri2",
                     "in_use": True,
+                    "power_scale": 1.0,
                 },
             },
             "secondary": {
@@ -42,11 +44,13 @@ DEFAULT_CONFIG = {
                     "name": "Secondary Channel 1",
                     "abbreviation": "Sec1",
                     "in_use": True,
+                    "power_scale": 1.0,
                 },
                 "channel2": {
                     "name": "Secondary Channel 2",
                     "abbreviation": "Sec2",
                     "in_use": True,
+                    "power_scale": 1.0,
                 },
             },
         },

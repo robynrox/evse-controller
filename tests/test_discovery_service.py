@@ -152,6 +152,53 @@ def test_explicit_networks_are_passed_to_the_scanner(monkeypatch):
     assert captured["networks"] == ["10.0.0.0/24", "192.168.1.0/24"]
 
 
+def test_default_scan_network_is_used_when_nothing_is_configured(
+    monkeypatch,
+):
+    captured = {}
+
+    class _CaptureDiscovery(_FakeDiscovery):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            captured["networks"] = self.extra_networks
+
+    monkeypatch.delenv("EVSE_SCAN_NETWORKS", raising=False)
+    monkeypatch.setattr(
+        service_module,
+        "_load_discovery",
+        lambda: (
+            lambda **kwargs: _CaptureDiscovery(**kwargs),
+            SimpleNamespace,
+        ),
+    )
+    monkeypatch.setattr(
+        service_module, "_configured_networks", lambda: []
+    )
+
+    service = DiscoveryService()
+    started = service.start()
+    state = _wait(service)
+
+    assert started["networks"] == ["192.168.1.0/24"]
+    assert state["networks"] == ["192.168.1.0/24"]
+    assert captured["networks"] == ["192.168.1.0/24"]
+
+
+def test_default_scan_networks_can_be_overridden_by_environment(monkeypatch):
+    monkeypatch.setenv(
+        "EVSE_SCAN_NETWORKS", "10.0.0.0/24, 192.168.2.0/24"
+    )
+    assert service_module.default_scan_networks() == [
+        "10.0.0.0/24",
+        "192.168.2.0/24",
+    ]
+
+    monkeypatch.setenv("EVSE_SCAN_NETWORKS", "not-a-network")
+    assert service_module.default_scan_networks() == [
+        "192.168.1.0/24"
+    ]
+
+
 def test_configured_networks_follow_resolved_device_addresses(monkeypatch):
     class _FakeConfig:
         WALLBOX_URL = "WB123456.ultrahub"

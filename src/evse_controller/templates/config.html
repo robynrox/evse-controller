@@ -5,9 +5,161 @@
 <style>
     /* Override the default body styles for config page */
     body {
-        margin: 20px auto;
-        padding: 0 20px;
-        /* Different padding for config page */
+        max-width: 1440px;
+        margin: 18px auto;
+        padding: 0 22px 32px;
+    }
+
+    .config-main [hidden],
+    .config-nav [hidden] {
+        display: none !important;
+    }
+
+    .config-main .config-section {
+        background: #fff;
+        border: 1px solid #dfe4ea;
+        border-radius: 8px;
+        padding: 18px 20px;
+        margin-bottom: 16px;
+    }
+    .config-main .config-section > h2:first-child {
+        margin-top: 0;
+        font-size: 1.25rem;
+    }
+    .config-main .config-section h3 {
+        margin-top: 22px;
+    }
+    .simulator-settings {
+        background: #f4f8fd;
+        border: 1px solid #cfe0f2;
+        border-radius: 6px;
+        padding: 12px 14px;
+        margin-bottom: 16px;
+    }
+    .simulator-settings h3 {
+        margin: 0 0 10px;
+        font-size: 1rem;
+    }
+    .wallbox-simulator-disabled {
+        opacity: 0.55;
+    }
+
+    #configForm > button[type="submit"] {
+        position: sticky;
+        bottom: 12px;
+        z-index: 4;
+        padding: 10px 18px;
+        border: 0;
+        border-radius: 6px;
+        background: #0b5cad;
+        color: #fff;
+        font-size: 14px;
+        font-weight: 700;
+        cursor: pointer;
+        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.2);
+    }
+    #configForm > button[type="submit"]:hover {
+        background: #084a8a;
+    }
+    #configForm > button[type="submit"]:focus-visible {
+        outline: 2px solid #0b5cad;
+        outline-offset: 2px;
+    }
+
+    .config-nav {
+        grid-area: nav;
+        position: sticky;
+        top: 12px;
+        max-height: calc(100vh - 24px);
+        overflow-y: auto;
+        background: #fff;
+        border: 1px solid #dfe4ea;
+        border-radius: 8px;
+        padding: 12px;
+    }
+    .config-search-label {
+        display: block;
+        margin: 0 0 6px;
+        color: #56606b;
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+    }
+    #config-search {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 8px 10px;
+        border: 1px solid #cbd3dc;
+        border-radius: 6px;
+        font-size: 14px;
+    }
+    #config-search:focus {
+        outline: 2px solid #0b5cad;
+        outline-offset: 1px;
+    }
+    .config-search-status {
+        margin: 7px 0 0;
+        color: #56606b;
+        font-size: 12px;
+        line-height: 1.35;
+    }
+    .config-search-status:empty {
+        display: none;
+    }
+    .config-tab-list {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        margin-top: 12px;
+    }
+    .config-tab {
+        width: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 9px 10px;
+        border: 0;
+        border-radius: 6px;
+        background: transparent;
+        color: #34404b;
+        font: inherit;
+        font-size: 14px;
+        text-align: left;
+        cursor: pointer;
+    }
+    .config-tab:hover {
+        background: #eef4f9;
+    }
+    .config-tab[aria-selected="true"] {
+        background: #0b5cad;
+        color: #fff;
+        font-weight: 700;
+    }
+    .config-tab:focus-visible {
+        outline: 2px solid #0b5cad;
+        outline-offset: 2px;
+    }
+    .config-tab.config-tab-empty {
+        opacity: 0.45;
+    }
+    .config-tab[aria-selected="true"].config-tab-empty {
+        opacity: 1;
+    }
+    .config-tab-count {
+        min-width: 20px;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: #e2e8ef;
+        color: #34404b;
+        font-size: 11px;
+        font-weight: 700;
+        text-align: center;
+    }
+    .config-tab[aria-selected="true"] .config-tab-count {
+        background: rgba(255, 255, 255, 0.24);
+        color: #fff;
     }
 
     /* Channel configuration styles */
@@ -101,14 +253,17 @@
 
     .config-layout {
         display: grid;
-        grid-template-columns: minmax(0, 1fr) 310px;
+        grid-template-columns: 220px minmax(0, 1fr) 300px;
+        grid-template-areas: "nav main aside";
         gap: 18px;
         align-items: start;
     }
     .config-main {
+        grid-area: main;
         min-width: 0;
     }
     .config-aside {
+        grid-area: aside;
         position: sticky;
         top: 12px;
     }
@@ -165,15 +320,35 @@
     .setup-missing .setup-item-label {
         color: #8a4b00;
     }
-    @media (max-width: 1100px) {
+    @media (max-width: 1180px) {
         .config-layout {
-            display: flex;
-            flex-direction: column;
+            grid-template-columns: 200px minmax(0, 1fr);
+            grid-template-areas:
+                "nav main"
+                "aside aside";
         }
         .config-aside {
-            order: -1;
             position: static;
-            margin-bottom: 14px;
+        }
+    }
+    @media (max-width: 760px) {
+        body {
+            padding: 0 12px 24px;
+        }
+        .config-layout {
+            grid-template-columns: 1fr;
+            grid-template-areas:
+                "nav"
+                "main"
+                "aside";
+        }
+        .config-nav {
+            position: static;
+            max-height: none;
+        }
+        .config-tab-list {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
         }
     }
 </style>
@@ -220,14 +395,17 @@
     </div>
     <div class="form-row">
         <div>
-            <label for="discovery-networks">Extra networks (optional)</label>
+            <label for="discovery-networks">Scan networks</label>
             <input type="text" id="discovery-networks"
+                   value="{{ default_discovery_networks or '192.168.1.0/24' }}"
                    placeholder="192.168.1.0/24">
             <small>
-                Leave blank to scan the local interfaces plus the networks of
-                the configured Wallbox and Shelly addresses. Useful in a
-                container or on a VLAN. A busy Wallbox may need a second scan
-                if it is missing.
+                Defaults to 192.168.1.0/24 so a fresh container can find
+                devices on a typical home LAN even though Docker's bridge
+                hides the LAN interface. Change it for another subnet;
+                space/comma-separated networks are allowed. Configured
+                Wallbox and Shelly addresses are scanned as well. A busy
+                Wallbox may need a second scan if it is missing.
             </small>
         </div>
     </div>
@@ -235,22 +413,123 @@
 </div>
 
 <div class="config-layout">
+<nav class="config-nav" id="config-nav" aria-label="Configuration categories">
+    <label class="config-search-label" for="config-search">Find a setting</label>
+    <input type="search" id="config-search" placeholder="Search settings…"
+           autocomplete="off" aria-controls="configForm">
+    <p id="config-search-status" class="config-search-status"
+       role="status" aria-live="polite"></p>
+    <div class="config-tab-list" role="tablist" aria-orientation="vertical">
+        <button type="button" class="config-tab" role="tab"
+                id="config-tab-wallbox" data-config-tab="wallbox"
+                aria-controls="wallbox" aria-selected="true">
+            <span>Wallbox</span><span class="config-tab-count" hidden></span>
+        </button>
+        <button type="button" class="config-tab" role="tab"
+                id="config-tab-shelly" data-config-tab="shelly"
+                aria-controls="shelly" aria-selected="false" tabindex="-1">
+            <span>Shelly &amp; monitors</span><span class="config-tab-count" hidden></span>
+        </button>
+        <button type="button" class="config-tab" role="tab"
+                id="config-tab-ev" data-config-tab="ev"
+                aria-controls="ev-consumption" aria-selected="false" tabindex="-1">
+            <span>EV &amp; charging</span><span class="config-tab-count" hidden></span>
+        </button>
+        <button type="button" class="config-tab" role="tab"
+                id="config-tab-battery" data-config-tab="battery"
+                aria-controls="soc-floors" aria-selected="false" tabindex="-1">
+            <span>Battery &amp; SoC</span><span class="config-tab-count" hidden></span>
+        </button>
+        <button type="button" class="config-tab" role="tab"
+                id="config-tab-tariff" data-config-tab="tariff"
+                aria-controls="tariff-prices" aria-selected="false" tabindex="-1">
+            <span>Tariff &amp; pricing</span><span class="config-tab-count" hidden></span>
+        </button>
+        <button type="button" class="config-tab" role="tab"
+                id="config-tab-control" data-config-tab="control"
+                aria-controls="learning-mode" aria-selected="false" tabindex="-1">
+            <span>Learning &amp; DP</span><span class="config-tab-count" hidden></span>
+        </button>
+        <button type="button" class="config-tab" role="tab"
+                id="config-tab-ocpp" data-config-tab="ocpp"
+                aria-controls="ocpp-idle" aria-selected="false" tabindex="-1">
+            <span>OCPP handoff</span><span class="config-tab-count" hidden></span>
+        </button>
+        <button type="button" class="config-tab" role="tab"
+                id="config-tab-integrations" data-config-tab="integrations"
+                aria-controls="influxdb-config" aria-selected="false" tabindex="-1">
+            <span>Integrations</span><span class="config-tab-count" hidden></span>
+        </button>
+        <button type="button" class="config-tab" role="tab"
+                id="config-tab-system" data-config-tab="system"
+                aria-controls="dashboard-config" aria-selected="false" tabindex="-1">
+            <span>Dashboard &amp; logs</span><span class="config-tab-count" hidden></span>
+        </button>
+    </div>
+</nav>
 <div class="config-main">
 <form id="configForm" method="POST">
-    <div class="config-section" id="wallbox">
+    <div class="config-section" id="wallbox" data-config-group="wallbox">
         <h2>Wallbox Configuration</h2>
+        {% set simulator_on = config.wallbox.get('use_simulator', False) %}
+        <div class="form-group">
+            <label class="checkbox-label">
+                <input type="checkbox" id="wallbox_use_simulator"
+                       name="wallbox[use_simulator]"
+                       {% if simulator_on %}checked{% endif %}>
+                Use Wallbox simulator (dry run — no live Wallbox connection)
+            </label>
+            <small>
+                Runs the simulated Wallbox so you can observe learning,
+                pricing and load-follow behaviour without controlling real
+                hardware. Live-connection fields below are disabled and kept
+                for when you switch back.
+            </small>
+        </div>
+        <div id="wallbox-simulator-settings" class="simulator-settings"
+             {% if not simulator_on %}hidden{% endif %}>
+            <h3>Simulator settings</h3>
+            <div class="form-group">
+                <label for="simulator_initial_battery_level">Initial battery level (%):</label>
+                <input type="number" id="simulator_initial_battery_level"
+                       name="simulator[initial_battery_level]"
+                       value="{{ config.wallbox.simulator.initial_battery_level }}"
+                       min="0" max="100" step="0.1"
+                       {% if not simulator_on %}disabled{% endif %}>
+            </div>
+            <div class="form-group">
+                <label for="simulator_battery_capacity">Battery capacity (kWh):</label>
+                <input type="number" id="simulator_battery_capacity"
+                       name="simulator[battery_capacity]"
+                       value="{{ config.wallbox.simulator.battery_capacity_kwh }}"
+                       min="1" max="1000" step="0.1"
+                       {% if not simulator_on %}disabled{% endif %}>
+            </div>
+            <div class="form-group">
+                <label for="simulator_speed">Simulation speed (1 = real time, 60 = 60×):</label>
+                <input type="number" id="simulator_speed"
+                       name="simulator[speed]"
+                       value="{{ config.wallbox.simulator.simulation_speed }}"
+                       min="1" max="10000" step="1"
+                       {% if not simulator_on %}disabled{% endif %}>
+            </div>
+        </div>
         <div class="form-group">
             <label for="wallbox_url">Wallbox address (IP or hostname):</label>
-            <input type="text" id="wallbox_url" name="wallbox[url]" value="{{ config.wallbox.url }}" required>
+            <input type="text" id="wallbox_url" name="wallbox[url]"
+                   value="{{ config.wallbox.url }}" required
+                   {% if simulator_on %}disabled{% endif %}>
             <button type="button" class="test-connection" data-kind="wallbox"
-                    data-source="wallbox_url" data-result="wallbox-test-result">Test</button>
+                    data-source="wallbox_url" data-result="wallbox-test-result"
+                    {% if simulator_on %}disabled{% endif %}>Test</button>
             <span id="wallbox-test-result" class="connection-result"></span>
         </div>
         <div class="form-group">
             <label for="wallbox_hostname">Fallback hostname (optional):</label>
             <input type="text" id="wallbox_hostname" name="wallbox[address][hostname]"
                    value="{{ config.wallbox.address.hostname }}"
-                   placeholder="WB123456.local">
+                   placeholder="WB123456.local"
+                   {% if simulator_on %}disabled{% endif %}>
             <small>
                 The stable name to resolve if the IP above stops responding.
                 The IP is preferred while it works; a verified fallback updates
@@ -261,7 +540,8 @@
             <label>
                 <input type="checkbox" id="wallbox_prefer_ip"
                        name="wallbox[address][prefer_ip]"
-                       {% if config.wallbox.address.prefer_ip %}checked{% endif %}>
+                       {% if config.wallbox.address.prefer_ip %}checked{% endif %}
+                       {% if simulator_on %}disabled{% endif %}>
                 Prefer the IP address while it is healthy
             </label>
         </div>
@@ -269,22 +549,27 @@
             <label for="wallbox_identity">Wallbox serial/identity (optional):</label>
             <input type="text" id="wallbox_identity" name="wallbox[address][identity]"
                    value="{{ config.wallbox.address.identity }}"
-                   placeholder="123456">
+                   placeholder="123456"
+                   {% if simulator_on %}disabled{% endif %}>
             <small>Used to verify a fallback address; derived from the hostname when possible.</small>
         </div>
         <div class="form-group">
             <label for="wallbox_username">Username (for auto-restart and OCPP state read/write functions):</label>
-            <input type="text" id="wallbox_username" name="wallbox[username]" value="{{ config.wallbox.username }}">
+            <input type="text" id="wallbox_username" name="wallbox[username]"
+                   value="{{ config.wallbox.username }}"
+                   {% if simulator_on %}disabled{% endif %}>
         </div>
         <div class="form-group">
             <label for="wallbox_password">Password (for auto-restart and OCPP state read/write functions):</label>
-            <input type="password" id="wallbox_password" name="wallbox[password]" value="{{ config.wallbox.password }}"
-                autocomplete="off">
+            <input type="password" id="wallbox_password" name="wallbox[password]"
+                   value="{{ config.wallbox.password }}" autocomplete="off"
+                   {% if simulator_on %}disabled{% endif %}>
         </div>
         <div class="form-group">
             <label for="wallbox_serial">Serial Number:</label>
-            <input type="number" id="wallbox_serial" name="wallbox[serial]" value="{{ config.wallbox.serial }}"
-                class="no-spinner">
+            <input type="number" id="wallbox_serial" name="wallbox[serial]"
+                   value="{{ config.wallbox.serial }}" class="no-spinner"
+                   {% if simulator_on %}disabled{% endif %}>
         </div>
         {% if hardware_limits is defined %}
         <div class="form-group">
@@ -315,6 +600,7 @@
                     <input type="checkbox" id="wallbox_limit_override"
                            name="wallbox[limit_override]"
                            {% if config.wallbox.limit_override %}checked{% endif %}
+                           {% if simulator_on %}disabled{% endif %}
                            onchange="if (this.checked) { return confirm('Allow the configured currents and export power to exceed the detected hardware limits? Only do this if the detected register value is known to be wrong. The charger will still apply its own protection.'); }">
                     Override detected limits with the configured values
                 </label>
@@ -357,9 +643,36 @@
                 supply.
             </small>
         </div>
+        <details class="advanced-settings">
+            <summary>Advanced: start/stop hysteresis</summary>
+            <div class="form-group">
+                <label class="checkbox-label">
+                    <input type="checkbox" id="start_stop_hysteresis_enabled"
+                           name="wallbox[start_stop_hysteresis_enabled]"
+                           {% if config.wallbox.start_stop_hysteresis_enabled %}checked{% endif %}>
+                    Enable start/stop hysteresis
+                </label>
+            </div>
+            <div class="form-group">
+                <label for="start_stop_hysteresis_a">Start/Stop Hysteresis (A):</label>
+                <input type="number" id="start_stop_hysteresis_a" name="wallbox[start_stop_hysteresis_a]"
+                    value="{{ config.wallbox.start_stop_hysteresis_a }}" min="0" max="32" step="0.05">
+                <small>
+                    Extra house import (discharge) or solar surplus (charge)
+                    required before a stopped direction starts. Once running,
+                    the Wallbox returns to 0 A at the normal activation
+                    threshold. In signed house power the two directions are
+                    opposite: discharge needs more positive import to start,
+                    charging needs more negative export/surplus to start. This
+                    only separates the turn-on and turn-off decisions; it does
+                    not damp moves between non-zero current levels. Default
+                    0.2 A (about 48 W at 240 V).
+                </small>
+            </div>
+        </details>
     </div>
 
-    <div class="config-section" id="ev-consumption">
+    <div class="config-section" id="ev-consumption" data-config-group="ev">
         <h2>EV Consumption</h2>
         <p>
             Used to estimate how much battery energy an EV Away trip will use.
@@ -392,7 +705,7 @@
         </div>
     </div>
 
-    <div class="config-section" id="shelly">
+    <div class="config-section" id="shelly" data-config-group="shelly">
         <h2>Shelly Configuration</h2>
         <div class="form-group">
             <label for="shelly_url">Shelly 1 address (IP or hostname):</label>
@@ -554,6 +867,34 @@
         </div>
         {% endif %}
 
+        <details class="advanced-settings" id="shelly-channel-calibration">
+            <summary>Advanced: Shelly channel power calibration</summary>
+            <p>
+                Each channel's reported watts and accumulated energy are
+                multiplied by this factor before they are used anywhere. The
+                default is 1.0 (no correction). Use it when a CT clamp is the
+                wrong size: for example, enter 2.0 if the channel reads half
+                the true power, or 0.5 if it reads double.
+            </p>
+            {% for device, device_label in [('primary', 'Shelly 1'), ('secondary', 'Shelly 2')] %}
+                {% if device == 'primary' or config.shelly.secondary_url %}
+                {% for channel in [1, 2] %}
+                {% set channel_key = 'channel' ~ channel %}
+                <div class="form-group">
+                    <label for="{{ device }}_{{ channel_key }}_power_scale">
+                        {{ device_label }} Channel {{ channel }} scaling factor:
+                    </label>
+                    <input type="number"
+                           id="{{ device }}_{{ channel_key }}_power_scale"
+                           name="shelly[channels][{{ device }}][{{ channel_key }}][power_scale]"
+                           value="{{ config.shelly.channels[device][channel_key].power_scale }}"
+                           min="0.01" max="100" step="0.01" required>
+                </div>
+                {% endfor %}
+                {% endif %}
+            {% endfor %}
+        </details>
+
         <!-- Device Assignment -->
         <h3 id="device-assignment">Device Assignment</h3>
         <p>
@@ -627,7 +968,7 @@
         </div>
     </div>
 
-    <div class="config-section">
+    <div class="config-section" id="influxdb-config" data-config-group="integrations">
         <h2>InfluxDB Configuration</h2>
         <div class="form-group">
             <label class="checkbox-label">
@@ -657,7 +998,7 @@
         </div>
     </div>
 
-    <div class="config-section">
+    <div class="config-section" id="mqtt-config" data-config-group="integrations">
         <h2>MQTT Configuration</h2>
         <div class="form-group">
             <label for="mqtt_broker">MQTT Broker URL (leave blank if not used):</label>
@@ -686,7 +1027,7 @@
         </div>
     </div>
 
-    <div class="config-section">
+    <div class="config-section" id="charging-behaviour" data-config-group="ev">
         <h2>Charging behaviour</h2>
         {% if is_cosy %}
         <div class="form-group">
@@ -709,7 +1050,7 @@
         </div>
     </div>
 
-    <div class="config-section">
+    <div class="config-section" id="logging-config" data-config-group="system">
         <h2>Logging Configuration</h2>
         <div class="form-group">
             <label for="file_logging">File Logging Level:</label>
@@ -740,7 +1081,7 @@
     </div>
 
     {% if is_agile_import or effective_export_source == 'agile' %}
-    <div class="config-section">
+    <div class="config-section" id="octopus-agile" data-config-group="tariff">
         <h2>Octopus Agile (optional)</h2>
         <p>Used only when Agile import or Agile Outgoing is selected.</p>
         <div class="form-group">
@@ -775,20 +1116,13 @@
 
     {% endif %}
 
-    <div class="config-section" id="soc-floors">
+    <div class="config-section" id="soc-floors" data-config-group="battery">
         <h2>Battery and SoC limits</h2>
         <p>
             The absolute limits apply to all charging and discharging. The
             buffer and bulk bands are the operational envelopes inside them;
             the absolute limits always win.
         </p>
-        <div class="form-group">
-            <label for="ioctgo_battery_capacity_kwh">Vehicle Battery Capacity (kWh):</label>
-            <input type="number" id="ioctgo_battery_capacity_kwh" name="tariffs.ioctgo[battery_capacity_kwh]"
-                   value="{{ config.tariffs.ioctgo.battery_capacity_kwh }}" min="10" max="200" step="0.1">
-            <small>Set to 30, 40 or 59 for Nissan's Leaf and e-NV200 vehicles.</small>
-        </div>
-
         <h3>Absolute limits</h3>
         <div class="form-group">
             <label for="min_discharge_percent">Absolute discharge floor — all discharge and export (%):</label>
@@ -841,7 +1175,7 @@
         </div>
     </div>
 
-    <div class="config-section">
+    <div class="config-section" id="smart-tariff" data-config-group="tariff">
         <h2>Smart tariff tuning</h2>
         <p>These settings tune the shared heuristic and DP. The defaults are sensible for most installations.</p>
         <div class="form-group">
@@ -877,7 +1211,7 @@
     </div>
 
     {% if is_iog %}
-    <div class="config-section">
+    <div class="config-section" id="ocpp-idle" data-config-group="ocpp">
         <h2>Idle OCPP handoff</h2>
         <p>
             When the plan has a run of idle slots, hand the Wallbox to the
@@ -909,7 +1243,7 @@
     </div>
     {% endif %}
 
-    <div class="config-section" id="tariff-prices">
+    <div class="config-section" id="tariff-prices" data-config-group="tariff">
         <h2>Tariff prices</h2>
         <p>
             Choose the preset that matches your supplier product. The preset
@@ -1087,7 +1421,7 @@
     </div>
 
     {% if is_iog %}
-    <div class="config-section">
+    <div class="config-section" id="ocpp-auto" data-config-group="ocpp">
         <h2>Automatic OCPP handoff</h2>
         <p>
             Periodically hand the Wallbox to the supplier's OCPP schedule.
@@ -1142,7 +1476,7 @@
     </div>
     {% endif %}
 
-    <div class="config-section" id="learning-mode">
+    <div class="config-section" id="learning-mode" data-config-group="control">
         <h2>Learning mode</h2>
         <p>
             Learning mode uses dynamic programming (DP) to plan from measured
@@ -1184,22 +1518,24 @@
             </small>
         </div>
         <div class="form-group">
-            <label for="hybrid_discharge">Discharge follow arcs</label>
+            <label for="hybrid_discharge">Floor-plus-follow discharge arcs</label>
             <select id="hybrid_discharge" name="learning[hybrid_discharge]">
                 <option value="off"
                     {% if config.learning.get('hybrid_discharge', 'off') == 'off' %}selected{% endif %}>
-                    Off — normal fixed and pure-follow arcs only
+                    Off — fixed and gated follow arcs only
                 </option>
                 <option value="aggressive"
                     {% if config.learning.get('hybrid_discharge', 'off') == 'aggressive' %}selected{% endif %}>
-                    On — unconditional floor-plus-follow
+                    On — add unconditional floor-plus-follow arcs
                 </option>
             </select>
             <small>
-                The discharge follow arc always discharges at the selected
-                floor and follows the house load above it, using the +0.5A
-                aggressive bias. It is planned only when the DP's expected
-                cost improves. Default is off.
+                Fixed charge/discharge arcs and gated house/solar follow arcs
+                are always available to the DP. This option adds an extra
+                floor-plus-follow arc for each candidate discharge floor: it
+                always discharges at least the floor and follows the house
+                load upward using the +0.5A aggressive bias. It is chosen only
+                when its expected cost is lower. Default is off.
             </small>
         </div>
         {% if config.learning.get('mode', 'preview') in ('control_hist', 'control_comp') %}
@@ -1274,9 +1610,39 @@
                 </small>
             </div>
         </details>
+        <details class="advanced-settings">
+            <summary>Advanced: DP SoC grid resolution</summary>
+            <div class="form-group">
+                <label for="planner_soc_step_percent">
+                    SoC grid resolution for the DP planner:
+                </label>
+                <select id="planner_soc_step_percent"
+                        name="planner[soc_step_percent]">
+                    <option value="0.1"
+                            {% if config.planner.soc_step_percent == 0.1 %}selected{% endif %}>
+                        0.1% — 1001 states per slot (default, finest)
+                    </option>
+                    <option value="0.5"
+                            {% if config.planner.soc_step_percent == 0.5 %}selected{% endif %}>
+                        0.5% — 201 states per slot (faster)
+                    </option>
+                    <option value="1"
+                            {% if config.planner.soc_step_percent == 1.0 %}selected{% endif %}>
+                        1% — 101 states per slot (fastest)
+                    </option>
+                </select>
+                <small>
+                    The default 0.1% keeps the integer-current transitions
+                    best resolved; 0.5% and 1% solve faster but can round
+                    different currents onto the same SoC step. The policy
+                    report displays 1% / 0.5% resolutions. The planner takes
+                    the new resolution at its next solve.
+                </small>
+            </div>
+        </details>
     </div>
 
-    <div class="config-section">
+    <div class="config-section" id="dashboard-config" data-config-group="system">
         <h2>Dashboard</h2>
         <div class="form-group">
             <label for="ui_button_style">Command button style</label>
@@ -1298,7 +1664,7 @@
         </div>
     </div>
 
-    <div class="config-section">
+    <div class="config-section" id="weather-config" data-config-group="integrations">
         <h2>Weather (optional)</h2>
         {% set weather = config.get('weather', {}) %}
         <p>
@@ -1349,7 +1715,7 @@
         </div>
     </div>
 
-    <div class="config-section">
+    <div class="config-section" id="live-model-fit" data-config-group="integrations">
         <h2>Automatic live model fit (optional)</h2>
         {% set live_model = config.get('live_model', {}) %}
         <p>
@@ -1399,7 +1765,7 @@
         </div>
     </div>
 
-    <div class="config-section">
+    <div class="config-section" id="local-weather" data-config-group="integrations">
         <h2>Local weather observations (optional)</h2>
         {% set local_weather = config.get('local_weather', {}) %}
         <p>
@@ -1440,6 +1806,143 @@
 
     <button type="submit">Save Configuration</button>
 </form>
+
+    {% set vp = vehicle_profile if vehicle_profile is defined and vehicle_profile else {} %}
+    {% set vp_label = vp.get('label') or 'Vehicle 1' %}
+    {% set vp_nominal = vp.get('nominal_capacity_kwh', 59) %}
+    {% set vp_normalized = vp.get('normalized_capacity_kwh', 59) %}
+    {% set vp_effective = vp.get('effective_soc_capacity_kwh', 48.292) %}
+    {% set vp_soh = vp.get('soh_percent') %}
+    {% set vp_status = vp.get('calibration_status', 'measured') %}
+    {% set pending = vehicle_pending_change if vehicle_pending_change is defined else none %}
+    {% set history = vehicle_history if vehicle_history is defined else [] %}
+    <div class="config-section" id="vehicle-profile" data-config-group="battery">
+        <h2>Vehicle profile</h2>
+        <p>
+            Site data — load profile, solar/heat-pump forecasts, tariffs and
+            planner history — is kept across cars. Vehicle-specific capacity,
+            calibration, SoC estimate and stored-energy ledger belong to the
+            active vehicle profile. A change is an explicit, rare event.
+        </p>
+        <div class="notification">
+            Current vehicle: <strong>{{ vp_label }}</strong><br>
+            Nominal capacity: {{ '%.1f'|format(vp_nominal|float) }} kWh
+            (reference class {{ '%.1f'|format(vp_normalized|float) }} kWh) ·
+            effective dashboard-SoC capacity:
+            {{ '%.3f'|format(vp_effective|float) }} kWh ·
+            calibration: {{ vp_status }}
+            {% if vp_soh %} · SOH {{ '%.2f'|format(vp_soh|float) }}%{% endif %}
+        </div>
+        <form method="POST" action="/config/vehicle/calibrate">
+            <div class="form-group">
+                <label for="vehicle_calibration_soh">LeafSpy SOH (%):</label>
+                <input type="number" id="vehicle_calibration_soh"
+                       name="vehicle[soh_percent]" required
+                       min="0.1" max="100" step="0.01"
+                       value="{{ '%.2f'|format(vp_soh|float) if vp_soh else '' }}">
+                <small>
+                    Recalculates the active vehicle's effective dashboard
+                    capacity as normalised usable capacity × 0.8846 × SOH.
+                    The stored-energy ledger is preserved; the SoC estimate
+                    and retained DP plan are re-anchored.
+                </small>
+            </div>
+            <button type="submit">Update capacity from SOH</button>
+        </form>
+        {% if pending %}
+        <div class="notification">
+            <strong>Pending vehicle change:</strong>
+            {{ pending.get('label') }} · nominal
+            {{ '%.1f'|format(pending.get('nominal_capacity_kwh', 0)|float) }} kWh
+            (reference
+            {{ '%.1f'|format(pending.get('normalized_capacity_kwh', 0)|float) }}
+            kWh) · provisional effective
+            {{ '%.2f'|format(pending.get('effective_soc_capacity_kwh', 0)|float) }}
+            kWh.<br>
+            Unplug the current car and plug in the new one. The change
+            completes when the new vehicle reconnect is confirmed. The old
+            ledger is archived; the SoC estimate, ledger and retained DP plan
+            are reset.
+        </div>
+        <form method="POST" action="/config/vehicle/cancel">
+            <button type="submit">Cancel pending vehicle change</button>
+        </form>
+        {% else %}
+        <form method="POST" action="/config/vehicle/change">
+            <div class="form-group">
+                <label for="vehicle_change_label">New vehicle label:</label>
+                <input type="text" id="vehicle_change_label"
+                       name="vehicle[label]" required maxlength="80"
+                       placeholder="e.g. 2022 Leaf replacement">
+            </div>
+            <div class="form-group">
+                <label for="vehicle_change_nominal">Nominal battery capacity (kWh):</label>
+                <input type="number" id="vehicle_change_nominal"
+                       name="vehicle[nominal_capacity_kwh]"
+                       required min="0.1" max="300" step="0.1">
+                <small>
+                    Enter the marketed pack size. Leaf/e-NV200 40 kWh maps to
+                    the 39 kWh reference class and 62/60 kWh maps to 59 kWh;
+                    30 kWh stays 30 kWh. Other sizes are accepted and scaled
+                    directly. Without SOH the provisional effective dashboard
+                    capacity is 80% of the normalised size: 30 → 24.0,
+                    39/40 → 31.2, 59/62 → 47.2 kWh. With LeafSpy SOH it is
+                    normalised × 0.8846 × SOH (for example 59 kWh at 90.56%
+                    SOH → 47.26 kWh).
+                </small>
+            </div>
+            <div class="form-group">
+                <label for="vehicle_change_soh">LeafSpy SOH (%) (optional):</label>
+                <input type="number" id="vehicle_change_soh"
+                       name="vehicle[soh_percent]"
+                       min="0.1" max="100" step="0.01"
+                       placeholder="e.g. 90.56">
+                <small>
+                    Optional. Used to seed the effective dashboard capacity
+                    from the measured SOH relationship.
+                </small>
+            </div>
+            <div class="form-group">
+                <label for="vehicle_change_notes">Notes (optional):</label>
+                <textarea id="vehicle_change_notes" name="vehicle[notes]"
+                          rows="2" maxlength="500"></textarea>
+            </div>
+            <div class="form-group">
+                <label class="checkbox-label">
+                    <input type="checkbox" id="vehicle_change_confirm"
+                           name="confirm_vehicle_change" value="yes" required>
+                    I understand this archives the current vehicle profile,
+                    resets the SoC estimate, stored-energy ledger and retained
+                    DP plan, and cancels any active one-off EV readiness target.
+                </label>
+            </div>
+            <button type="submit">Change vehicle</button>
+            <small>
+                {% if pending %}A change is already pending.{% endif %}
+                Guard: if the car is currently connected the change is armed
+                and applied only after the old car is unplugged and the new
+                car's reconnect is confirmed. If no car is connected it
+                applies immediately.
+            </small>
+        </form>
+        {% endif %}
+        {% if history|length > 1 %}
+        <div class="form-group">
+            <label>Vehicle history (newest first):</label>
+            <ul>
+                {% for item in history %}
+                <li>
+                    {{ item.get('label') or item.get('id') }}
+                    · nominal {{ '%.1f'|format(item.get('nominal_capacity_kwh', 0)|float) }} kWh
+                    · effective {{ '%.3f'|format(item.get('effective_soc_capacity_kwh', 0)|float) }} kWh
+                    {% if item.get('started_at') %}· started {{ item.get('started_at') }}{% endif %}
+                    {% if item.get('ended_at') %}· ended {{ item.get('ended_at') }}{% endif %}
+                </li>
+                {% endfor %}
+            </ul>
+        </div>
+        {% endif %}
+    </div>
 </div>
 <aside class="config-aside">
     <div class="setup-checklist" id="config-setup-checklist">
@@ -1495,6 +1998,15 @@
     function setFieldValue(fieldId, value) {
         const field = document.getElementById(fieldId);
         if (!field) return;
+        if (fieldId === 'wallbox_url') {
+            const simulator = document.getElementById(
+                'wallbox_use_simulator'
+            );
+            if (simulator && simulator.checked) {
+                simulator.checked = false;
+                applyWallboxSimulatorState();
+            }
+        }
         field.value = value;
         field.focus();
     }
@@ -1825,8 +2337,15 @@
         const wallboxState = wallboxNode
             ? wallboxNode.dataset.connection
             : '';
-        const simulator = wallbox.toLowerCase() === 'simulator';
-        if (!wallbox) {
+        const simulatorToggle = document.getElementById(
+            'wallbox_use_simulator'
+        );
+        const simulator = Boolean(
+            simulatorToggle && simulatorToggle.checked
+        ) || wallbox.toLowerCase() === 'simulator';
+        if (simulator) {
+            setupSet('wallbox', true, 'Simulator (testing)');
+        } else if (!wallbox) {
             setupSet('wallbox', false, 'Enter the Wallbox address');
         } else if (wallboxState === 'failed') {
             setupSet(
@@ -1834,8 +2353,6 @@
                 false,
                 'Wallbox test failed — check the address'
             );
-        } else if (simulator) {
-            setupSet('wallbox', true, 'Simulator (testing)');
         } else if (wallboxState === 'ok') {
             setupSet(
                 'wallbox',
@@ -1916,13 +2433,365 @@
         }
     }
 
+    function applyWallboxSimulatorState() {
+        const toggle = document.getElementById('wallbox_use_simulator');
+        if (!toggle) return;
+        const on = toggle.checked;
+        const liveIds = [
+            'wallbox_url', 'wallbox_hostname', 'wallbox_prefer_ip',
+            'wallbox_identity', 'wallbox_username', 'wallbox_password',
+            'wallbox_serial', 'wallbox_limit_override'
+        ];
+        liveIds.forEach(id => {
+            const element = document.getElementById(id);
+            if (!element) return;
+            element.disabled = on;
+            const group = element.closest('.form-group');
+            if (group) {
+                group.classList.toggle(
+                    'wallbox-simulator-disabled', on
+                );
+            }
+        });
+        const testButton = document.querySelector(
+            '#wallbox .test-connection[data-kind="wallbox"]'
+        );
+        if (testButton) testButton.disabled = on;
+        const settings = document.getElementById(
+            'wallbox-simulator-settings'
+        );
+        if (settings) {
+            settings.hidden = !on;
+            settings.querySelectorAll('input, select').forEach(element => {
+                element.disabled = !on;
+            });
+        }
+    }
+
     const configForm = document.getElementById('configForm');
     if (configForm) {
         configForm.querySelectorAll('input, select').forEach(element => {
             element.addEventListener('input', setupUpdate);
             element.addEventListener('change', setupUpdate);
         });
+        const simulatorToggle = document.getElementById(
+            'wallbox_use_simulator'
+        );
+        if (simulatorToggle) {
+            simulatorToggle.addEventListener(
+                'change', applyWallboxSimulatorState
+            );
+        }
+        applyWallboxSimulatorState();
     }
     setupUpdate();
 </script>
+
+<script>
+(function () {
+    const form = document.getElementById('configForm');
+    const nav = document.getElementById('config-nav');
+    if (!form || !nav) return;
+    const configMain = form.closest('.config-main') || form.parentElement;
+
+    const ACTIVE_TAB_KEY = 'evse-config-active-tab';
+    function readActiveTab() {
+        try {
+            return String(localStorage.getItem(ACTIVE_TAB_KEY) || '');
+        } catch (error) {
+            return '';
+        }
+    }
+    function rememberActiveTab(group) {
+        try {
+            if (group) localStorage.setItem(ACTIVE_TAB_KEY, group);
+        } catch (error) {
+            // Private mode or storage disabled: keep the in-memory tab only.
+        }
+    }
+
+    const tabs = Array.from(nav.querySelectorAll('[data-config-tab]'));
+    const searchInput = document.getElementById('config-search');
+    const searchStatus = document.getElementById('config-search-status');
+    const sections = Array.from(
+        configMain.querySelectorAll('.config-section[data-config-group]')
+    );
+    const detailsNodes = Array.from(
+        configMain.querySelectorAll('.config-section details')
+    );
+
+    const sectionsByGroup = new Map();
+    sections.forEach(section => {
+        const group = section.dataset.configGroup;
+        if (!sectionsByGroup.has(group)) sectionsByGroup.set(group, []);
+        sectionsByGroup.get(group).push(section);
+    });
+
+    const availableTabs = tabs.filter(
+        tab => sectionsByGroup.has(tab.dataset.configTab)
+    );
+    tabs.forEach(tab => {
+        if (!sectionsByGroup.has(tab.dataset.configTab)) {
+            tab.hidden = true;
+        }
+    });
+
+    const entries = [];
+    function normalise(value) {
+        return String(value || '')
+            .toLowerCase()
+            .replace(/\s+/g, ' ')
+            .trim();
+    }
+
+    configMain.querySelectorAll('.config-section .form-group').forEach(element => {
+        const section = element.closest('.config-section[data-config-group]');
+        if (!section) return;
+        const pieces = [
+            element.textContent || '',
+            (section.querySelector('h2') || {}).textContent || '',
+        ];
+        element.querySelectorAll('input, select, textarea').forEach(control => {
+            pieces.push(
+                control.id || '',
+                control.name || '',
+                control.getAttribute('placeholder') || '',
+                control.getAttribute('aria-label') || ''
+            );
+            if (control.tagName === 'SELECT') {
+                Array.from(control.options || []).forEach(option => {
+                    pieces.push(option.textContent || '');
+                });
+            }
+        });
+        entries.push({
+            element: element,
+            section: section,
+            group: section.dataset.configGroup,
+            text: normalise(pieces.join(' ')),
+        });
+    });
+
+    let activeTab = availableTabs.length
+        ? availableTabs[0].dataset.configTab
+        : '';
+    const rememberedTab = readActiveTab();
+    if (
+        rememberedTab &&
+        availableTabs.some(tab => tab.dataset.configTab === rememberedTab)
+    ) {
+        activeTab = rememberedTab;
+    }
+    let searchActive = false;
+
+    function showTab(group, remember = true) {
+        if (!sectionsByGroup.has(group)) {
+            group = availableTabs.length
+                ? availableTabs[0].dataset.configTab
+                : '';
+        }
+        activeTab = group;
+        if (remember) rememberActiveTab(group);
+        tabs.forEach(tab => {
+            const selected = tab.dataset.configTab === group;
+            tab.setAttribute('aria-selected', selected ? 'true' : 'false');
+            tab.tabIndex = selected ? 0 : -1;
+        });
+        sections.forEach(section => {
+            section.hidden = section.dataset.configGroup !== group;
+        });
+    }
+
+    function clearSearchState() {
+        if (!searchActive) return;
+        entries.forEach(entry => { entry.element.hidden = false; });
+        detailsNodes.forEach(details => {
+            if (details.dataset.searchRestoreOpen !== undefined) {
+                details.open = details.dataset.searchRestoreOpen === 'true';
+                delete details.dataset.searchRestoreOpen;
+            }
+        });
+        searchActive = false;
+    }
+
+    function applySearch(rawQuery) {
+        const query = normalise(rawQuery);
+        if (!query) {
+            clearSearchState();
+            if (searchStatus) searchStatus.textContent = '';
+            tabs.forEach(tab => {
+                tab.classList.remove('config-tab-empty');
+                const badge = tab.querySelector('.config-tab-count');
+                if (badge) {
+                    badge.hidden = true;
+                    badge.textContent = '';
+                }
+            });
+            showTab(activeTab);
+            return;
+        }
+
+        if (!searchActive) {
+            detailsNodes.forEach(details => {
+                details.dataset.searchRestoreOpen = details.open
+                    ? 'true'
+                    : 'false';
+            });
+            searchActive = true;
+        }
+
+        const tokens = query.split(' ').filter(Boolean);
+        const groupCounts = new Map();
+        const matchedSections = new Set();
+        let matchCount = 0;
+
+        entries.forEach(entry => {
+            const matched = tokens.every(
+                token => entry.text.includes(token)
+            );
+            entry.element.hidden = !matched;
+            if (!matched) return;
+            matchCount += 1;
+            matchedSections.add(entry.section);
+            groupCounts.set(
+                entry.group,
+                (groupCounts.get(entry.group) || 0) + 1
+            );
+        });
+
+        sections.forEach(section => {
+            section.hidden = !matchedSections.has(section);
+        });
+        detailsNodes.forEach(details => {
+            const hasVisible = Array.from(
+                details.querySelectorAll('.form-group')
+            ).some(element => !element.hidden);
+            details.open = hasVisible;
+        });
+        tabs.forEach(tab => {
+            if (tab.hidden) return;
+            const count = groupCounts.get(tab.dataset.configTab) || 0;
+            tab.classList.toggle('config-tab-empty', count === 0);
+            const badge = tab.querySelector('.config-tab-count');
+            if (badge) {
+                badge.hidden = count === 0;
+                badge.textContent = count ? String(count) : '';
+            }
+        });
+        if (searchStatus) {
+            searchStatus.textContent = matchCount
+                ? `${matchCount} matching setting${matchCount === 1 ? '' : 's'}.`
+                : `No settings match “${rawQuery.trim()}”.`;
+        }
+    }
+
+    function revealAnchorTarget(anchorId) {
+        if (!anchorId) return false;
+        let target;
+        try {
+            target = document.getElementById(decodeURIComponent(anchorId));
+        } catch (error) {
+            target = document.getElementById(anchorId);
+        }
+        if (!target || !configMain.contains(target)) return false;
+        const section = target.closest('.config-section[data-config-group]');
+        if (!section) return false;
+        if (searchInput && searchInput.value) {
+            searchInput.value = '';
+            applySearch('');
+        }
+        showTab(section.dataset.configGroup);
+        requestAnimationFrame(() => {
+            target.scrollIntoView({block: 'start'});
+        });
+        return true;
+    }
+
+    tabs.forEach(tab => {
+        tab.addEventListener('click', () => {
+            if (searchInput && searchInput.value) {
+                searchInput.value = '';
+                applySearch('');
+            }
+            showTab(tab.dataset.configTab);
+        });
+    });
+
+    const tabList = nav.querySelector('.config-tab-list');
+    if (tabList) {
+        tabList.addEventListener('keydown', event => {
+            const keys = ['ArrowDown', 'ArrowUp', 'Home', 'End'];
+            if (!keys.includes(event.key)) return;
+            const visible = tabs.filter(tab => !tab.hidden);
+            if (!visible.length) return;
+            const current = visible.indexOf(document.activeElement);
+            let next = current < 0 ? 0 : current;
+            if (event.key === 'ArrowDown') {
+                next = (next + 1) % visible.length;
+            } else if (event.key === 'ArrowUp') {
+                next = (next - 1 + visible.length) % visible.length;
+            } else if (event.key === 'Home') {
+                next = 0;
+            } else if (event.key === 'End') {
+                next = visible.length - 1;
+            }
+            event.preventDefault();
+            visible[next].focus();
+            visible[next].click();
+        });
+    }
+
+    if (searchInput) {
+        searchInput.addEventListener('input', () => {
+            applySearch(searchInput.value);
+        });
+        searchInput.addEventListener('keydown', event => {
+            if (event.key === 'Escape' && searchInput.value) {
+                searchInput.value = '';
+                applySearch('');
+                searchInput.focus();
+            }
+        });
+    }
+
+    configMain.addEventListener('invalid', event => {
+        const target = event.target;
+        if (!target || !target.closest) return;
+        const section = target.closest('.config-section[data-config-group]');
+        if (!section) return;
+        if (searchInput && searchInput.value) {
+            searchInput.value = '';
+            applySearch('');
+        }
+        showTab(section.dataset.configGroup);
+        const details = target.closest('details');
+        if (details) details.open = true;
+    }, true);
+
+    window.addEventListener('hashchange', () => {
+        revealAnchorTarget(location.hash.slice(1));
+    });
+    document.addEventListener('click', event => {
+        const link = event.target.closest
+            ? event.target.closest('a[href^="#"]')
+            : null;
+        if (!link) return;
+        const targetId = link.getAttribute('href').slice(1);
+        if (!targetId) return;
+        if (revealAnchorTarget(targetId)) {
+            event.preventDefault();
+            history.replaceState(null, '', '#' + targetId);
+        }
+    });
+
+    if (location.hash) {
+        if (!revealAnchorTarget(location.hash.slice(1))) {
+            showTab(activeTab);
+        }
+    } else {
+        showTab(activeTab);
+    }
+})();
+</script>
+
 {% endblock %}

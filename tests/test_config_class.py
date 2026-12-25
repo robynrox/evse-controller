@@ -436,16 +436,23 @@ class TestConfig:
         assert config.get_channel_name("primary", 1) == "Channel 1"
         assert config.get_channel_abbreviation("primary", 1) == "Ch1"
         assert config.is_channel_in_use("primary", 1) is True
+        assert config.get_channel_power_scale("primary", 1) == pytest.approx(1.0)
 
         # Test setting channel properties
         config.set_channel_name("primary", 1, "Solar Panel")
         config.set_channel_abbreviation("primary", 1, "SP1")
         config.set_channel_in_use("primary", 1, False)
+        config.set_channel_power_scale("primary", 1, 2.5)
 
         # Verify the changes
         assert config.get_channel_name("primary", 1) == "Solar Panel"
         assert config.get_channel_abbreviation("primary", 1) == "SP1"
         assert config.is_channel_in_use("primary", 1) is False
+        assert config.get_channel_power_scale("primary", 1) == pytest.approx(2.5)
+        with pytest.raises(ValueError, match="greater than 0"):
+            config.set_channel_power_scale("primary", 1, 0)
+        with pytest.raises(ValueError, match="number"):
+            config.set_channel_power_scale("primary", 1, "bad")
 
     def test_channel_dict_fills_a_partial_configuration(self):
         """A wizard-created partial channel map must still render fully."""
@@ -467,9 +474,11 @@ class TestConfig:
         channels = config.as_dict()["shelly"]["channels"]
 
         assert channels["primary"]["channel1"]["name"] == "Grid"
+        assert channels["primary"]["channel1"]["power_scale"] == pytest.approx(1.0)
         assert channels["primary"]["channel2"]["name"] == "Channel 2"
         assert channels["secondary"]["channel1"]["in_use"] is True
         assert channels["secondary"]["channel2"]["abbreviation"] == "Ch2"
+        assert channels["secondary"]["channel2"]["power_scale"] == pytest.approx(1.0)
 
     def test_ev_consumption_defaults_and_clamping(self):
         config = Config()
@@ -1216,6 +1225,28 @@ class TestExplicitSocFloors:
 
         config.READINESS_GUARD_SLOTS = 2.6
         assert config.READINESS_GUARD_SLOTS == 3
+
+    def test_planner_soc_step_defaults_to_point_one_and_accepts_all_options(
+        self,
+    ):
+        config = self._config()
+
+        assert config.PLANNER_SOC_STEP_PERCENT == 0.1
+        assert (
+            config.as_dict()["planner"]["soc_step_percent"] == 0.1
+        )
+
+        config.PLANNER_SOC_STEP_PERCENT = 0.5
+        assert config.PLANNER_SOC_STEP_PERCENT == 0.5
+
+        config.PLANNER_SOC_STEP_PERCENT = 1
+        assert config.PLANNER_SOC_STEP_PERCENT == 1.0
+
+        config.PLANNER_SOC_STEP_PERCENT = 0.3
+        assert config.PLANNER_SOC_STEP_PERCENT == 0.1
+
+        config.PLANNER_SOC_STEP_PERCENT = 0.1
+        assert config.PLANNER_SOC_STEP_PERCENT == 0.1
 
 
 class TestWeatherConfig:

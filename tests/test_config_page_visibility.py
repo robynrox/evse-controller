@@ -66,8 +66,42 @@ def test_discovery_and_connection_tests_are_on_the_config_page(app):
     assert 'id="discovery-start"' in body
     assert 'id="discovery-results"' in body
     assert 'id="discovery-networks"' in body
+    assert 'value="192.168.1.0/24"' in body
     assert 'data-kind="wallbox"' in body
     assert body.count('data-kind="shelly"') >= 2
+
+
+def test_wallbox_simulator_checkbox_and_settings_are_on_the_config_page(
+    app, monkeypatch
+):
+    monkeypatch.setattr(config, "USE_WALLBOX_SIMULATOR", False)
+    body = _render(app, "iog_agile")
+    assert 'id="wallbox_use_simulator"' in body
+    assert 'name="wallbox[use_simulator]"' in body
+    assert 'id="wallbox-simulator-settings"' in body
+    assert 'name="simulator[initial_battery_level]"' in body
+    assert 'name="simulator[battery_capacity]"' in body
+    assert 'name="simulator[speed]"' in body
+    assert "Use Wallbox simulator" in body
+
+    monkeypatch.setattr(config, "USE_WALLBOX_SIMULATOR", True)
+    body = _render(app, "iog_agile")
+    checkbox = re.search(
+        r'<input[^>]*id="wallbox_use_simulator"[^>]*>', body, re.S
+    )
+    assert checkbox is not None
+    assert "checked" in checkbox.group(0)
+    url_input = re.search(
+        r'<input[^>]*id="wallbox_url"[^>]*>', body, re.S
+    )
+    assert url_input is not None
+    assert "disabled" in url_input.group(0)
+    assert 'id="wallbox-simulator-settings"' in body
+    assert "hidden" not in re.search(
+        r'<div[^>]*id="wallbox-simulator-settings"[^>]*>',
+        body,
+        re.S,
+    ).group(0)
 
 
 def test_config_sections_have_checklist_anchors(app):
@@ -126,6 +160,30 @@ def test_ev_consumption_fields_are_visible(app):
     assert 'id="ev_miles_per_kwh"' in body
     assert 'id="ev_away_margin_percent"' in body
     assert "miles/kWh" in body
+
+
+def test_start_stop_hysteresis_is_advanced_and_populated(app):
+    body = _render(app, "iog_agile")
+
+    assert "Advanced: start/stop hysteresis" in body
+    assert 'name="wallbox[start_stop_hysteresis_enabled]"' in body
+    assert 'name="wallbox[start_stop_hysteresis_a]"' in body
+    assert _field_value(body, "start_stop_hysteresis_a") == "0.2"
+
+
+def test_shelly_channel_power_scaling_is_advanced_and_populated(app):
+    body = _render(app, "iog_agile")
+
+    assert "Advanced: Shelly channel power calibration" in body
+    assert (
+        'name="shelly[channels][primary][channel1][power_scale]"' in body
+    )
+    assert (
+        'name="shelly[channels][primary][channel2][power_scale]"' in body
+    )
+    assert _field_value(body, "primary_channel1_power_scale") == "1.0"
+    assert _field_value(body, "primary_channel2_power_scale") == "1.0"
+    assert "CT clamp" in body
 
 
 def test_soc_floors_are_visible_and_populated(app):
@@ -250,3 +308,110 @@ def test_readiness_guard_is_a_hidden_advanced_setting(app):
     assert 'name="planner.readiness[guard_slots]"' in body
     assert 'min="1"' in body
     assert 'step="1"' in body
+
+
+def test_planner_soc_step_resolution_is_an_advanced_select(app):
+    body = _render(app, "iog_agile")
+
+    assert "Advanced: DP SoC grid resolution" in body
+    assert 'id="planner_soc_step_percent"' in body
+    assert 'name="planner[soc_step_percent]"' in body
+    assert 'value="0.1"' in body
+    assert 'value="0.5"' in body
+    assert 'value="1"' in body
+    assert "1001 states per slot" in body
+    assert "201 states per slot" in body
+    assert "101 states per slot" in body
+
+
+def test_vehicle_capacity_setting_is_replaced_by_vehicle_profile(app):
+    body = _render(app, "iog_agile")
+
+    assert 'id="ioctgo_battery_capacity_kwh"' not in body
+    assert 'name="tariffs.ioctgo[battery_capacity_kwh]"' not in body
+    assert 'id="vehicle-profile"' in body
+    assert 'name="vehicle[label]"' in body
+    assert 'name="vehicle[nominal_capacity_kwh]"' in body
+    assert 'name="vehicle[soh_percent]"' in body
+    assert 'name="confirm_vehicle_change"' in body
+    assert "/config/vehicle/change" in body
+    assert "/config/vehicle/calibrate" in body
+    assert "80% of the normalised size" in body
+
+
+def test_vehicle_profile_section_joins_category_navigation(app):
+    body = _render(app, "iog_agile")
+
+    assert 'id="vehicle-profile" data-config-group="battery"' in body
+    # The profile card has its own POST forms, so it sits after the main
+    # config form; category navigation and search must still cover it.
+    assert (
+        "configMain.querySelectorAll('.config-section[data-config-group]')"
+        in body
+    )
+    assert "configMain.contains(target)" in body
+
+
+def test_config_checklist_checks_simulator_before_an_empty_address(app):
+    body = _render(app, "iog_agile")
+
+    simulator = body.find("setupSet('wallbox', true, 'Simulator (testing)')")
+    missing = body.find("setupSet('wallbox', false, 'Enter the Wallbox address')")
+    assert simulator != -1
+    assert missing != -1
+    assert simulator < missing
+
+
+def test_config_page_has_category_navigation_and_search(app):
+    body = _render(app, "iog_agile")
+
+    assert 'id="config-nav"' in body
+    assert 'id="config-search"' in body
+    assert 'placeholder="Search settings' in body
+    assert 'id="config-search-status"' in body
+    tabs = (
+        "wallbox",
+        "shelly",
+        "ev",
+        "battery",
+        "tariff",
+        "control",
+        "ocpp",
+        "integrations",
+        "system",
+    )
+    for tab in tabs:
+        assert f'data-config-tab="{tab}"' in body
+    assert body.count('class="config-tab"') == len(tabs)
+    assert body.count("config-tab-count") >= len(tabs)
+
+
+def test_every_config_section_belongs_to_a_navigation_category(app):
+    body = _render(app, "iog_agile")
+
+    section_tags = re.findall(
+        r'<div class="config-section"[^>]*>', body
+    )
+    assert section_tags
+    assert all("data-config-group=" in tag for tag in section_tags)
+    groups = set(
+        re.findall(r'data-config-group="([^"]+)"', body)
+    )
+    tabs = set(
+        re.findall(r'data-config-tab="([^"]+)"', body)
+    )
+    assert groups <= tabs
+
+
+def test_config_navigation_script_preserves_anchor_reveals(app):
+    body = _render(app, "iog_agile")
+
+    assert "function applySearch(" in body
+    assert "function showTab(" in body
+    assert "function revealAnchorTarget(" in body
+    assert "evse-config-active-tab" in body
+    assert "rememberActiveTab" in body
+    assert "readActiveTab" in body
+    # Setup checklist links to a heading inside a category panel must reveal
+    # the panel before scrolling to the anchor.
+    assert "target.closest('.config-section[data-config-group]')" in body

@@ -31,6 +31,7 @@ def test_default_config_has_channel_structure():
     assert "name" in channel1
     assert "abbreviation" in channel1
     assert "in_use" in channel1
+    assert channel1["power_scale"] == pytest.approx(1.0)
 
     # Check secondary device channels
     assert "secondary" in DEFAULT_CONFIG["shelly"]["channels"]
@@ -71,6 +72,7 @@ def test_backward_compatibility():
     assert test_config.get_channel_name("primary", 1) == "Channel 1"  # Default name
     assert test_config.get_channel_abbreviation("primary", 1) == "Ch1"  # Default abbreviation
     assert test_config.is_channel_in_use("primary", 1) == True  # Default to True for backward compatibility
+    assert test_config.get_channel_power_scale("primary", 1) == pytest.approx(1.0)
 
 def test_save_and_load_channel_config():
     """Test saving and loading a config with channel information"""
@@ -129,8 +131,10 @@ def test_set_channel_properties():
     test_config.set_channel_name("primary", 1, "Test Channel")
     test_config.set_channel_abbreviation("primary", 1, "TC")
     test_config.set_channel_in_use("primary", 1, False)
+    test_config.set_channel_power_scale("primary", 1, 1.5)
 
     # Test that properties were set correctly
     assert test_config.get_channel_name("primary", 1) == "Test Channel"
     assert test_config.get_channel_abbreviation("primary", 1) == "TC"
     assert test_config.is_channel_in_use("primary", 1) == False
+    assert test_config.get_channel_power_scale("primary", 1) == pytest.approx(1.5)

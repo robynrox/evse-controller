@@ -222,12 +222,26 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
                 sleep_time = self._poll_interval - elapsed
                 
                 if sleep_time < 0:
-                    warning(f"Wallbox thread loop overrun by {-sleep_time:.3f} seconds")
+                    overrun = -sleep_time
+                    if overrun >= 1.0:
+                        warning(
+                            "Wallbox thread loop overrun by "
+                            f"{overrun:.3f} seconds"
+                        )
+                    else:
+                        debug(
+                            "Wallbox thread minor overrun by "
+                            f"{overrun:.3f} seconds"
+                        )
                     loop_start_time = time.time()
                 else:
                     # Guard against excessive sleep times
                     if sleep_time > self._poll_interval * 2:
-                        warning(f"Excessive sleep time calculated: {sleep_time:.3f}s. Limiting to {self._poll_interval}s")
+                        debug(
+                            "Wallbox thread sleep "
+                            f"{sleep_time:.3f}s limited to "
+                            f"{self._poll_interval}s"
+                        )
                         sleep_time = self._poll_interval
                     time.sleep(sleep_time)
                     loop_start_time += self._poll_interval

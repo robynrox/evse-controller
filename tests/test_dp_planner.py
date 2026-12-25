@@ -308,6 +308,34 @@ def test_fixed_templates_are_unique_per_soc_step():
     assert len(keys) == len(set(keys))
 
 
+def test_fixed_charge_dedupe_keeps_the_highest_current_per_soc_step():
+    p = DpPlanner(
+        capacity_kwh=44.25,
+        soc_step_percent=0.1,
+        min_current_a=3.0,
+        target_soc_percent=90.0,
+    )
+    templates = [
+        template
+        for template in p._plan_templates(
+            slot(0, max_charge=16.0, max_discharge=16.0)
+        )
+        if template.kind == "charge"
+    ]
+    charge_by_steps = {
+        template.delta_steps: template.current_a
+        for template in templates
+    }
+
+    # 15 A and 16 A both round to 3.1%; keep 16 A because it delivers more
+    # actual energy at no worse charging efficiency.  Likewise 14 A over 13 A
+    # for the 3.0% step.
+    assert charge_by_steps[31] == pytest.approx(16.0)
+    assert charge_by_steps[30] == pytest.approx(14.0)
+    assert 15.0 not in charge_by_steps.values()
+    assert 13.0 not in charge_by_steps.values()
+
+
 class _UnprunedPlanner(DpPlanner):
     """The pre-prune bidirectional filter, for an equivalence check."""
 
@@ -387,6 +415,39 @@ def test_safe_prunes_do_not_change_the_optimum(initial_soc):
         pruned_policy.policy_values, unpruned_policy.policy_values
     ):
         assert pruned_row == pytest.approx(unpruned_row)
+
+
+def test_fixed_discharge_max_only_keeps_the_maximum_fixed_current():
+    sample_slot = replace(
+        slot(0, import_p=25.0, export_p=10.0, load_kw=0.5),
+        load_samples=((0.5, 1.0),),
+        follow_hybrid_floors=((5.0, None, 0.0),),
+        max_discharge_current_a=10.0,
+    )
+
+    default_fixed = [
+        template.current_a
+        for template in planner()._action_templates(sample_slot)
+        if template.kind == "discharge"
+    ]
+    follow_first = planner(
+        fixed_discharge_max_only=True,
+        hybrid_unconditional=True,
+    )._action_templates(sample_slot)
+    fixed = [
+        template.current_a
+        for template in follow_first
+        if template.kind == "discharge"
+    ]
+    hybrids = [
+        template.floor_current_a
+        for template in follow_first
+        if template.kind == "follow_house_floor_aggressive"
+    ]
+
+    assert default_fixed == [3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
+    assert fixed == [10.0]
+    assert hybrids == [5.0]
 
 
 def test_hybrid_floor_arc_follows_above_the_floor():
@@ -715,7 +776,8 @@ def test_unreachable_target_relaxes_to_the_highest_soc():
 
 def test_unreachable_target_uses_the_full_current_when_steps_collide():
     # A 100 kWh pack makes 7-10 A round to the same 0.5% SoC step.
-    # The normal DP dedupes to the cheapest 7 A; surety must still use 10 A.
+    # The normal charge dedupe keeps the highest current, and surety also
+    # requires the maximum 10 A rather than a cheaper lower current.
     p = planner(capacity_kwh=100.0, target_soc_percent=95.0)
     slots = [slot(0, import_p=10.0, export_p=0.0, load_kw=0.0)]
 
@@ -1215,3 +1277,27 @@ class TestSoftSocBand:
 
         assert result.final_soc < 50.0
         assert result.comfort_cost_p == 0.0
+
+
+@pytest.mark.parametrize(
+    "soc_step,state_count",
+    [(0.1, 1001), (0.5, 201), (1.0, 101)],
+)
+def test_supported_soc_grid_resolutions(soc_step, state_count):
+    p = planner(soc_step_percent=soc_step, target_soc_percent=None)
+    slots = [
+        slot(0, import_p=10.0, export_p=0.0, load_kw=0.0),
+        slot(1, import_p=10.0, export_p=50.0, load_kw=0.0),
+    ]
+
+    policy = p.policy(slots, 50.0)
+    result = p.plan(slots, 50.0)
+
+    assert p._state_count + 1 == state_count
+    assert len(policy.cells) == len(slots)
+    assert all(len(row) == state_count for row in policy.cells)
+    assert result.actions
+    for action in result.actions:
+        for soc in (action.soc_before, action.soc_after):
+            index = soc / soc_step
+            assert index == pytest.approx(round(index), abs=1e-6)

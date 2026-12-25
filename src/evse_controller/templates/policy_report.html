@@ -508,8 +508,8 @@
                             {{ fmt_action_current(row.kind, row.current_a, row.current_min_a, row.current_max_a) }}
                         </td>
                         <td>{{ fmt_pct(row.soc_after) }}</td>
-                        <td>{{ '%.2f'|format(row.import_p) }}p</td>
-                        <td>{{ '%.2f'|format(row.export_p) }}p</td>
+                        <td>{% if row.import_price_known %}{{ '%.2f'|format(row.import_p) }}p{% else %}?{% endif %}</td>
+                        <td>{% if row.export_price_known %}{{ '%.2f'|format(row.export_p) }}p{% else %}?{% endif %}</td>
                         <td>{{ '%.2f'|format(row.load_kw) }} kW</td>
                         <td>{{ fmt_pence(row.value_p) }}</td>
                         <td>{{ fmt_pence(row.comfort_p) }}</td>

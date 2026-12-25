@@ -106,6 +106,11 @@ class PlannerSlot:
     #: percentage points.  Negative for an EV Away trip.  Applied to the next
     #: state for every action in the slot, including forced idle.
     exogenous_soc_delta_percent: float = 0.0
+    #: False when the tariff source had no price and a fallback was used for
+    #: the DP.  Reports show "?" instead of presenting the fallback as a known
+    #: price; a real zero price remains known.
+    import_price_known: bool = True
+    export_price_known: bool = True
 
 
 @dataclass(frozen=True)
@@ -267,6 +272,7 @@ class DpPlanner:
         voltage_v: float = VOLTAGE_V,
         hybrid_penalty_p: float = 0.0,
         hybrid_unconditional: bool = False,
+        fixed_discharge_max_only: bool = False,
         soft_soc_floor_percent: Optional[float] = None,
         soft_soc_ceiling_percent: Optional[float] = None,
         soft_soc_low_penalty_p_per_percent: float = 0.0,
@@ -350,6 +356,11 @@ class DpPlanner:
             raise ValueError("hybrid_penalty_p cannot be negative")
         self.hybrid_penalty_p = float(hybrid_penalty_p)
         self.hybrid_unconditional = bool(hybrid_unconditional)
+        # In follow-first operation only the maximum fixed discharge remains
+        # alongside the follow arcs.  Intermediate fixed currents are useful
+        # for controlled export candidates but create near-tied duplicates of
+        # floor-follow actions and cannot represent sub-slot load spikes.
+        self.fixed_discharge_max_only = bool(fixed_discharge_max_only)
         if soft_soc_floor_percent is not None and not (
             0.0 <= float(soft_soc_floor_percent) <= 100.0
         ):
@@ -1295,12 +1306,14 @@ class DpPlanner:
     def _dedupe_fixed_templates(
         templates: list[_ActionTemplate],
     ) -> list[_ActionTemplate]:
-        """Keep only the cheapest fixed current for each SoC step.
+        """Keep one fixed current for each SoC step.
 
-        Two integer currents can round to the same state-grid step.  Their
-        future value is identical, so the higher-cost one can never be part of
-        an optimal plan.  Follow arcs are left alone: their kind and floor are
-        part of the action, not just the resulting SoC.
+        Two integer currents can round to the same state-grid step.  For
+        charging, keep the highest current: it delivers more actual energy at
+        at least as good efficiency while reaching the same modelled state.
+        For discharging, keep the cheapest current.  Follow arcs are left
+        alone: their kind and floor are part of the action, not just the
+        resulting SoC.
         """
         seen: dict[tuple[str, int], int] = {}
         result: list[_ActionTemplate] = []
@@ -1313,7 +1326,20 @@ class DpPlanner:
             if index is None:
                 seen[key] = len(result)
                 result.append(template)
-            elif template.cost_p < result[index].cost_p - 1e-12:
+                continue
+            existing = result[index]
+            if template.kind == "charge":
+                better = (
+                    template.current_a > existing.current_a + 1e-12
+                    or (
+                        abs(template.current_a - existing.current_a)
+                        <= 1e-12
+                        and template.cost_p < existing.cost_p - 1e-12
+                    )
+                )
+            else:
+                better = template.cost_p < existing.cost_p - 1e-12
+            if better:
                 result[index] = template
         return result
 
@@ -1805,7 +1831,10 @@ class DpPlanner:
                     slot, float(current), charge=True
                 )
             )
-        for current in self._currents(slot.max_discharge_current_a):
+        discharge_currents = self._currents(slot.max_discharge_current_a)
+        if self.fixed_discharge_max_only and discharge_currents:
+            discharge_currents = [discharge_currents[-1]]
+        for current in discharge_currents:
             templates.append(
                 self._template_for_current(
                     slot, float(current), charge=False

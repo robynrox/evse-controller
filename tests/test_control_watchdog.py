@@ -78,6 +78,52 @@ def test_watchdog_repeats_only_after_the_repeat_interval():
     assert watchdog.check() is None
 
 
+def test_stall_report_includes_phase_history_and_context():
+    clock = _Clock()
+    watchdog = ControlLoopWatchdog(
+        clock=clock,
+        stall_seconds=10,
+        report=lambda text: None,
+        slow_report=lambda text: None,
+    )
+    watchdog.beat()
+    watchdog.set_phase("scheduler")
+    clock.value = 1
+    watchdog.set_phase("tariff")
+    watchdog.set_context(
+        slot=47, soc=62, exec_state="SMART", override="None"
+    )
+
+    clock.value = 13
+    report = watchdog.check()
+
+    assert report is not None
+    assert "CONTROL LOOP STALLED for 13s" in report
+    assert "current phase: tariff" in report
+    assert "scheduler" in report
+    assert "slot=47" in report
+    assert "soc=62" in report
+    assert "exec_state=SMART" in report
+
+
+def test_slow_phase_emits_a_warning():
+    clock = _Clock()
+    slow = []
+    watchdog = ControlLoopWatchdog(
+        clock=clock,
+        slow_phase_seconds=5,
+        report=lambda text: None,
+        slow_report=slow.append,
+    )
+    watchdog.set_phase("scheduler")
+    clock.value = 6
+    watchdog.set_phase("tariff")
+
+    assert slow
+    assert "scheduler" in slow[0]
+    assert "6.0s" in slow[0]
+
+
 def test_watchdog_thread_is_a_daemon():
     watchdog = ControlLoopWatchdog()
 

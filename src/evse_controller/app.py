@@ -30,6 +30,7 @@ from evse_controller.smart_evse_controller import (
     idle_ocpp_status,
     idle_ocpp_active,
     cancel_idle_ocpp as cancel_idle_ocpp_handoff,
+    complete_pending_vehicle_change,
     control_loop_health,
     tariffManager
 )
@@ -79,6 +80,7 @@ from evse_controller.web.battery_telemetry_routes import (
 from evse_controller.web.discovery_routes import (
     register_discovery_routes,
 )
+from evse_controller.discovery_service import default_scan_networks
 from evse_controller.web.setup_checklist import (
     build_setup_checklist,
     setup_is_incomplete,
@@ -103,6 +105,7 @@ from evse_controller.energy_sessions import (
 from evse_controller.ev_readiness import ev_readiness_store
 from evse_controller.price_tiers import PRESETS
 from evse_controller.planner.version import SOLVER_VERSION
+from evse_controller.vehicle_profiles import vehicle_profiles
 from evse_controller.build_info import current_build_info
 from evse_controller.tariffs.octopus.battery_efficiency import (
     DASHBOARD_SOC_CAPACITY_KWH,
@@ -630,32 +633,59 @@ def config_page():
         try:
             from evse_controller.utils.logging_config import info as log_info
             log_info(f"DEBUG: Config POST - form keys: {list(request.form.keys())}")
-            # Update Wallbox settings
-            config.WALLBOX_URL = request.form.get('wallbox[url]')
-            if request.form.get('wallbox[username]'):  # Only update if provided
-                config.WALLBOX_USERNAME = request.form.get('wallbox[username]')
-            if request.form.get('wallbox[password]'):  # Only update if provided
-                config.WALLBOX_PASSWORD = request.form.get('wallbox[password]')
-            serial = request.form.get('wallbox[serial]')
-            if serial:
-                config.WALLBOX_SERIAL = int(serial)
-            if 'wallbox[address][hostname]' in request.form:
-                config.WALLBOX_HOSTNAME = request.form.get(
-                    'wallbox[address][hostname]', ''
-                )
-            if 'wallbox[address][identity]' in request.form:
-                config.WALLBOX_IDENTITY = request.form.get(
-                    'wallbox[address][identity]', ''
-                )
-            if 'wallbox[address][prefer_ip]' in request.form:
-                config.WALLBOX_PREFER_IP = (
-                    request.form.get('wallbox[address][prefer_ip]') == 'on'
-                )
-            
-            # Explicit escape hatch for a capability register known to be wrong.
-            config.WALLBOX_LIMIT_OVERRIDE = (
-                request.form.get('wallbox[limit_override]') == 'on'
+            # Update Wallbox settings.  The explicit simulator checkbox
+            # disables the live-connection fields in the form; preserve the
+            # stored live address/credentials so unticking it later restores
+            # them.  A literal "simulator" URL is still accepted as a legacy
+            # spelling of the same setting.
+            use_simulator = (
+                request.form.get('wallbox[use_simulator]') == 'on'
             )
+            wallbox_url = str(
+                request.form.get('wallbox[url]') or ''
+            ).strip()
+            if wallbox_url.lower() in ('simulator', 'simulated'):
+                use_simulator = True
+                wallbox_url = ''
+            config.USE_WALLBOX_SIMULATOR = use_simulator
+            if use_simulator:
+                if wallbox_url:
+                    config.WALLBOX_URL = wallbox_url
+                else:
+                    current_url = str(config.WALLBOX_URL or '').strip()
+                    if current_url.lower() in ('simulator', 'simulated'):
+                        config.WALLBOX_URL = ''
+                        config.WALLBOX_HOSTNAME = ''
+            else:
+                if not wallbox_url:
+                    raise ValueError(
+                        "Enter a Wallbox address or select the simulator"
+                    )
+                config.WALLBOX_URL = wallbox_url
+                if request.form.get('wallbox[username]'):  # Only update if provided
+                    config.WALLBOX_USERNAME = request.form.get('wallbox[username]')
+                if request.form.get('wallbox[password]'):  # Only update if provided
+                    config.WALLBOX_PASSWORD = request.form.get('wallbox[password]')
+                serial = request.form.get('wallbox[serial]')
+                if serial:
+                    config.WALLBOX_SERIAL = int(serial)
+                if 'wallbox[address][hostname]' in request.form:
+                    config.WALLBOX_HOSTNAME = request.form.get(
+                        'wallbox[address][hostname]', ''
+                    )
+                if 'wallbox[address][identity]' in request.form:
+                    config.WALLBOX_IDENTITY = request.form.get(
+                        'wallbox[address][identity]', ''
+                    )
+                if 'wallbox[address][prefer_ip]' in request.form:
+                    config.WALLBOX_PREFER_IP = (
+                        request.form.get('wallbox[address][prefer_ip]') == 'on'
+                    )
+
+                # Explicit escape hatch for a capability register known to be wrong.
+                config.WALLBOX_LIMIT_OVERRIDE = (
+                    request.form.get('wallbox[limit_override]') == 'on'
+                )
 
             # Update Wallbox current limits
             max_charge_current = request.form.get('wallbox[max_charge_current]')
@@ -699,6 +729,22 @@ def config_page():
                 else:
                     raise ValueError(
                         "Nominal grid voltage must be between 200 and 260V"
+                    )
+
+            config.WALLBOX_START_STOP_HYSTERESIS_ENABLED = (
+                request.form.get('wallbox[start_stop_hysteresis_enabled]')
+                == 'on'
+            )
+            start_stop_hysteresis = request.form.get(
+                'wallbox[start_stop_hysteresis_a]'
+            )
+            if start_stop_hysteresis is not None and start_stop_hysteresis.strip():
+                hysteresis = float(start_stop_hysteresis)
+                if 0 <= hysteresis <= 32:
+                    config.WALLBOX_START_STOP_HYSTERESIS_A = hysteresis
+                else:
+                    raise ValueError(
+                        "Start/stop hysteresis must be between 0 and 32A"
                     )
 
             # EV consumption estimate for EV Away windows.
@@ -902,20 +948,38 @@ def config_page():
             config.FILE_LOGGING = request.form.get('logging[file_level]', 'INFO')
             config.CONSOLE_LOGGING = request.form.get('logging[console_level]', 'WARNING')
 
-            # Update simulator settings
-            config.SIMULATOR_BATTERY_CAPACITY_KWH = _form_float(
-                request.form.get('simulator[battery_capacity]'),
-                config.SIMULATOR_BATTERY_CAPACITY_KWH,
-            )
-            config.SIMULATOR_SPEED = _form_int(
-                request.form.get('simulator[speed]'), config.SIMULATOR_SPEED
-            )
-
-            # Update Intelligent Octopus Go tariff parameters
-            config.IOCTGO_BATTERY_CAPACITY_KWH = _form_float(
-                request.form.get('tariffs.ioctgo[battery_capacity_kwh]'),
-                config.IOCTGO_BATTERY_CAPACITY_KWH,
-            )
+            # Update simulator settings (only submitted while simulator mode
+            # is enabled; otherwise the stored values stay intact).
+            if 'simulator[initial_battery_level]' in request.form:
+                initial_level = _form_float(
+                    request.form.get('simulator[initial_battery_level]'),
+                    config.SIMULATOR_INITIAL_BATTERY_LEVEL,
+                )
+                if not 0.0 <= initial_level <= 100.0:
+                    raise ValueError(
+                        "Simulator initial battery level must be between 0 and 100%"
+                    )
+                config.SIMULATOR_INITIAL_BATTERY_LEVEL = initial_level
+            if 'simulator[battery_capacity]' in request.form:
+                capacity = _form_float(
+                    request.form.get('simulator[battery_capacity]'),
+                    config.SIMULATOR_BATTERY_CAPACITY_KWH,
+                )
+                if not 1.0 <= capacity <= 1000.0:
+                    raise ValueError(
+                        "Simulator battery capacity must be between 1 and 1000 kWh"
+                    )
+                config.SIMULATOR_BATTERY_CAPACITY_KWH = capacity
+            if 'simulator[speed]' in request.form:
+                speed = _form_int(
+                    request.form.get('simulator[speed]'),
+                    config.SIMULATOR_SPEED,
+                )
+                if not 1 <= speed <= 10000:
+                    raise ValueError(
+                        "Simulator speed must be between 1 and 10000"
+                    )
+                config.SIMULATOR_SPEED = speed
 
             # Update Octopus Agile Outgoing settings
             max_export_power = request.form.get('tariffs.ioctgo[max_export_power_kw]')
@@ -1083,6 +1147,12 @@ def config_page():
                     1, _form_int(guard_slots, 1)
                 )
 
+            soc_step = request.form.get(
+                'planner[soc_step_percent]'
+            )
+            if soc_step is not None:
+                config.PLANNER_SOC_STEP_PERCENT = soc_step
+
             # Handle channel configuration for both devices
             devices = ['primary']
             if config.SHELLY_SECONDARY_URL:
@@ -1115,6 +1185,16 @@ def config_page():
                             device,
                             channel,
                             request.form.get(abbr_key) or "",
+                        )
+                    scale_key = (
+                        f'shelly[channels][{device}][{channel_key}]'
+                        '[power_scale]'
+                    )
+                    if scale_key in request.form:
+                        config.set_channel_power_scale(
+                            device,
+                            channel,
+                            request.form.get(scale_key),
                         )
 
             # Three-tier prices.  The preset supplies the windows; the form
@@ -1454,11 +1534,136 @@ def config_page():
                                hardware_limits=hardware_limits,
                                setup_checklist=setup_checklist,
                                solver_version=SOLVER_VERSION,
-                               live_model_job=live_model_fit.latest_job())
+                               live_model_job=live_model_fit.latest_job(),
+                               default_discovery_networks=", ".join(
+                                   default_scan_networks()
+                               ),
+                               vehicle_profile=vehicle_profiles.current_profile(),
+                               vehicle_pending_change=vehicle_profiles.pending_change(),
+                               vehicle_history=list(reversed(vehicle_profiles.profiles())))
     except Exception as e:
         logging.error(f"Error loading configuration page: {str(e)}")
         flash(f'Error loading configuration: {str(e)}', 'error')
         return redirect(url_for('index'))
+
+def _vehicle_is_disconnected() -> bool:
+    """Whether the EVSE currently reports no vehicle connected."""
+    try:
+        from evse_controller.drivers.evse.async_interface import (
+            DISCONNECTED_STATES,
+        )
+
+        return evseController.getEvseState() in DISCONNECTED_STATES
+    except Exception:
+        return False
+
+
+@app.route('/config/vehicle/change', methods=['POST'])
+def change_vehicle():
+    """Guarded vehicle change: apply now if unplugged, else arm on reconnect."""
+    try:
+        if request.form.get('confirm_vehicle_change') != 'yes':
+            raise ValueError(
+                "Confirm that you understand the vehicle change resets the "
+                "live SoC estimate, stored-energy ledger and retained DP plan"
+            )
+        label = (request.form.get('vehicle[label]') or '').strip()
+        raw_nominal = request.form.get('vehicle[nominal_capacity_kwh]')
+        try:
+            nominal = float(raw_nominal)
+        except (TypeError, ValueError):
+            raise ValueError("Enter a numeric nominal battery capacity") from None
+        notes = request.form.get('vehicle[notes]') or ''
+        raw_soh = request.form.get('vehicle[soh_percent]')
+        soh = None
+        if raw_soh is not None and str(raw_soh).strip() != '':
+            try:
+                soh = float(raw_soh)
+            except (TypeError, ValueError):
+                raise ValueError("Enter a numeric SOH percentage") from None
+        pending = vehicle_profiles.request_change(
+            label=label,
+            nominal_capacity_kwh=nominal,
+            notes=notes,
+            soh_percent=soh,
+        )
+        if _vehicle_is_disconnected():
+            profile = complete_pending_vehicle_change()
+            if profile is None:
+                raise ValueError("Could not apply the vehicle change")
+            flash(
+                f"Vehicle changed to {profile['label']}: nominal "
+                f"{profile['nominal_capacity_kwh']:.1f} kWh "
+                f"(reference {profile['normalized_capacity_kwh']:.1f} kWh), "
+                f"provisional effective "
+                f"{profile['effective_soc_capacity_kwh']:.2f} kWh. "
+                "The SoC estimate, ledger and retained DP plan were reset.",
+                'success',
+            )
+        else:
+            flash(
+                f"Vehicle change to {pending['label']} armed: unplug the "
+                "current car and plug in the new one. The change completes "
+                "when the new vehicle's reconnect is confirmed.",
+                'success',
+            )
+    except Exception as exc:
+        logging.error(f"Error changing vehicle: {exc}")
+        flash(f"Error changing vehicle: {exc}", 'error')
+    return redirect(url_for('config_page'))
+
+
+@app.route('/config/vehicle/calibrate', methods=['POST'])
+def calibrate_vehicle():
+    """Update the active vehicle's capacity prior from a LeafSpy SOH reading."""
+    try:
+        raw_soh = request.form.get('vehicle[soh_percent]')
+        try:
+            soh = float(raw_soh)
+        except (TypeError, ValueError):
+            raise ValueError("Enter a numeric SOH percentage") from None
+        profile = vehicle_profiles.update_current_capacity(
+            soh_percent=soh
+        )
+        tariff = tariffManager.get_tariff()
+        apply_calibration = (
+            getattr(tariff, "apply_vehicle_calibration", None)
+            if tariff is not None
+            else None
+        )
+        if callable(apply_calibration):
+            try:
+                apply_calibration(profile)
+            except Exception as exc:
+                logging.warning(
+                    "Could not apply vehicle calibration to the live tariff: %s",
+                    exc,
+                )
+        flash(
+            f"Vehicle capacity updated for {profile.get('label')}: "
+            f"SOH {soh:.2f}%, effective dashboard capacity "
+            f"{profile['effective_soc_capacity_kwh']:.3f} kWh.",
+            'success',
+        )
+    except Exception as exc:
+        logging.error(f"Error calibrating vehicle capacity: {exc}")
+        flash(f"Error calibrating vehicle capacity: {exc}", 'error')
+    return redirect(url_for('config_page'))
+
+
+@app.route('/config/vehicle/cancel', methods=['POST'])
+def cancel_vehicle_change():
+    """Cancel a pending vehicle change before the new car reconnects."""
+    try:
+        if vehicle_profiles.cancel_pending_change():
+            flash('Pending vehicle change cancelled.', 'success')
+        else:
+            flash('No pending vehicle change to cancel.', 'error')
+    except Exception as exc:
+        logging.error(f"Error cancelling vehicle change: {exc}")
+        flash(f"Error cancelling vehicle change: {exc}", 'error')
+    return redirect(url_for('config_page'))
+
 
 def _learning_mode_label(mode: str) -> str:
     return {

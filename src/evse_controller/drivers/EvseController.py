@@ -124,6 +124,10 @@ class EvseController(PowerMonitorObserver):
         self.pmon = PowerMonitorShelly(
             lambda: config.SHELLY_PRIMARY_URL,
             fallback=self._make_shelly_fallback("primary"),
+            channel_scale_getter=lambda: (
+                config.get_channel_power_scale("primary", 1),
+                config.get_channel_power_scale("primary", 2),
+            ),
         )
         debug(f"Initializing primary Shelly with URL: {config.SHELLY_PRIMARY_URL}")
 
@@ -131,6 +135,10 @@ class EvseController(PowerMonitorObserver):
         self.pmon2 = PowerMonitorShelly(
             lambda: config.SHELLY_SECONDARY_URL,
             fallback=self._make_shelly_fallback("secondary"),
+            channel_scale_getter=lambda: (
+                config.get_channel_power_scale("secondary", 1),
+                config.get_channel_power_scale("secondary", 2),
+            ),
         )
         debug(f"Initializing secondary Shelly with URL: {config.SHELLY_SECONDARY_URL}")
 
@@ -185,18 +193,18 @@ class EvseController(PowerMonitorObserver):
         self.maxChargeCurrent = 0
         self.minDischargeActivationPower = 0
         self.minChargeActivationPower = 0
+        # Start/stop deadband for the 0 A <-> active decision.  A stopped
+        # direction requires the tariff threshold plus this band before it
+        # starts; once running, it continues until the normal threshold.
+        self.startStopHysteresisEnabled = bool(
+            config.WALLBOX_START_STOP_HYSTERESIS_ENABLED
+        )
+        self.startStopHysteresisA = float(
+            config.WALLBOX_START_STOP_HYSTERESIS_A
+        )
         # Bias parameters that will be used with the new calculation method
         self.chargeCurrentBias = 0.0
         self.dischargeCurrentBias = 0.0
-        # Initialize primary thread with no offset
-        self.thread = PowerMonitorPollingThread(self.pmon, offset=0.0, name="PrimaryMonitor")
-        self.thread.start()
-        self.thread.attach(self)
-
-        # Initialize secondary thread with 0.5s offset
-        self.thread2 = PowerMonitorPollingThread(self.pmon2, offset=0.5, name="SecondaryMonitor")
-        self.thread2.start()
-        self.thread2.attach(self)
 
         self.batteryChargeLevel = -1
         self.powerAtBatteryChargeLevel = None
@@ -293,6 +301,22 @@ class EvseController(PowerMonitorObserver):
         except Exception as exc:
             warning(f"DAILY_REPORT: Could not configure series: {exc}")
 
+        # Start the polling threads only after every attribute update() and
+        # calculateTargetCurrent() use has been initialised.  Attaching before
+        # starting guarantees the first poll cannot notify a half-built
+        # controller (previously a fast Shelly failure could hit missing
+        # attributes such as history and spam tracebacks during startup).
+        self.thread = PowerMonitorPollingThread(
+            self.pmon, offset=0.0, name="PrimaryMonitor"
+        )
+        self.thread.attach(self)
+        self.thread.start()
+        self.thread2 = PowerMonitorPollingThread(
+            self.pmon2, offset=0.5, name="SecondaryMonitor"
+        )
+        self.thread2.attach(self)
+        self.thread2.start()
+
     @property
     def use_new_current_calculation(self) -> bool:
         """Get whether the new current calculation method is enabled.
@@ -331,7 +355,7 @@ class EvseController(PowerMonitorObserver):
             home_power (float): Current home power consumption in watts (positive = importing, negative = exporting)
             discharge_current_min (float): Minimum discharge current in amps
             discharge_current_max (float): Maximum discharge current in amps
-            minimum_discharge_activation_power (float): Minimum power threshold to activate discharge (positive value in watts)
+            minimum_discharge_activation_power (float): Minimum power threshold to activate discharge (positive value in watts). A negative value means unconditional discharge at the minimum floor, even while exporting.
             discharge_current_bias (float): Bias adjustment for discharge current (-1.0 to 1.0, where -0.5, 0, 0.5 represent the strategies)
             charge_current_min (float): Minimum charge current in amps
             charge_current_max (float): Maximum charge current in amps
@@ -346,6 +370,21 @@ class EvseController(PowerMonitorObserver):
         discharge_current_min = min(discharge_current_min, discharge_current_max)
         charge_current_min = min(charge_current_min, charge_current_max)
         
+        # A negative discharge activation threshold is an unconditional
+        # floor-plus-follow request (hybrid floor arcs): always discharge at
+        # least the minimum floor, even while solar is exporting.  Only
+        # positive house import raises the current above the floor, so solar
+        # activity cannot turn this into a charge command.
+        if minimum_discharge_activation_power < 0:
+            house_import = max(0.0, float(home_power))
+            base_current = house_import / grid_voltage
+            biased_current = base_current + discharge_current_bias
+            result = max(
+                discharge_current_min,
+                min(biased_current, discharge_current_max),
+            )
+            return -result
+
         # Determine if we need to discharge or charge based on home power
         if home_power > 0:  # Importing from grid - consider discharging
             # Determine if power exceeds discharge activation threshold
@@ -559,6 +598,32 @@ class EvseController(PowerMonitorObserver):
             self.homeDemandLevels = newLevels
             info(f"CONTROL Setting home demand levels: {self.homeDemandLevels}")
 
+    def _start_stop_hysteresis_w(self, power) -> float:
+        """Power deadband added to a stopped direction's start threshold.
+
+        The band is defined in amps and converted with the measured grid
+        voltage, so it follows the same current scale as the activation
+        thresholds.  It is only applied to the 0 A -> active decision; an
+        already-running direction stops at the unmodified tariff threshold.
+        """
+        if not bool(getattr(self, "startStopHysteresisEnabled", True)):
+            return 0.0
+        try:
+            amps = max(
+                0.0, float(getattr(self, "startStopHysteresisA", 0.0))
+            )
+        except (TypeError, ValueError):
+            amps = 0.0
+        if amps <= 0.0:
+            return 0.0
+        try:
+            voltage = float(getattr(power, "voltage", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            voltage = 0.0
+        if voltage <= 0.0:
+            voltage = float(config.WALLBOX_NOMINAL_VOLTAGE)
+        return amps * voltage
+
     def calculateTargetCurrent(self, power: Power):
         """Calculate target EVSE current based on home power demand.
 
@@ -573,7 +638,24 @@ class EvseController(PowerMonitorObserver):
         if self.use_new_current_calculation:
             # Use the new method with configurable parameters
             homeWatts = power.getHomeWatts()
-            
+            hysteresis_w = self._start_stop_hysteresis_w(power)
+            discharge_activation_w = float(self.minDischargeActivationPower)
+            charge_activation_w = float(self.minChargeActivationPower)
+            last_current = self.lastTargetCurrent or 0.0
+            if last_current >= 0:
+                # Not already discharging: require more house import before
+                # starting.  Once running, the unmodified tariff threshold
+                # decides when it stops.  Non-zero current selection is
+                # unchanged.
+                discharge_activation_w += hysteresis_w
+            if last_current <= 0:
+                # Not already charging: require more solar surplus before
+                # starting.  The signed house power is negative for export,
+                # so raising the magnitude threshold moves the start point
+                # the opposite way in signed power.  Once charging, the
+                # unmodified threshold decides when it stops.
+                charge_activation_w += hysteresis_w
+
             # Calculate the desired current using the new method
             # For this, we can use parameters like min/max discharge/charge currents and biases
             # These would come from the tariff or configuration
@@ -581,11 +663,11 @@ class EvseController(PowerMonitorObserver):
                 home_power=homeWatts,
                 discharge_current_min=self.minDischargeCurrent, 
                 discharge_current_max=self.maxDischargeCurrent,
-                minimum_discharge_activation_power=self.minDischargeActivationPower,
+                minimum_discharge_activation_power=discharge_activation_w,
                 discharge_current_bias=self.dischargeCurrentBias,
                 charge_current_min=self.minChargeCurrent, 
                 charge_current_max=self.maxChargeCurrent,
-                minimum_charge_activation_power=self.minChargeActivationPower,
+                minimum_charge_activation_power=charge_activation_w,
                 charge_current_bias=self.chargeCurrentBias,  # Bias from instance
                 grid_voltage=power.voltage
             ))
@@ -726,6 +808,21 @@ class EvseController(PowerMonitorObserver):
         except Exception as e:
             error(f"Failed to save persistent state: {e}")
 
+    def _model_soc_percent(self):
+        """Return the active tariff's continuous model SoC, if available."""
+        try:
+            manager = getattr(self, "tariffManager", None)
+            tariff = manager.get_tariff() if manager is not None else None
+            estimator = getattr(tariff, "_soc_estimator", None)
+            if estimator is None:
+                return None
+            value = float(estimator.soc_percent)
+            if not math.isfinite(value):
+                return None
+            return max(0.0, min(100.0, value))
+        except Exception:
+            return None
+
     def _build_power_log_message(self, power, evse_power=0, desired_evse_current=0, primary_power=None, secondary_power=None):
         """
         Build a log message with power values from all channels.
@@ -852,6 +949,10 @@ class EvseController(PowerMonitorObserver):
         log_state["target_A"] = desired_evse_current
         log_state["setpoint_A"] = self.evseCurrent
         log_msg += f" V:{power.voltage}; I(evse):{self.evseCurrent} I(target):{desired_evse_current} C%:{rounded_soc} "
+        model_soc = self._model_soc_percent()
+        if model_soc is not None:
+            log_state["model_soc_pct"] = round(model_soc, 1)
+            log_msg += f"Model%:{model_soc:.1f} "
 
         return log_msg, log_state
 
@@ -1287,11 +1388,19 @@ class EvseController(PowerMonitorObserver):
                 )
 
             soc = None
+            currents = {"evse": None}
             if evse_state is not None:
                 level = getattr(evse_state, "battery_level", -1)
                 if isinstance(level, int) and level >= 0:
                     soc = level
-            daily_log.observe(datetime.now(), values, soc)
+                if self._evse_is_fresh(evse_state):
+                    ac_current = getattr(evse_state, "ac_current", None)
+                    if ac_current is not None:
+                        try:
+                            currents["evse"] = float(ac_current)
+                        except (TypeError, ValueError):
+                            currents["evse"] = None
+            daily_log.observe(datetime.now(), values, soc, currents=currents)
         except Exception as exc:
             # Reporting is best-effort: a broken report must never stop the
             # controller from controlling.

@@ -1,6 +1,12 @@
 # Plan-versus-actual day view
 
-**Status:** proposed, not implemented. UI/reporting work, not part of 1.1.0.
+**Status:** phases 1–3 implemented on `feature/plan-day-view`
+(latest-in-force and midnight plan bases, `live.jsonl` commanded-action
+history, and per-slot measured EVSE current in the daily report). The proposed
+slot-start basis was dropped after 1.2.0 stopped unnecessary per-slot DP
+re-solves: most slots have no new run at their boundary, so that view was
+mostly blank. Phase 4 (policy-graph visited cells/selected-action overlays)
+remains proposed.
 
 ## Purpose
 
@@ -19,7 +25,6 @@ The page should offer:
 Plan basis:
   Midnight run
   Latest in force
-  Slot-start decision
 ```
 
 and overlay the actual SoC and current paths.
@@ -43,17 +48,14 @@ Keep the existing behaviour: for each slot, use the latest run that had
 started by that slot.  This shows the plan that was in force, including
 re-plans during the day.
 
-### Slot-start decision
+### Slot-start decision (dropped)
 
-For each half-hour, take the controlling run calculated at the start of that
-slot and show only its action for that slot.
-
-Joined together, this is a stepped day view of what the DP was saying at every
-half-hour boundary.  It is the historical “live updates” view: how the plan
-changed as prices, SoC and forecasts arrived.
-
-This is intentionally a staircase, not a continuous line.  It should not
-pretend that the midnight plan was still in force later in the day.
+Originally this view took the controlling run calculated at the start of each
+sampled slot and showed only its action for that slot. After 1.2.0 changed the
+planner to re-solve only when its inputs change, most slots no longer have a
+run at their boundary, leaving plan fields and costs blank. The live action
+history now supplies the exact commanded policy action instead, so the basis
+was removed; `/reports/plan` offers Latest in force and Midnight run only.
 
 ### Actual track
 
@@ -85,9 +87,10 @@ Missing or ambiguous:
 - **the exact live DP action**.  `runs.jsonl` records the planned path, while
   the live controller may look up a different policy cell at the current SoC.
   The current `decisions.jsonl` is the heuristic decision, not the DP action.
-- **actual current per slot**.  The daily report records energy, not current.
-  A per-slot average or maximum EVSE current would be needed for a precise
-  current track.
+- **actual current per slot**.  The daily report now records a signed
+  time-weighted average and maximum absolute EVSE AC current per slot under
+  `slot["current"]["evse"]` (from the Wallbox state's `ac_current`); older
+  reports without this field remain readable and simply show a dash.
 - **which run controlled the actuator** when both baseline and component runs
   were recorded in the same slot.
 
@@ -132,10 +135,14 @@ is useful evidence when judging whether a policy surface is plausible.
 
 ## Implementation order
 
-1. **UI-only:** add the midnight/latest/slot-start basis selector using the
-   existing `runs.jsonl`.  No planner or history changes.
+1. **UI-only:** add the midnight/latest basis selector using the existing
+   `runs.jsonl`.  No planner or history changes. **Done** (slot-start basis
+   dropped after the 1.2.0 trigger changes).
 2. **Live action history:** add `live.jsonl` and show commanded current.
+   **Done.**
 3. **Measured current:** add a per-slot average/maximum EVSE current summary.
+   **Done** — `/reports/plan` shows the measured average/maximum current from
+   the daily report beside the planned and live currents.
 4. **Policy graph:** add visited-cell and selected-action overlays.
 
 The first phase can be done without touching the DP, readiness or 1.1.0
@@ -146,14 +153,8 @@ policy code.  The later phases need small history additions.
 - Should “midnight run” mean the first run at slot 0, or the last run before
   00:00 that plans into the day?  I would use the first slot-0 run and label
   a restart fallback.
-- For “slot-start decision”, should a run triggered just after the boundary
-  count, or only a run created at the boundary?  I would take the first
-  controlling run whose `slot` equals the target slot, with the earliest
-  timestamp.
 - How should baseline and component runs be filtered?  Use the learning mode
   that actually controlled the actuator, not simply the latest timestamp.
-- Should the slot-start view show the action for the current slot from the
-  run path, or the live policy lookup action?  The latter needs `live.jsonl`.
 - Should actual current be average, maximum, or both?  I would show average
   for energy comparison and maximum for actuator behaviour.
 

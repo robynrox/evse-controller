@@ -163,6 +163,8 @@
         font-size: 10px;
         margin-left: 3px;
     }
+    .basis-note { margin: 4px 0 8px; color: #666; font-size: 13px; }
+    .live-action { text-align: left; max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
     .why-link {
         display: inline-block;
         margin-left: 4px;
@@ -197,9 +199,13 @@
         <p>
             Learning mode preview records the DP plan without actuating. This
             page joins each plan with the continuous SoC estimate, the
-            Wallbox's reported SoC and what the heuristic actually did. For a
-            slot with more than one plan run, the latest run that had started
-            by that slot is shown.
+            Wallbox's reported SoC and what the heuristic actually did. Use
+            the plan basis to choose which recorded plan is compared with the
+            day. The live action column shows the DP policy action actually
+            selected for the actuator, which can differ from the recorded path
+            as the SoC estimate moves. Measured current is the Wallbox AC
+            current recorded by the daily report: signed slot average with the
+            peak magnitude in brackets.
         </p>
     </div>
 
@@ -215,8 +221,20 @@
         <a href="/reports/battery-telemetry">Battery telemetry</a>
         <a href="/reports/policy">DP policy</a>
         <span class="spacer"></span>
-        <a href="/reports/plan">Today</a>
+        <a href="/reports/plan?basis={{ basis }}">Today</a>
     </div>
+
+    <div class="picker">
+        <span class="label">Plan basis</span>
+        {% for key, label in basis_options.items() %}
+            {% if key == basis %}
+                <span class="current">{{ label }}</span>
+            {% else %}
+                <a href="/reports/plan/{{ selected_date }}?basis={{ key }}">{{ label }}</a>
+            {% endif %}
+        {% endfor %}
+    </div>
+    <p class="basis-note">{{ basis_note }}</p>
 
     <div class="picker">
         <span class="label">Day</span>
@@ -224,7 +242,7 @@
             {% if day == selected_date %}
                 <span class="current">{{ day }}</span>
             {% else %}
-                <a href="/reports/plan/{{ day }}">{{ day }}</a>
+                <a href="/reports/plan/{{ day }}?basis={{ basis }}">{{ day }}</a>
             {% endif %}
         {% endfor %}
         {% if selected_date not in available_days %}
@@ -330,6 +348,9 @@
                     <th>Time</th>
                     <th>Plan</th>
                     <th>Plan A</th>
+                    <th>Live action</th>
+                    <th>Live A</th>
+                    <th>Measured A</th>
                     <th>Planned SoC</th>
                     <th>Estimated SoC</th>
                     <th>Reported SoC</th>
@@ -357,6 +378,17 @@
                             {% endif %}
                         </td>
                         <td>{{ fmt_plan_current(row.planned_current_a, row.planned_current_min_a, row.planned_current_max_a) }}</td>
+                        <td class="live-action"
+                            title="{{ row.live_detail or 'No live DP action recorded for this slot' }}">
+                            {{ mode_label(row.live_kind) if row.live_kind else '—' }}
+                            {% if row.live_changes > 1 %}
+                                <span class="mode-count">×{{ row.live_changes }}</span>
+                            {% endif %}
+                        </td>
+                        <td>{{ fmt_plan_current(row.live_current_a, row.live_current_min_a, row.live_current_max_a) }}</td>
+                        <td title="Signed slot average; peak magnitude in brackets">
+                            {{ fmt_measured_current(row.measured_current_avg_a, row.measured_current_max_a) }}
+                        </td>
                         <td>{{ fmt_soc(row.planned_soc) }}</td>
                         <td>{{ fmt_soc(row.estimated_soc) }}</td>
                         <td>{{ fmt_soc(row.reported_soc) }}</td>
@@ -385,7 +417,7 @@
     </div>
 
     <p class="footer-link">
-        <a href="/reports/plan/{{ selected_date }}.csv">
+        <a href="/reports/plan/{{ selected_date }}.csv?basis={{ basis }}">
             Download this report as CSV
         </a>
     </p>

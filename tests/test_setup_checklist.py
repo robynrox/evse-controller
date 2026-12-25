@@ -57,12 +57,22 @@ def test_blank_config_reports_the_blocking_items():
 
 def test_simulator_counts_as_a_configured_wallbox():
     items = _items(_config(WALLBOX_URL="simulator"))
-
     assert items["wallbox"].ready is True
     assert "Simulator" in items["wallbox"].detail
 
+    explicit = _items(
+        _config(WALLBOX_URL="", USE_WALLBOX_SIMULATOR=True)
+    )
+    assert explicit["wallbox"].ready is True
+    assert explicit["wallbox"].detail == "Simulator (testing)"
+
 
 def test_complete_hardware_hides_the_checklist():
+    from evse_controller.vehicle_profiles import vehicle_profiles
+
+    vehicle_profiles.configure_first_vehicle(
+        label="Test Leaf", nominal_capacity_kwh=59
+    )
     items = _items(
         _config(
             WALLBOX_URL="192.168.1.180",
@@ -77,7 +87,28 @@ def test_complete_hardware_hides_the_checklist():
     assert items["shelly"].ready is True
     assert items["grid"].ready is True
     assert items["evse"].ready is True
+    assert items["vehicle"].ready is True
+    assert "Test Leaf" in items["vehicle"].detail
+    assert "59.0 kWh nominal" in items["vehicle"].detail
+    assert "47.200 kWh effective" in items["vehicle"].detail
     assert setup_is_incomplete(list(items.values())) is False
+
+
+def test_unconfigured_vehicle_is_a_blocking_review_item():
+    items = _items(
+        _config(
+            WALLBOX_URL="192.168.1.180",
+            SHELLY_PRIMARY_URL="192.168.1.118",
+            SHELLY_EVSE_DEVICE="primary",
+            SHELLY_EVSE_CHANNEL=2,
+        )
+    )
+
+    assert items["vehicle"].ready is False
+    assert items["vehicle"].blocking is True
+    assert items["vehicle"].anchor == "#vehicle-profile"
+    assert "legacy capacity default" in items["vehicle"].detail
+    assert setup_is_incomplete(list(items.values())) is True
 
 
 def test_unused_channel_is_not_ready():

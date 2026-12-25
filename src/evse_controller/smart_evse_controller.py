@@ -10,7 +10,7 @@ from evse_controller.execution_state import (
     VALID_SOC_FLOOR_PERCENT,
     describe_override,
     invalid_soc_has_risen,
-    ocpp_transition_masks_disconnect,
+    ocpp_masks_disconnect,
     override_release_reason,
     reconnect_confirmed,
     soc_probe_should_finish,
@@ -55,6 +55,7 @@ from evse_controller.energy_sessions import (
     floor_to_slot,
     session_store,
 )
+from evse_controller.ev_readiness import ev_readiness_store
 from evse_controller.ev_readiness_schedule import ev_readiness_scheduler
 from evse_controller.ocpp_auto import maybe_schedule_auto_ocpp
 from evse_controller.ocpp_timing import (
@@ -68,7 +69,11 @@ from evse_controller.ocpp_slot import (
 )
 from evse_controller.live_model_fit import live_model_fit
 from evse_controller.build_info import current_build_info
-from evse_controller.planner.history import planner_history
+from evse_controller.planner.history import (
+    planner_history,
+    planner_history_archiver,
+)
+from evse_controller.vehicle_profiles import vehicle_profiles
 from evse_controller.weather import weather_refresher
 
 # Setup logging
@@ -89,6 +94,7 @@ _idle_ocpp_key: Optional[datetime] = None
 _idle_ocpp_rng = random.Random()
 _idle_ocpp_retry_after: Optional[datetime] = None
 _idle_ocpp_dismissed_key: Optional[datetime] = None
+_idle_ocpp_waiting_plan = False
 _session_ocpp_windows: dict[str, OcppSwitchWindow] = {}
 
 #: Deadline for the post-OCPP unplug settle.  While set and in the future,
@@ -417,6 +423,56 @@ def _vehicle_slot(now: datetime) -> int:
     return now.hour * 2 + (1 if now.minute >= 30 else 0)
 
 
+def complete_pending_vehicle_change(
+    reason: str = "vehicle change",
+) -> Optional[dict]:
+    """Apply an armed vehicle change to the live tariff and profile store."""
+    pending = vehicle_profiles.pending_change()
+    if pending is None:
+        return None
+    tariff = tariffManager.get_tariff()
+    archived_ledger = None
+    if tariff is not None:
+        snapshot = getattr(tariff, "vehicle_state_snapshot", None)
+        if callable(snapshot):
+            try:
+                archived_ledger = snapshot()
+            except Exception as exc:
+                warning(
+                    "VEHICLE: could not snapshot the old ledger before "
+                    f"the vehicle change: {exc}"
+                )
+    profile = vehicle_profiles.complete_pending_change(
+        applied_at=datetime.now(),
+        archived_ledger=archived_ledger,
+    )
+    if profile is None:
+        return None
+    try:
+        if ev_readiness_store.active() is not None:
+            ev_readiness_store.cancel(reason=reason)
+    except Exception as exc:
+        warning(f"VEHICLE: could not cancel active readiness target: {exc}")
+    if tariff is not None:
+        apply_profile = getattr(tariff, "apply_vehicle_profile", None)
+        if callable(apply_profile):
+            try:
+                apply_profile(profile)
+            except Exception as exc:
+                warning(
+                    "VEHICLE: could not apply the new profile to the live "
+                    f"tariff: {exc}"
+                )
+    info(
+        f"VEHICLE: Changed to {profile.get('label')} "
+        f"({profile.get('id')}); nominal "
+        f"{float(profile.get('nominal_capacity_kwh', 0)):.1f} kWh, "
+        f"provisional effective "
+        f"{float(profile.get('effective_soc_capacity_kwh', 0)):.3f} kWh"
+    )
+    return profile
+
+
 def _record_vehicle_event(event: dict) -> None:
     try:
         day = datetime.fromisoformat(str(event["ts"])).date()
@@ -510,6 +566,12 @@ def _finalize_vehicle_reconnect(soc, source: str) -> None:
     _attach_away_estimate(event, disconnect_ts, reconnect_ts)
     _record_vehicle_event(event)
     _pending_vehicle_reconnect = None
+    try:
+        complete_pending_vehicle_change(
+            reason="vehicle changed on reconnect"
+        )
+    except Exception as exc:
+        warning(f"VEHICLE: pending change completion failed: {exc}")
 
 
 def _attach_away_estimate(event: dict, disconnect_ts, reconnect_ts) -> None:
@@ -692,19 +754,22 @@ def _check_evse_transition() -> None:
 
     disconnected = state in DISCONNECTED_STATES
     previous = _last_evse_state
-    if ocpp_transition_masks_disconnect(
+    if ocpp_masks_disconnect(
         disconnected=disconnected,
-        ocpp_transition_active=_ocpp_transition_blanking(),
+        ocpp_active=(
+            _ocpp_mode_active() or _ocpp_transition_blanking()
+        ),
     ):
         # The Wallbox reports DISCONNECTED/raw 0 while it applies an OCPP
-        # on/off change.  Keep the last trusted state so a phantom reading
-        # cannot record a departure or arm a reconnect probe; a genuine
-        # unplug is still recorded once the blanking window ends.
+        # on/off change and while OCPP owns the charger in FREERUN.  Keep the
+        # last trusted state so a phantom reading cannot record a departure
+        # or arm a reconnect probe; a genuine unplug is still recorded once
+        # OCPP releases the charger.
         _reconnect_candidate_since = None
         if previous is not None and previous not in DISCONNECTED_STATES:
             debug(
                 "CONTROL: ignoring phantom disconnected reading "
-                f"{getattr(state, 'name', state)} during OCPP transition"
+                f"{getattr(state, 'name', state)} during OCPP control"
             )
         return
     _last_evse_state = state
@@ -952,17 +1017,35 @@ def _dismiss_idle_ocpp() -> None:
 def _check_idle_ocpp(now: Optional[datetime] = None) -> None:
     """Arm or release OCPP for the current planned-idle run."""
     global _idle_ocpp_window, _idle_ocpp_key, _idle_ocpp_retry_after
-    global _idle_ocpp_dismissed_key
+    global _idle_ocpp_dismissed_key, _idle_ocpp_waiting_plan
 
     now = now or datetime.now()
     tariff = tariffManager.get_tariff()
     window = tariff.idle_ocpp_window(now) if tariff is not None else None
     if window is None:
+        plan_ready = getattr(tariff, "idle_ocpp_plan_ready", None)
+        plan_pending = (
+            active_override is not None
+            and active_override.source == "idle_ocpp"
+            and callable(plan_ready)
+            and not plan_ready(now)
+            and active_override.is_active(now)
+        )
+        if plan_pending:
+            if not _idle_ocpp_waiting_plan:
+                info(
+                    "CONTROL Idle OCPP window pending: waiting for a usable "
+                    "tariff plan after restart"
+                )
+                _idle_ocpp_waiting_plan = True
+            return
+        _idle_ocpp_waiting_plan = False
         _idle_ocpp_window = None
         _idle_ocpp_key = None
         _idle_ocpp_retry_after = None
         _release_idle_ocpp("idle slot window ended")
         return
+    _idle_ocpp_waiting_plan = False
     if _idle_ocpp_retry_after is not None and now < _idle_ocpp_retry_after:
         return
 
@@ -1674,11 +1757,14 @@ def main():
     # Watch the loop itself.  If a call blocks forever, this dumps every
     # thread's stack so the stall can be diagnosed instead of being lost on
     # the next restart.
-    loop_watchdog = ControlLoopWatchdog(report=error)
+    loop_watchdog = ControlLoopWatchdog(
+        report=error, slow_report=warning
+    )
     loop_watchdog.start()
 
     while not _shutdown_event.is_set():
         loop_watchdog.beat()
+        loop_watchdog.set_phase("loop_start")
         _last_control_tick = time.monotonic()
         try:
             # Get current SoC for conditional event evaluation
@@ -1690,8 +1776,21 @@ def main():
                     current_soc = state.battery_level
             except Exception as e:
                 debug(f"Could not get SoC for scheduler: {e}")
-            
+
+            local_now = time.localtime()
+            loop_watchdog.set_context(
+                slot=(local_now.tm_hour * 60 + local_now.tm_min) // 30,
+                soc=current_soc,
+                exec_state=getattr(execState, "name", str(execState)),
+                override=(
+                    getattr(active_override.mode, "name", None)
+                    if active_override is not None
+                    else None
+                ),
+            )
+
             # Check for scheduled events
+            loop_watchdog.set_phase("scheduler")
             try:
                 due_events = scheduler.get_due_events(current_soc=current_soc)
             except Exception as exc:
@@ -1702,7 +1801,9 @@ def main():
                 execQueue.put(event.state)
 
             # Command handling
+            loop_watchdog.set_phase("command_wait")
             command = execQueue.get(True, 1)
+            loop_watchdog.set_phase("command")
             info(f"Executing command {command} from queue")
             match command.lower():
                 case "p" | "pause":
@@ -1853,18 +1954,22 @@ def main():
         # Watch unplug/reconnect once a second.  A short unplug can fall
         # entirely between two 20-second control ticks.  Either watcher
         # failing must not stop the control loop.
+        loop_watchdog.set_phase("evse_transition")
         try:
             _check_evse_transition()
         except Exception as exc:
             error(f"CONTROL: EVSE transition check failed: {exc}")
+        loop_watchdog.set_phase("idle_ocpp")
         try:
             _check_idle_ocpp()
         except Exception as exc:
             error(f"CONTROL: idle OCPP check failed: {exc}")
 
+        loop_watchdog.set_phase("timed_checks")
         now = time.localtime()
         nowInSeconds = time.time()
         if nowInSeconds >= nextStateCheck:
+            loop_watchdog.set_phase("control_tick")
             nextStateCheck = math.ceil((nowInSeconds + 1) / 20) * 20
             dayMinute = now.tm_hour * 60 + now.tm_min
 
@@ -1895,6 +2000,12 @@ def main():
             except Exception as exc:
                 # A failed fit is retried on the next day.
                 warning(f"LIVE MODEL: Automatic fit check failed: {exc}")
+            try:
+                planner_history_archiver.maybe_start(now_for_sessions)
+            except Exception as exc:
+                warning(
+                    f"PLANNER HISTORY: Archive check failed: {exc}"
+                )
 
             # Timed overrides expire here.  Unplug and SoC-probe transitions
             # are handled by the 1 s watcher above.
@@ -1972,6 +2083,8 @@ def main():
                 )
                 if new_exec_state != execState:
                     _set_exec_state(new_exec_state, new_previous_state)
+
+        loop_watchdog.set_phase("idle")
 
 if __name__ == '__main__':
     main()
