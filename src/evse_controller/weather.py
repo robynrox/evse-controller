@@ -214,6 +214,98 @@ def snapshot_from_payload(payload: dict) -> WeatherSnapshot:
     )
 
 
+class WeatherForecastArchive:
+    """Append-only archive of live forecast snapshots with fetch times.
+
+    Each daily file contains one JSON snapshot per fetch, including the
+    snapshot's ``fetched_at`` timestamp and every hourly weather value.  The
+    normalized weather cache keeps only the latest response; this archive lets
+    diagnostic pages show what was actually forecast at each lead time.
+    """
+
+    def __init__(self, directory: Optional[Path | str] = None):
+        self._dir_override = Path(directory) if directory else None
+        self._lock = threading.Lock()
+
+    @property
+    def directory(self) -> Path:
+        if self._dir_override is not None:
+            return self._dir_override
+        return Path(config.WEATHER_FORECAST_SNAPSHOT_DIR)
+
+    def set_directory(self, directory: Optional[Path | str]) -> None:
+        self._dir_override = Path(directory) if directory else None
+
+    def record(self, snapshot: WeatherSnapshot) -> Path:
+        """Append *snapshot* to the daily JSONL archive."""
+        day = snapshot.fetched_at.date()
+        path = self.directory / f"{day.isoformat()}.jsonl"
+        line = json.dumps(
+            snapshot_to_payload(snapshot),
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+        with self._lock:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+        return path
+
+    def snapshots_for_day(
+        self,
+        target_day: date,
+        *,
+        lookback_days: int = 7,
+    ) -> list[WeatherSnapshot]:
+        """Read archived snapshots fetched up to *lookback_days* before *target_day*.
+
+        Snapshot files are keyed by the local fetch date.  A forecast fetched
+        before the target day can cover it, so earlier daily files are read
+        too.  Results are ordered oldest fetch first.
+        """
+        try:
+            lookback = max(0, int(lookback_days))
+        except (TypeError, ValueError):
+            lookback = 7
+        snapshots: dict[str, WeatherSnapshot] = {}
+        with self._lock:
+            for offset in range(lookback, -1, -1):
+                fetched_day = target_day - timedelta(days=offset)
+                path = self.directory / f"{fetched_day.isoformat()}.jsonl"
+                if not path.exists():
+                    continue
+                try:
+                    lines = path.read_text(encoding="utf-8").splitlines()
+                except OSError as exc:
+                    warning(
+                        "WEATHER: Could not read forecast archive "
+                        f"{path}: {exc}"
+                    )
+                    continue
+                for line in lines:
+                    if not line.strip():
+                        continue
+                    try:
+                        payload = json.loads(line)
+                        snapshot = snapshot_from_payload(payload)
+                    except (
+                        KeyError,
+                        TypeError,
+                        ValueError,
+                        json.JSONDecodeError,
+                    ):
+                        continue
+                    key = snapshot.fetched_at.isoformat()
+                    snapshots[key] = snapshot
+        return sorted(
+            snapshots.values(), key=lambda item: item.fetched_at
+        )
+
+
+#: Process-wide archive of live weather forecast snapshots.
+forecast_archive = WeatherForecastArchive()
+
+
 class OpenMeteoClient:
     """Fetch, normalise and cache the optional weather series."""
 
@@ -271,6 +363,12 @@ class OpenMeteoClient:
         payload = response.json()
         snapshot = self._parse(payload, at=at)
         self._write_cache(snapshot)
+        try:
+            forecast_archive.record(snapshot)
+        except Exception as exc:
+            warning(
+                f"WEATHER: Could not archive forecast snapshot: {exc}"
+            )
         return snapshot
 
     def load_cached(self) -> Optional[WeatherSnapshot]:

@@ -95,6 +95,17 @@ def isolated_ev_readiness(tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def isolated_weather_forecast_snapshot_archive(tmp_path, monkeypatch):
+    """Keep live weather forecast snapshots out of the data directory."""
+    monkeypatch.setattr(
+        Config,
+        "WEATHER_FORECAST_SNAPSHOT_DIR",
+        property(lambda self: tmp_path / "weather_forecast_snapshots"),
+    )
+    yield
+
+
+@pytest.fixture(autouse=True)
 def isolated_live_forecast_inputs(tmp_path, monkeypatch):
     """Keep live component models and weather cache out of unit tests.
 

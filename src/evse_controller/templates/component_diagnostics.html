@@ -1,0 +1,278 @@
+{% extends "base.html" %}
+{% block head %}
+<title>{{ diagnostics.title if diagnostics else "Component" }} forecast diagnostics</title>
+<style>
+    :root { color-scheme: light; }
+    body {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        background: #f4f5f7;
+        color: #222;
+        margin: 0;
+        max-width: none;
+        padding: 0;
+    }
+    .page { max-width: 1500px; margin: 0 auto; padding: 24px 20px 60px; }
+    .page-header h1 { margin: 0 0 6px; font-size: 26px; }
+    .page-header p { margin: 0 0 8px; color: #555; line-height: 1.5; max-width: 1050px; }
+    .nav-links { margin: 14px 0 18px; display: flex; flex-wrap: wrap; gap: 14px; }
+    .nav-links a { color: #0b5cad; font-weight: 600; text-decoration: none; }
+    .nav-links a:hover { text-decoration: underline; }
+    .panel {
+        background: #fff;
+        border: 1px solid #d9dde2;
+        border-radius: 8px;
+        padding: 14px 16px;
+        margin: 12px 0;
+    }
+    .picker { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 8px 0; }
+    .picker input[type="date"] { padding: 5px 7px; border: 1px solid #b8c0c8; border-radius: 4px; }
+    .picker button {
+        padding: 6px 12px;
+        border: 1px solid #b8c0c8;
+        border-radius: 4px;
+        background: #fff;
+        font-weight: 600;
+        cursor: pointer;
+    }
+    .meta { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 13px; color: #555; }
+    .meta strong { color: #222; }
+    .warning {
+        background: #fff7e6;
+        border: 1px solid #f0c36d;
+        color: #6b4b00;
+        padding: 10px 12px;
+        border-radius: 6px;
+        margin: 8px 0;
+        font-size: 13px;
+    }
+    .error {
+        background: #fff1f1;
+        border: 1px solid #e3b4b4;
+        color: #7a1f1f;
+        padding: 12px;
+        border-radius: 6px;
+    }
+    .legend {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px 18px;
+        align-items: center;
+        font-size: 12px;
+        color: #555;
+    }
+    .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+    .swatch { width: 18px; height: 9px; display: inline-block; border: 1px solid #888; }
+    .swatch.baseline { background: #e2e6ea; border-color: #b8c0c8; }
+    .swatch.replay { background: transparent; border: 0; border-top: 2px solid #ef6c00; height: 0; }
+    .swatch.actual { background: transparent; border: 0; border-top: 2px solid #1565c0; height: 0; }
+    .swatch.forecast { background: transparent; border: 0; border-top: 2px dashed #2e7d32; height: 0; }
+    .table-wrap { overflow-x: auto; background: #fff; border: 1px solid #d9dde2; border-radius: 8px; }
+    table.diag { width: 100%; border-collapse: collapse; font-size: 12px; }
+    table.diag th, table.diag td {
+        border-bottom: 1px solid #e3e6e9;
+        padding: 8px 9px;
+        vertical-align: top;
+        text-align: left;
+    }
+    table.diag thead th {
+        position: sticky;
+        top: 0;
+        z-index: 2;
+        background: #f0f3f6;
+        color: #333;
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: .04em;
+        white-space: nowrap;
+    }
+    table.diag thead th small { display: block; color: #777; font-size: 10px; font-weight: 400; text-transform: none; letter-spacing: 0; margin-top: 2px; }
+    table.diag tbody th { font-size: 13px; white-space: nowrap; color: #222; }
+    td.fc { min-width: 132px; max-width: 175px; border-left: 3px solid #ddd; }
+    td.fc .lead { color: #555; font-size: 11px; margin-bottom: 3px; }
+    td.fc .wx { color: #666; font-size: 11px; line-height: 1.35; }
+    td.fc .pred { font-weight: 700; margin-top: 3px; }
+    td.fc .pred span { font-weight: 400; color: #666; font-size: 11px; }
+    td.obs { min-width: 155px; color: #444; line-height: 1.4; }
+    td.obs .measured { margin-top: 4px; font-weight: 600; color: #222; }
+    td.obs small { color: #777; }
+    td.hist { padding: 4px 8px; }
+    .mini-hist { display: block; width: 340px; height: 112px; }
+    .mini-hist .grid { stroke: #e6e9ed; stroke-width: 1; }
+    .mini-hist .axis { fill: #777; font-size: 9px; }
+    .mini-hist .hist-baseline { fill: #e2e6ea; stroke: #b8c0c8; stroke-width: .7; }
+    .mini-hist .hist-replay { fill: none; stroke: #ef6c00; stroke-width: 1.4; }
+    .mini-hist .hist-actual { fill: none; stroke: #1565c0; stroke-width: 1.6; }
+    .note { color: #666; font-size: 12px; line-height: 1.5; margin: 6px 0; }
+    .pill { display: inline-block; padding: 1px 6px; border-radius: 10px; background: #eef2f6; color: #444; font-size: 11px; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="page">
+    <div class="nav-links">
+        <a href="/">← Dashboard</a>
+        <a href="/reports/forecast-skill">Forecast skill</a>
+        <a href="/reports/solar">Solar diagnostics</a>
+        <a href="/reports/heatpump">Heat-pump diagnostics</a>
+        <a href="/reports/daily">Daily energy report</a>
+        <a href="/reports/plan">Plan vs actual</a>
+    </div>
+
+    <div class="page-header">
+        <h1>{{ diagnostics.title if diagnostics else "Component" }} forecast diagnostics</h1>
+        <p>
+            A selected-day view of how the current component predictor relates
+            to measured history. The background distribution is the recent
+            measured power for each clock hour; the orange outline reruns the
+            current model on those historical days with observed weather; the
+            blue outline is the selected day's actual histogram. Forecast
+            markers show what archived weather snapshots would make the same
+            predictor output, at their true forecast age.
+        </p>
+    </div>
+
+    <form class="picker" method="get" action="{{ url_for('solar_diagnostics_page' if component == 'solar' else 'heatpump_diagnostics_page') }}">
+        <label for="component-diag-date">Day</label>
+        <input type="date" id="component-diag-date" name="date"
+               value="{{ day.isoformat() }}">
+        <button type="submit">Show</button>
+        <span class="note">Local timezone: {{ diagnostics.timezone if diagnostics else 'configured site timezone' }}.</span>
+    </form>
+
+    {% if error %}
+    <div class="error">
+        <strong>Could not build the component diagnostic view.</strong>
+        <p>{{ error }}</p>
+    </div>
+    {% else %}
+    {% if diagnostics.model_error %}
+    <div class="warning"><strong>Component model unavailable:</strong> {{ diagnostics.model_error }}. Measured distributions remain visible; model replay and predicted markers are omitted.</div>
+    {% endif %}
+    {% if diagnostics.profile_error %}
+    <div class="warning"><strong>Measured power profile:</strong> {{ diagnostics.profile_error }}</div>
+    {% endif %}
+    {% for note in diagnostics.notes %}
+    <div class="warning">{{ note }}</div>
+    {% endfor %}
+
+    <div class="panel">
+        <div class="meta">
+            <span><strong>Model:</strong> {{ diagnostics.model_path or '—' }}</span>
+            <span><strong>Historical window:</strong> {{ diagnostics.lookback_days }} days, {{ diagnostics.baseline_days }} measured day(s), recency weighted</span>
+            <span><strong>Observed weather:</strong> {{ diagnostics.weather_note }}</span>
+            <span><strong>Replay weather:</strong> {{ diagnostics.replay_archive_days }} day(s) archive/reanalysis{% if diagnostics.replay_forecast_days %}, {{ diagnostics.replay_forecast_days }} day(s) historical-forecast fallback{% endif %}</span>
+            <span><strong>Archived forecast snapshots:</strong> {{ diagnostics.archive_snapshot_count }}</span>
+            {% if component == 'solar' and diagnostics.civil_dawn and diagnostics.civil_dusk %}
+            <span><strong>Civil twilight/daylight (sun &gt; −6°):</strong>
+                {{ diagnostics.civil_dawn.strftime('%H:%M') }}–{{ diagnostics.civil_dusk.strftime('%H:%M') }}
+                · {{ diagnostics.omitted_night_hours|length }} fully civil-night hour(s) omitted</span>
+            {% endif %}
+        </div>
+        {% if component == 'solar' %}
+        <p class="note">
+            Solar power is shown as generation positive, so evening/morning
+            standby or parasitic inverter drain appears as a small negative
+            value to the left of zero. The current solar model uses tilted
+            irradiance, sun-position shading and the inverter cap; cloud cover
+            and temperature are contextual forecast fields, not model inputs.
+        </p>
+        {% else %}
+        <p class="note">
+            Heat-pump power is generation/consumption positive. The current
+            model uses the half-hour slot profile and outdoor temperature bin;
+            the P90 marker uses the same slot/temperature response at its
+            upper quantile. Cloud cover and irradiance are not model inputs.
+        </p>
+        {% endif %}
+    </div>
+
+    <div class="panel">
+        <div class="legend">
+            <span class="legend-item"><span class="swatch baseline"></span>28-day measured baseline (recency weighted)</span>
+            <span class="legend-item"><span class="swatch replay"></span>Model replay on same days with observed weather</span>
+            <span class="legend-item"><span class="swatch actual"></span>Selected day actual</span>
+            <span class="legend-item"><span class="swatch forecast"></span>Forecast snapshot marker (coloured per lead; P90 short dotted)</span>
+            <span>Y-axis: share of observed seconds (normalised per layer)</span>
+        </div>
+    </div>
+
+    <div class="table-wrap">
+        <table class="diag">
+            <thead>
+                <tr>
+                    <th>Hour</th>
+                    {% for column in lead_columns %}
+                    <th style="border-top: 3px solid {{ column.color }};">
+                        {{ column.label }}
+                        <small>{{ 'nearest archived snapshot' }}</small>
+                    </th>
+                    {% endfor %}
+                    <th>Observed weather / measured</th>
+                    <th>Power distribution</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for row in rows %}
+                {% set hour = row.hour %}
+                <tr>
+                    <th>{{ '%02d:00'|format(hour.hour) }}</th>
+                    {% for column in lead_columns %}
+                    {% set cell = hour.forecasts.get(column.target) %}
+                    <td class="fc" style="border-left-color: {{ column.color }};">
+                        {% if cell %}
+                        <div class="lead">{{ fmt_lead(cell.lead_hours) }} before hour</div>
+                        <div class="wx">
+                            {% if component == 'solar' %}
+                            {{ fmt_temp(cell.temperature_c) }} · {{ fmt_cloud(cell.cloud_cover_pct) }} cld · {{ fmt_gti(cell.gti_wm2) }}
+                            {% else %}
+                            {{ fmt_temp(cell.temperature_c) }}
+                            {% endif %}
+                        </div>
+                        <div class="pred">
+                            {{ fmt_kw(cell.predicted_kw) }}
+                            {% if component == 'heatpump' and cell.p90_kw is not none %}
+                            <span>P90 {{ fmt_kw(cell.p90_kw) }}</span>
+                            {% endif %}
+                        </div>
+                        {% else %}
+                        —
+                        {% endif %}
+                    </td>
+                    {% endfor %}
+                    <td class="obs">
+                        {% if component == 'solar' %}
+                        {{ fmt_temp(hour.actual_temperature_c) }} · {{ fmt_cloud(hour.actual_cloud_cover_pct) }} cld · {{ fmt_gti(hour.actual_gti_wm2) }}
+                        {% else %}
+                        {{ fmt_temp(hour.actual_temperature_c) }}
+                        {% endif %}
+                        <div class="measured">
+                            {{ fmt_kw(hour.actual_mean_kw) }}
+                        </div>
+                        <small>{{ '%.0f'|format(hour.actual_coverage_s / 60.0) }} min measured</small>
+                    </td>
+                    <td class="hist">{{ row.svg|safe }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    <div class="panel">
+        <p class="note">
+            <strong>Baseline:</strong> measured power bins from the preceding
+            {{ diagnostics.lookback_days }} days at the same clock hour,
+            weighted towards recent days (yesterday 28/28, then 27/28 … 1/28)
+            and normalised to 100% of observed seconds.
+            <strong>Replay:</strong> the same historical days re-predicted by
+            the current model using archive/reanalysis weather, weighted by
+            the same day weights and measured coverage.
+            <strong>Actual:</strong> the selected day's measured power bins.
+            <strong>Forecast markers:</strong> archived live Open-Meteo
+            snapshots translated by the current predictor; the displayed age
+            is measured from snapshot fetch time to the start of the target
+            hour. Forecast values are not filtered into a histogram yet.
+        </p>
+    </div>
+    {% endif %}
+</div>
+{% endblock %}

@@ -53,6 +53,9 @@ from evse_controller.web.ev_readiness_routes import (
 from evse_controller.web.forecast_skill_routes import (
     register_forecast_skill_routes,
 )
+from evse_controller.web.component_diagnostics_routes import (
+    register_component_diagnostics_routes,
+)
 from evse_controller.web.plan_report_routes import (
     register_plan_report_routes,
 )
@@ -2171,6 +2174,7 @@ register_load_profile_routes(app)
 register_local_weather_routes(app)
 register_ev_readiness_routes(app)
 register_forecast_skill_routes(app)
+register_component_diagnostics_routes(app)
 register_plan_report_routes(app)
 register_value_report_routes(app)
 register_component_report_routes(app)

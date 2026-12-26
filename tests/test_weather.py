@@ -12,7 +12,9 @@ from evse_controller.weather import (
     OpenMeteoArchiveClient,
     OpenMeteoClient,
     OpenMeteoHistoricalForecastClient,
+    WeatherForecastArchive,
     WeatherNotConfigured,
+    forecast_archive,
     parse_weather_payload,
     snapshot_from_payload,
     snapshot_to_payload,
@@ -95,6 +97,49 @@ def test_fetch_parses_and_caches(configured, tmp_path):
     assert cached.hours[1].shortwave_radiation_wm2 == pytest.approx(180.0)
     assert cached.panel_tilt == pytest.approx(35.0)
     assert cached.panel_azimuth == pytest.approx(180.0)
+
+
+def test_fetch_archives_the_snapshot_with_its_fetch_time(configured, tmp_path):
+    session = FakeSession(payload())
+    client = OpenMeteoClient(
+        session=session, cache_file=tmp_path / "weather.json"
+    )
+
+    snapshot = client.fetch(at=FETCHED)
+
+    archived = forecast_archive.snapshots_for_day(DAY)
+    assert len(archived) == 1
+    saved = archived[0]
+    assert saved.fetched_at == FETCHED
+    assert saved.model == snapshot.model
+    assert saved.hours[1].tilted_irradiance_wm2 == pytest.approx(210.0)
+    assert saved.hours[0].cloud_cover_pct == pytest.approx(25.0)
+    archive_dir = tmp_path / "weather_forecast_snapshots"
+    assert (archive_dir / f"{DAY.isoformat()}.jsonl").is_file()
+
+
+def test_forecast_archive_reads_recent_daily_files_and_skips_bad_lines(
+    configured, tmp_path
+):
+    archive = WeatherForecastArchive(tmp_path / "archive")
+    fetched_first = FETCHED - timedelta(days=1)
+    first = parse_weather_payload(payload(), fetched_at=fetched_first)
+    second = parse_weather_payload(payload(), fetched_at=FETCHED)
+    archive.record(first)
+    archive.record(second)
+    path = archive.directory / f"{DAY.isoformat()}.jsonl"
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write("not json\n")
+
+    archived = archive.snapshots_for_day(DAY)
+
+    assert [item.fetched_at for item in archived] == [
+        fetched_first,
+        FETCHED,
+    ]
+    # A short lookback excludes the earlier fetch day.
+    recent_only = archive.snapshots_for_day(DAY, lookback_days=0)
+    assert [item.fetched_at for item in recent_only] == [FETCHED]
 
 
 def test_request_uses_open_meteo_south_zero_azimuth(configured, tmp_path):

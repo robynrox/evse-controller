@@ -286,6 +286,29 @@ completed fixes.
   actual is total, forecast vs actual-weather model is weather input error,
   and actual-weather model vs actual is model error.  It uses the holdout
   `model.json` and flags days at or before its training cutoff as in-sample.
+- `component_diagnostics.py` and
+  `web/component_diagnostics_routes.py` serve the selected-day
+  `/reports/solar` and `/reports/heatpump` diagnostic pages.  Each row is one
+  clock hour (two half-hour slots) with three normalised power histograms:
+  the recency-weighted 28-day measured baseline from
+  `data/state/load_profile/*.json`, the current predictor's replay over those
+  historical days using observed weather (archive/reanalysis, falling back to
+  the historical-forecast weather file when the archive lacks recent days),
+  and the selected day's actual distribution.  Archived forecast snapshots
+  are translated through the same predictor into markers at their actual
+  forecast age, matched near the `T-24/18/12/6/3h` targets.  Solar flips the
+  meter sign to generation-positive so inverter standby/drain is a negative
+  power, uses `solar_position` elevation `> -6°` (civil twilight) to retain
+  boundary hours and omit fully dark hours, and reports civil dawn/dusk.
+  Heat pump retains all 24 hours and includes P90 markers.  No
+  forecast-conditioned histogram is computed; that awaits a future model
+  change.  `weather.py`'s `WeatherForecastArchive` appends every live
+  Open-Meteo `fetch()` snapshot with `fetched_at` to
+  `data/state/weather_forecast_snapshots/YYYY-MM-DD.jsonl` (cache still keeps
+  only the latest), starting from deployment; fixed-lead historical backfill
+  via Previous Runs API is a follow-up.  Tests:
+  `tests/test_component_diagnostics.py`,
+  `tests/test_component_diagnostics_routes.py` and `tests/test_weather.py`.
 - `web/load_profile_routes.py` serves `/reports/load-profile`: a p10/p50/p90
   forecast-versus-actual fan chart with a rounded min-to-max axis that includes
   negative solar/export values, a 14-day heatmap with blue positive and green

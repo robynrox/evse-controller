@@ -75,6 +75,7 @@ All variable data (configuration, logs, and state) is stored in a `data` directo
 - `data/logs/` - Log files
 - `data/state/` - State files including schedule, supplier energy sessions and EV-availability windows, EVSE state, EV readiness targets and the recurring readiness schedule, and the Agile rate cache
 - `data/state/battery_telemetry/` - Append-only daily JSONL files for passive SoC-step and power/current telemetry
+- `data/state/weather_forecast_snapshots/` - Append-only daily JSONL archive of live Open-Meteo forecast snapshots with fetch times
 - `data/reports/daily/` - One JSON half-hour energy report per day
 
 You can override the data directory location by setting the `EVSE_DATA_DIR` environment variable:
@@ -638,6 +639,40 @@ lookback. The model is the holdout `model.json`; a day at or before its
 where available, otherwise archive/reanalysis. The historical forecast
 archive is not a fixed lead time; use the Previous Runs API for a strict
 day-ahead comparison.
+
+#### Solar and heat-pump diagnostics (`/reports/solar`, `/reports/heatpump`)
+Two selected-day diagnostic pages explain how the current deterministic
+component predictor relates to measured history without inventing a filtered
+forecast distribution. Each clock-hour row combines the two half-hour slots and
+shows:
+
+- the preceding 28-day measured power histogram for that clock hour, with
+  recency weights (yesterday 28/28 down to 1/28) normalised to the share of
+  observed seconds;
+- a model-replay histogram produced by running the current predictor over those
+  same historical days with observed weather (archive/reanalysis where
+  available, otherwise the historical-forecast weather file as a labelled
+  fallback);
+- the selected day's measured power histogram;
+- forecast markers from archived live Open-Meteo snapshots, translated through
+  the current predictor and labelled by their actual forecast age (fetch time
+  to target hour start), matched near the `T-24/18/12/6/3h` selection windows;
+- observed weather and measured mean power where available.
+
+The solar page flips the profile meter sign so generation is positive and
+inverter standby/parasitic drain remains as a small negative power in the
+histogram. It uses solar elevation `-6°` (civil twilight) to omit fully dark
+hours while retaining any hour overlapping civil twilight/daylight, and reports
+civil dawn/dusk times. The heat-pump page retains all 24 hours and shows P50
+markers plus P90 ticks. Cloud cover and ambient temperature are context fields,
+not inputs to the current solar predictor; the current heat-pump model uses
+temperature and slot profile.
+
+Live `OpenMeteoClient.fetch()` calls append each forecast snapshot with its
+fetch time to `data/state/weather_forecast_snapshots/YYYY-MM-DD.jsonl`; the
+cache still keeps only the latest snapshot. The archive starts collecting from
+the first fetch after deployment; historical fixed-lead backfill (Previous Runs
+API) and a future histogram-filter model are separate follow-ups.
 
 #### Vehicle profile and change vehicle
 

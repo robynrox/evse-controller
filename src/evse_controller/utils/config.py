@@ -226,6 +226,12 @@ class Config:
         return get_data_dir() / "state" / "weather_forecast_history"
 
     @property
+    def WEATHER_FORECAST_SNAPSHOT_DIR(self):
+        """Live Open-Meteo forecast snapshots archived with fetch times."""
+        self._ensure_initialized()
+        return get_data_dir() / "state" / "weather_forecast_snapshots"
+
+    @property
     def NET_GRID_MODEL_FILE(self):
         """Fitted component net-grid model used by shadow backtests."""
         self._ensure_initialized()
