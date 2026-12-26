@@ -115,6 +115,7 @@ def test_solar_page_renders_histograms_markers_and_civil_night(
     assert response.status_code == 200
     body = response.get_data(as_text=True)
     assert "Solar forecast diagnostics" in body
+    assert "color: #1f2933" in body
     assert "T−24h" in body
     assert "24h 00m before hour" in body
     assert "7.0°C · 70% cld · 365 W/m²" in body
