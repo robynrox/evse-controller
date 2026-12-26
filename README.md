@@ -1678,8 +1678,12 @@ geometry above.
 The controller starts one low-priority worker per day after the configured
 hour. The worker refreshes the Influx analysis export when InfluxDB is
 enabled, or reads the daily report files when it is not, and refreshes the
-historical forecast weather. It fits on complete historic days only and
-atomically replaces `live_model.json`. If there are fewer than the minimum
+historical forecast weather. It also refreshes the observed/reanalysis
+weather archive (`data/analysis/weather_history.csv.gz`) through yesterday on
+a best-effort basis for the diagnostics reports; an archive failure is
+recorded on the job without discarding the previous file or blocking the
+model fit. It fits on complete historic days only and atomically replaces
+`live_model.json`. If there are fewer than the minimum
 measured days, or the fit fails, the old model is kept and the job retries the
 next day. The last job status and data source are shown on the config page,
 and the job files are under `data/state/live_model_fit/`.

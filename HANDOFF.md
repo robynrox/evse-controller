@@ -763,7 +763,10 @@ completed fixes.
   and marks a dead worker `interrupted`.  The worker refreshes the Influx
   analysis export when InfluxDB is enabled, or builds records from
   `data/reports/daily/*.json` when it is not, and refreshes the historical
-  forecast weather.  The daily-report path needs labelled solar and heat-pump
+  forecast weather. It also runs the archive/reanalysis weather refresh for
+  `data/analysis/weather_history.csv.gz` through yesterday (best effort: a
+  failed archive refresh is stored as `archive_weather_error` on the job and
+  leaves the old archive and model fit intact).  The daily-report path needs labelled solar and heat-pump
   series (matched case-insensitively).  It fits on complete historic days
   only, and atomically replaces `live_model.json`.  A skip or failure leaves
   the old model in place and is retried the next day.  The config page shows

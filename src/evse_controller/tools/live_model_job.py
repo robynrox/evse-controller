@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import Optional
 from zoneinfo import ZoneInfo
 
+from evse_controller.utils.logging_config import warning
+
 
 JOB_FILE = "job.json"
 
@@ -40,6 +42,65 @@ def _write_json(path: Path, payload: dict) -> None:
 def _temp_csv(path: Path) -> Path:
     """A gzip-compatible temporary path next to *path*."""
     return path.with_suffix(path.suffix + ".tmp.gz")
+
+
+def _refresh_observed_weather_archive(
+    job: dict,
+    fetch_main,
+    start: date,
+    end: date,
+) -> Optional[str]:
+    """Refresh the observed/reanalysis weather CSV used by reports.
+
+    This is a best-effort companion to the forecast refresh: the diagnostics
+    pages use the archive for model replay and observed weather, but a failed
+    archive download must not fail the live-model fit or discard the previous
+    archive.  Returns an error message when it was not refreshed.
+    """
+    raw_path = job.get("archive_weather_path")
+    if not raw_path:
+        return None
+    path = Path(str(raw_path)).expanduser()
+    temporary = _temp_csv(path)
+    if end < start:
+        return None
+    try:
+        code = fetch_main(
+            [
+                "--source",
+                "archive",
+                "--start",
+                start.isoformat(),
+                "--end",
+                end.isoformat(),
+                "--latitude",
+                str(job["latitude"]),
+                "--longitude",
+                str(job["longitude"]),
+                "--panel-azimuth",
+                str(job["panel_azimuth"]),
+                "--panel-tilt",
+                str(job["panel_tilt"]),
+                "--output",
+                str(temporary),
+                "--quiet",
+            ]
+        )
+        if temporary.exists() and temporary.stat().st_size > 0:
+            os.replace(temporary, path)
+        elif code == 0:
+            return "archive weather refresh wrote no output"
+        if code != 0:
+            # fetch_weather_history returns 1 when some days are still missing
+            # even though it wrote the available days; keep any good output.
+            return f"archive weather refresh exit code {code}"
+        return None
+    except Exception as exc:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+        return f"{type(exc).__name__}: {exc}"
 
 
 def run_job(job_dir: Path) -> int:
@@ -97,6 +158,17 @@ def run_job(job_dir: Path) -> int:
         if weather_code != 0:
             raise RuntimeError(
                 f"weather refresh failed with exit code {weather_code}"
+            )
+        job["archive_weather_error"] = _refresh_observed_weather_archive(
+            job,
+            fetch_main,
+            start,
+            today - timedelta(days=1),
+        )
+        if job["archive_weather_error"]:
+            warning(
+                "LIVE MODEL: Observed weather archive was not refreshed: "
+                f"{job['archive_weather_error']}"
             )
 
         local_zone = ZoneInfo(str(job["timezone"]))

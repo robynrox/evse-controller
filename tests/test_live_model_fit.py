@@ -46,6 +46,11 @@ def _patch_config(monkeypatch, tmp_path, **overrides):
     )
     monkeypatch.setattr(
         Config,
+        "WEATHER_ARCHIVE_FILE",
+        property(lambda self: tmp_path / "weather_history.csv.gz"),
+    )
+    monkeypatch.setattr(
+        Config,
         "LIVE_COMPONENT_MODEL_FILE",
         property(lambda self: tmp_path / "live_model.json"),
     )
@@ -109,6 +114,7 @@ def test_spec_carries_the_configured_geometry(tmp_path, monkeypatch):
     assert spec["heatpump_available"] is True
     assert spec["influx_path"].endswith("influx.csv.gz")
     assert spec["weather_path"].endswith("weather.csv.gz")
+    assert spec["archive_weather_path"].endswith("weather_history.csv.gz")
     assert spec["model_path"].endswith("live_model.json")
 
 

@@ -21,6 +21,7 @@ def _job(tmp_path, *, min_days=14, source="influx"):
         "daily_report_dir": str(tmp_path / "daily"),
         "influx_path": str(tmp_path / "influx.csv.gz"),
         "weather_path": str(tmp_path / "weather.csv.gz"),
+        "archive_weather_path": str(tmp_path / "weather_history.csv.gz"),
         "model_path": str(tmp_path / "live_model.json"),
         "kwp": 4.7,
         "inverter_limit_kw": 3.6,
@@ -105,6 +106,65 @@ def test_worker_writes_the_live_model(tmp_path, monkeypatch):
     assert (tmp_path / "live_model.json").exists()
     assert (tmp_path / "influx.csv.gz").exists()
     assert (tmp_path / "weather.csv.gz").exists()
+    assert (tmp_path / "weather_history.csv.gz").exists()
+
+
+def test_worker_refreshes_the_observed_weather_archive(
+    tmp_path, monkeypatch
+):
+    import evse_controller.tools.fetch_weather_history as fetch_tool
+
+    calls = []
+
+    def fake_fetch(argv):
+        calls.append(list(argv))
+        return _fake_refresh(argv)
+
+    _patch_tools(monkeypatch, days=14)
+    monkeypatch.setattr(fetch_tool, "main", fake_fetch)
+
+    job_dir, code = _run(tmp_path, _job(tmp_path))
+
+    assert code == 0
+    assert len(calls) == 2
+    assert calls[0][calls[0].index("--source") + 1] == (
+        "historical-forecast"
+    )
+    archive_call = calls[1]
+    assert archive_call[archive_call.index("--source") + 1] == "archive"
+    assert "--end" in archive_call
+    job = json.loads((job_dir / "job.json").read_text())
+    assert job["archive_weather_error"] is None
+
+
+def test_worker_keeps_fitting_when_the_archive_refresh_fails(
+    tmp_path, monkeypatch
+):
+    import evse_controller.tools.fetch_weather_history as fetch_tool
+
+    archive_path = tmp_path / "weather_history.csv.gz"
+    archive_path.write_bytes(b"old archive")
+
+    def fake_fetch(argv):
+        if "--source" in argv and argv[argv.index("--source") + 1] == (
+            "archive"
+        ):
+            return 1
+        return _fake_refresh(argv)
+
+    _patch_tools(monkeypatch, days=14)
+    monkeypatch.setattr(fetch_tool, "main", fake_fetch)
+
+    job_dir, code = _run(tmp_path, _job(tmp_path))
+
+    assert code == 0
+    job = json.loads((job_dir / "job.json").read_text())
+    assert job["status"] == "complete"
+    assert "archive weather refresh exit code 1" in (
+        job["archive_weather_error"]
+    )
+    assert archive_path.read_bytes() == b"old archive"
+    assert (tmp_path / "live_model.json").exists()
 
 
 def test_worker_uses_daily_reports_without_influx(
