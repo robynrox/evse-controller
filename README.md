@@ -2312,17 +2312,20 @@ python -m evse_controller.tools.heatpump_histogram_research \
     --influx data/analysis/influx_analysis.csv.gz \
     --weather data/analysis/weather_history.csv.gz \
     --forecast-weather data/analysis/weather_forecast_history.csv.gz \
-    --dhw-window 23:30-00:30 \
-    --legionella-window "Thu 23:30-00:45" \
-    --test-days 60 --window-days 28,90,365 \
-    --bandwidths 1.0,1.5,2.0 --recency-mode uniform
+    --dhw-window 23:40-00:10 \
+    --legionella-window "Fri 00:00-00:30" \
+    --test-days 60 --window-days 365 \
+    --bandwidths 1.0,1.5 --recency-mode uniform
 ```
 
 It aligns the exported Influx CSV with observed or historical-forecast
 weather and classifies each sample as weekly legionella, daily DHW or space
 heating using repeatable `--dhw-window` (daily `HH:MM-HH:MM`) and
 `--legionella-window` (`Mon HH:MM-HH:MM`) options; windows may cross midnight
-and use the start weekday for the weekly cycle. For each held-out day it
+and use the start weekday for the weekly cycle. Where windows overlap, the
+weekly legionella class takes precedence over daily DHW. A half-hour slot
+straddling a schedule boundary mixes the regime-specific historical
+distributions in proportion to its share of each regime. For each held-out day it
 compares the current slot/temperature-bin model with a recency- or
 temperature-weighted mixture of historical half-hour power histograms,
 reporting CRPS, mean/median MAE and bias, and effective contributing days.

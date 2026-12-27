@@ -23,7 +23,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
-from typing import Iterable, Optional, Sequence
+from typing import Iterable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from evse_controller.forecasting.heatpump import (
@@ -295,6 +295,95 @@ def weighted_histogram(
     }
 
 
+def mixed_weighted_histogram(
+    samples: Sequence[Observation],
+    *,
+    target_day: date,
+    target_temp: Optional[float],
+    regime_fractions: Mapping[str, float],
+    window_days: int,
+    bin_width_w: float,
+    bin_count: int,
+    bandwidth_c: Optional[float] = None,
+    weekday_mode: str = "uniform",
+    weekday_other_weight: float = 0.25,
+    recency_mode: str = "linear",
+) -> Optional[dict]:
+    """Mix regime-conditional histograms for a partly scheduled slot.
+
+    A 30-minute slot can straddle a user schedule window (for example a
+    23:40–00:10 DHW cycle spans parts of two half-hour slots).  The target
+    slot's expected power distribution is the time-fraction mixture of the
+    historical distributions for each regime present in that slot.
+    """
+    total_fraction = sum(
+        float(value)
+        for value in regime_fractions.values()
+        if value > 0
+    )
+    if total_fraction <= 0:
+        return None
+    weights = [0.0] * bin_count
+    contributions: list[tuple[float, dict]] = []
+    matched_samples = 0
+    effective_days = 0.0
+    for regime, raw_fraction in regime_fractions.items():
+        fraction = float(raw_fraction) / total_fraction
+        if fraction <= 0:
+            continue
+        candidate = weighted_histogram(
+            samples,
+            target_day=target_day,
+            target_temp=target_temp if regime == "space" else None,
+            regime=regime,
+            window_days=window_days,
+            bin_width_w=bin_width_w,
+            bin_count=bin_count,
+            bandwidth_c=bandwidth_c if regime == "space" else None,
+            weekday_mode=weekday_mode,
+            weekday_other_weight=weekday_other_weight,
+            recency_mode=recency_mode,
+        )
+        if candidate is None:
+            return None
+        contributions.append((fraction, candidate))
+        for index, probability in enumerate(candidate["probabilities"]):
+            weights[index] += fraction * probability
+        matched_samples += int(candidate["matched_samples"])
+        effective_days += fraction * float(candidate["effective_days"])
+    total = sum(weights)
+    if total <= 0 or not contributions:
+        return None
+    probabilities = tuple(weight / total for weight in weights)
+    mean_kw = sum(
+        fraction * float(candidate["mean_kw"])
+        for fraction, candidate in contributions
+    )
+    if len(contributions) == 1:
+        return {
+            **contributions[0][1],
+            "probabilities": probabilities,
+            "mean_kw": mean_kw,
+            "matched_samples": matched_samples,
+            "effective_days": effective_days,
+        }
+    cumulative = 0.0
+    median_kw = contributions[-1][1]["median_kw"]
+    for index, probability in enumerate(probabilities):
+        cumulative += probability
+        if cumulative >= 0.5:
+            median_kw = (index + 0.5) * bin_width_w / 1000.0
+            break
+    return {
+        "probabilities": probabilities,
+        "mean_kw": mean_kw,
+        "median_kw": median_kw,
+        "effective_days": effective_days,
+        "matched_samples": matched_samples,
+        "total_weight": total,
+    }
+
+
 def histogram_crps_kw(
     probabilities: Sequence[float],
     samples_w: Sequence[float],
@@ -508,6 +597,29 @@ def _schedule_summary(observations: Sequence[Observation]) -> dict:
     }
 
 
+def _regime_fractions(items: Sequence[Observation]) -> dict[str, float]:
+    counts: dict[str, int] = defaultdict(int)
+    for item in items:
+        counts[item.regime] += 1
+    total = len(items)
+    if total <= 0:
+        return {}
+    return {
+        regime: count / float(total)
+        for regime, count in sorted(counts.items())
+    }
+
+
+def _slot_category(items: Sequence[Observation]) -> str:
+    """Classify a target slot for reporting from its sample composition."""
+    regimes = {item.regime for item in items}
+    if "legionella" in regimes:
+        return "legionella"
+    if "dhw" in regimes:
+        return "dhw"
+    return "space"
+
+
 def _parse_list(text: str, cast):
     values = []
     for part in str(text).split(","):
@@ -559,14 +671,15 @@ def _evaluate_mode(
     by_regime_samples: dict[int, list[Observation]] = defaultdict(list)
     for item in observations:
         by_regime_samples[item.slot].append(item)
+    groups_by_category: dict[
+        str, list[tuple[tuple[date, int], list[Observation]]]
+    ] = defaultdict(list)
+    for key, items in test_groups.items():
+        groups_by_category[_slot_category(items)].append((key, items))
 
     rows: list[dict] = []
     for regime in ("space", "dhw", "legionella"):
-        regime_groups = [
-            (key, items)
-            for key, items in test_groups.items()
-            if items[0].regime == regime
-        ]
+        regime_groups = groups_by_category.get(regime, [])
         if not regime_groups:
             continue
         if regime == "space":
@@ -620,53 +733,58 @@ def _evaluate_mode(
         else:
             for window_days in windows:
                 for weekday_mode in ("uniform", "weekly"):
-                    acc = _Accumulator()
-                    for (day, slot), items in regime_groups:
-                        candidate = weighted_histogram(
-                            by_regime_samples[slot],
-                            target_day=day,
-                            target_temp=None,
-                            regime=regime,
-                            window_days=window_days,
-                            bin_width_w=bin_width_w,
-                            bin_count=bin_count,
-                            weekday_mode=weekday_mode,
-                            weekday_other_weight=weekday_other_weight,
-                            recency_mode=recency_mode,
-                        )
-                        if candidate is None:
-                            continue
-                        actual = [item.power_w for item in items]
-                        actual_mean = sum(actual) / len(actual) / 1000.0
-                        crps = histogram_crps_kw(
-                            candidate["probabilities"],
-                            actual,
-                            bin_width_w,
-                        )
-                        acc.add(
-                            actual_mean=actual_mean,
-                            candidate=candidate,
-                            current_p50=current.get((day, slot)),
-                            crps=crps,
-                        )
-                    row = {
-                        "weather": mode,
-                        "regime": regime,
-                        "window_days": window_days,
-                        "bandwidth_c": None,
-                        "weekday_mode": weekday_mode,
-                        "weekday_other_weight": (
-                            weekday_other_weight
-                            if weekday_mode == "weekly"
-                            else None
-                        ),
-                        "recency_mode": recency_mode,
-                        "test_start": test_start.isoformat(),
-                        "test_end": test_end.isoformat(),
-                        **acc.row(),
-                    }
-                    if acc.n:
-                        rows.append(row)
+                    for bandwidth in bandwidths:
+                        acc = _Accumulator()
+                        for (day, slot), items in regime_groups:
+                            target_temp = sum(
+                                item.temperature_c for item in items
+                            ) / len(items)
+                            candidate = mixed_weighted_histogram(
+                                by_regime_samples[slot],
+                                target_day=day,
+                                target_temp=target_temp,
+                                regime_fractions=_regime_fractions(items),
+                                window_days=window_days,
+                                bin_width_w=bin_width_w,
+                                bin_count=bin_count,
+                                bandwidth_c=bandwidth,
+                                weekday_mode=weekday_mode,
+                                weekday_other_weight=weekday_other_weight,
+                                recency_mode=recency_mode,
+                            )
+                            if candidate is None:
+                                continue
+                            actual = [item.power_w for item in items]
+                            actual_mean = sum(actual) / len(actual) / 1000.0
+                            crps = histogram_crps_kw(
+                                candidate["probabilities"],
+                                actual,
+                                bin_width_w,
+                            )
+                            acc.add(
+                                actual_mean=actual_mean,
+                                candidate=candidate,
+                                current_p50=current.get((day, slot)),
+                                crps=crps,
+                            )
+                        row = {
+                            "weather": mode,
+                            "regime": regime,
+                            "window_days": window_days,
+                            "bandwidth_c": bandwidth,
+                            "weekday_mode": weekday_mode,
+                            "weekday_other_weight": (
+                                weekday_other_weight
+                                if weekday_mode == "weekly"
+                                else None
+                            ),
+                            "recency_mode": recency_mode,
+                            "test_start": test_start.isoformat(),
+                            "test_end": test_end.isoformat(),
+                            **acc.row(),
+                        }
+                        if acc.n:
+                            rows.append(row)
     return rows, {
         "test_days": [day.isoformat() for day in test_days],
         "test_slots": len(test_groups),

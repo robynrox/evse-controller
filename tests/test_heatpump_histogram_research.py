@@ -166,6 +166,38 @@ def test_weighted_histogram_weekday_weighting_for_dhw():
     assert weekly["probabilities"][5] < uniform["probabilities"][5]
 
 
+def test_mixed_histogram_weights_partially_scheduled_slot():
+    # 23:30 slot is 2/3 DHW at 3 kW and 1/3 space heating at 0.5 kW.
+    samples = []
+    for day in range(1, 4):
+        samples.append(_obs(day, 47, 3000.0, 10.0, regime="dhw"))
+        samples.append(_obs(day, 47, 500.0, 10.0, regime="space"))
+    items = [
+        _obs(4, 47, 3000.0, 10.0, regime="dhw"),
+        _obs(4, 47, 3000.0, 10.0, regime="dhw"),
+        _obs(4, 47, 500.0, 10.0, regime="space"),
+    ]
+    assert research._regime_fractions(items) == pytest.approx(
+        {"dhw": 2 / 3, "space": 1 / 3}
+    )
+    assert research._slot_category(items) == "dhw"
+    result = research.mixed_weighted_histogram(
+        samples,
+        target_day=date(2026, 1, 4),
+        target_temp=10.0,
+        regime_fractions=research._regime_fractions(items),
+        window_days=3,
+        bin_width_w=100.0,
+        bin_count=40,
+        bandwidth_c=1.0,
+        weekday_mode="uniform",
+    )
+    assert result is not None
+    assert result["mean_kw"] == pytest.approx(2 / 3 * 3.0 + 1 / 3 * 0.5)
+    assert result["probabilities"][30] == pytest.approx(2 / 3)
+    assert result["probabilities"][5] == pytest.approx(1 / 3)
+
+
 def test_histogram_crps_is_zero_at_centre_and_counts_within_bin_error():
     probs = [0.0] * 10
     probs[5] = 1.0  # 500-600 W bin, centre 550 W
@@ -240,7 +272,7 @@ def test_research_harness_runs_end_to_end(tmp_path):
     assert space and space[0]["slots"] == 2
     assert space[0]["current_p50_mae_kw"] is not None
     assert space[0]["crps_kw"] is not None
-    assert dhw and dhw[0]["bandwidth_c"] is None
+    assert dhw and dhw[0]["bandwidth_c"] == 1.0
     weekday = [
         row for row in rows if row["weekday_mode"] == "weekly"
     ]
