@@ -257,6 +257,25 @@ def test_trailing_temperature_kernel_conditions_the_histogram():
     assert result["probabilities"][10] > 0.999
 
 
+def test_active_probability_calibration_moves_probability_mass():
+    probabilities = [0.8, 0.0, 0.0, 0.2]  # 0.2 active at >=100 W
+    candidate = {
+        "probabilities": tuple(probabilities),
+        "mean_kw": 0.08,
+        "median_kw": 0.05,
+        "effective_days": 1.0,
+        "matched_samples": 1,
+    }
+    calibrated = research._calibrate_active_probability(
+        candidate, 0.2, bin_width_w=100.0
+    )
+    assert research.histogram_active_probability(
+        calibrated["probabilities"], 100.0
+    ) == pytest.approx(0.4)
+    assert calibrated["probabilities"][0] == pytest.approx(0.6)
+    assert calibrated["probabilities"][3] == pytest.approx(0.4)
+
+
 def test_blend_histogram_candidates_mixes_probabilities():
     first = {
         "probabilities": tuple(
@@ -432,6 +451,8 @@ def test_research_harness_runs_end_to_end(tmp_path):
         adaptive_switch_margin=0.0,
         adaptive_weighting="hard",
         adaptive_blend_temperature=0.005,
+        adaptive_calibration_scope="none",
+        adaptive_calibration_days=0,
         output_dir=str(out),
         quiet=True,
     )
@@ -458,6 +479,9 @@ def test_research_harness_runs_end_to_end(tmp_path):
     assert space[0]["pinball_50_kw"] is not None
     assert space[0]["interval_80_coverage"] is not None
     assert space[0]["active_probability_mae"] is not None
+    assert space[0]["active_probability_bias"] is not None
+    assert space[0]["below_interval_80_rate"] is not None
+    assert space[0]["above_interval_80_rate"] is not None
     assert dhw and dhw[0]["bandwidth_c"] == 1.0
     weekday = [
         row for row in rows if row["weekday_mode"] == "weekly"

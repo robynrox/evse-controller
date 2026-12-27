@@ -2344,6 +2344,12 @@ selection days and writes `adaptive_metrics.csv` and `adaptive_choices.csv`.
 `--adaptive-min-hold-days`, `--adaptive-switch-margin` and
 `--adaptive-weighting soft --adaptive-blend-temperature` are available for
 experiments with switching hysteresis or soft blends of window histograms.
+Causal active-probability recalibration is available with
+`--adaptive-calibration-scope global|slot` and `--adaptive-calibration-days`:
+it adjusts active-bin mass using validation-period active bias without
+changing the conditioning features. Metrics include signed
+`active_probability_bias`, below/above 80%-interval miss rates, CRPS,
+pinball loss and interval coverage.
 Mean/median MAE and bias remain reference
 diagnostics against the current scalar P50 model. Outputs
 `metrics.csv`, `schedule_by_weekday.csv`,

@@ -51,6 +51,7 @@ DEFAULT_BIN_WIDTH_W = 25.0
 ACTIVE_THRESHOLD_W = 100.0
 PINBALL_QUANTILES = (0.1, 0.5, 0.9)
 INTERVAL_QUANTILES = (0.1, 0.9)
+CALIBRATION_MIN_SLOT_SAMPLES = 5
 DEFAULT_TEST_DAYS = 60
 DEFAULT_CURRENT_HISTORY_DAYS = 400
 
@@ -693,7 +694,10 @@ class _Accumulator:
         self.crps_sum = 0.0
         self.pinball_sums = {q: 0.0 for q in PINBALL_QUANTILES}
         self.coverage_sum = 0.0
+        self.below_interval_sum = 0.0
+        self.above_interval_sum = 0.0
         self.active_probability_abs = 0.0
+        self.active_probability_bias = 0.0
         self.current_abs = 0.0
         self.current_bias = 0.0
         self.effective_days = 0.0
@@ -739,6 +743,14 @@ class _Accumulator:
             INTERVAL_QUANTILES[1],
             bin_width_w,
         )
+        below = sum(
+            1.0 for value in actual_power_w if float(value) < low_w
+        )
+        above = sum(
+            1.0 for value in actual_power_w if float(value) > high_w
+        )
+        self.below_interval_sum += below / len(actual_power_w)
+        self.above_interval_sum += above / len(actual_power_w)
         self.coverage_sum += sum(
             1.0
             for value in actual_power_w
@@ -755,6 +767,7 @@ class _Accumulator:
         self.active_probability_abs += abs(
             predicted_active - actual_active
         )
+        self.active_probability_bias += predicted_active - actual_active
         self.effective_days += float(candidate["effective_days"])
         if current_p50 is not None:
             self.current_abs += abs(current_p50 - actual_mean)
@@ -772,7 +785,10 @@ class _Accumulator:
                 "pinball_50_kw": None,
                 "pinball_90_kw": None,
                 "interval_80_coverage": None,
+                "below_interval_80_rate": None,
+                "above_interval_80_rate": None,
                 "active_probability_mae": None,
+                "active_probability_bias": None,
                 "current_p50_mae_kw": None,
                 "current_p50_bias_kw": None,
                 "mean_effective_days": None,
@@ -787,8 +803,13 @@ class _Accumulator:
             "pinball_50_kw": self.pinball_sums[0.5] / self.n,
             "pinball_90_kw": self.pinball_sums[0.9] / self.n,
             "interval_80_coverage": self.coverage_sum / self.n,
+            "below_interval_80_rate": self.below_interval_sum / self.n,
+            "above_interval_80_rate": self.above_interval_sum / self.n,
             "active_probability_mae": (
                 self.active_probability_abs / self.n
+            ),
+            "active_probability_bias": (
+                self.active_probability_bias / self.n
             ),
             "current_p50_mae_kw": self.current_abs / self.n,
             "current_p50_bias_kw": self.current_bias / self.n,
@@ -1201,6 +1222,68 @@ def _blend_histogram_candidates(
     }
 
 
+def _candidate_from_probabilities(
+    probabilities: Sequence[float],
+    base: Mapping,
+    *,
+    bin_width_w: float,
+) -> dict:
+    normalized = list(float(value) for value in probabilities)
+    total = sum(normalized)
+    if total <= 0:
+        return dict(base)
+    normalized = [value / total for value in normalized]
+    mean_kw = sum(
+        (index + 0.5) * bin_width_w / 1000.0 * probability
+        for index, probability in enumerate(normalized)
+    )
+    cumulative = 0.0
+    median_kw = 0.0
+    for index, probability in enumerate(normalized):
+        cumulative += probability
+        if cumulative >= 0.5:
+            median_kw = (index + 0.5) * bin_width_w / 1000.0
+            break
+    return {
+        **base,
+        "probabilities": tuple(normalized),
+        "mean_kw": mean_kw,
+        "median_kw": median_kw,
+    }
+
+
+def _calibrate_active_probability(
+    candidate: Mapping,
+    delta: float,
+    *,
+    bin_width_w: float,
+) -> dict:
+    """Shift active-bin probability mass by *delta* while keeping shape."""
+    probabilities = candidate["probabilities"]
+    current_active = histogram_active_probability(
+        probabilities, bin_width_w
+    )
+    if current_active <= 1e-9 or current_active >= 1.0 - 1e-9:
+        return dict(candidate)
+    target_active = min(1.0, max(0.0, current_active + delta))
+    if abs(target_active - current_active) <= 1e-12:
+        return dict(candidate)
+    active_scale = target_active / current_active
+    inactive_scale = (1.0 - target_active) / (1.0 - current_active)
+    adjusted = []
+    for index, probability in enumerate(probabilities):
+        center = (index + 0.5) * bin_width_w
+        scale = (
+            active_scale
+            if center >= ACTIVE_THRESHOLD_W
+            else inactive_scale
+        )
+        adjusted.append(float(probability) * scale)
+    return _candidate_from_probabilities(
+        adjusted, candidate, bin_width_w=bin_width_w
+    )
+
+
 def _evaluate_adaptive_windows(
     mode: str,
     observations: Sequence[Observation],
@@ -1214,6 +1297,8 @@ def _evaluate_adaptive_windows(
     switch_margin: float,
     weighting: str,
     blend_temperature: float,
+    calibration_scope: str,
+    calibration_days: int,
     bandwidth: float,
     bin_width_w: float,
     recency_mode: str,
@@ -1234,7 +1319,9 @@ def _evaluate_adaptive_windows(
     by_slot: dict[int, list[Observation]] = defaultdict(list)
     for item in observations:
         by_slot[item.slot].append(item)
-    validation_start = test_start - timedelta(days=selection_days)
+    validation_start = test_start - timedelta(
+        days=max(selection_days, calibration_days)
+    )
     day_slots: dict[
         date, list[tuple[int, list[Observation]]]
     ] = defaultdict(list)
@@ -1269,10 +1356,16 @@ def _evaluate_adaptive_windows(
                 _trailing_mean(items, "solar_irradiance_wm2"),
             )
     daily_crps: dict[int, dict[date, float]] = {}
+    active_history: dict[
+        int, dict[tuple[date, int], tuple[float, float]]
+    ] = {}
     test_predictions: dict[int, dict[tuple[date, int], tuple[dict, list[float]]]] = {}
     for window_days in window_days_list:
         scores: dict[date, float] = {}
         predictions: dict[tuple[date, int], tuple[dict, list[float]]] = {}
+        active_for_window: dict[
+            tuple[date, int], tuple[float, float]
+        ] = {}
         for day in all_days:
             total = 0.0
             count = 0
@@ -1305,11 +1398,24 @@ def _evaluate_adaptive_windows(
                 if crps is not None:
                     total += float(crps)
                     count += 1
+                predicted_active = histogram_active_probability(
+                    candidate["probabilities"], bin_width_w
+                )
+                actual_active = sum(
+                    1.0
+                    for value in actual
+                    if classify_active_power(value)
+                ) / len(actual)
+                active_for_window[(day, slot)] = (
+                    predicted_active,
+                    actual_active,
+                )
                 if day >= test_start:
                     predictions[(day, slot)] = (candidate, actual)
             if count:
                 scores[day] = total / count
         daily_crps[window_days] = scores
+        active_history[window_days] = active_for_window
         test_predictions[window_days] = predictions
 
     choices: list[dict] = []
@@ -1322,6 +1428,13 @@ def _evaluate_adaptive_windows(
             candidate_day
             for candidate_day in all_days
             if day - timedelta(days=selection_days)
+            <= candidate_day
+            < day
+        ]
+        calibration_validation_days = [
+            candidate_day
+            for candidate_day in all_days
+            if day - timedelta(days=calibration_days)
             <= candidate_day
             < day
         ]
@@ -1341,6 +1454,45 @@ def _evaluate_adaptive_windows(
             )
         else:
             best_window = None
+        calibration_global: dict[int, float] = {}
+        calibration_by_slot: dict[
+            int, dict[int, float]
+        ] = {}
+        if calibration_scope != "none":
+            for window_days in window_days_list:
+                total_p = 0.0
+                total_a = 0.0
+                total_count = 0
+                slot_p: dict[int, float] = defaultdict(float)
+                slot_a: dict[int, float] = defaultdict(float)
+                slot_count: dict[int, int] = defaultdict(int)
+                for validation_day in calibration_validation_days:
+                    for slot, _slot_items in day_slots.get(
+                        validation_day, []
+                    ):
+                        entry = active_history[window_days].get(
+                            (validation_day, slot)
+                        )
+                        if entry is None:
+                            continue
+                        predicted_active, actual_active = entry
+                        total_p += predicted_active
+                        total_a += actual_active
+                        total_count += 1
+                        slot_p[slot] += predicted_active
+                        slot_a[slot] += actual_active
+                        slot_count[slot] += 1
+                if total_count > 0:
+                    calibration_global[window_days] = (
+                        total_a - total_p
+                    ) / total_count
+                slot_deltas: dict[int, float] = {}
+                for slot, count in slot_count.items():
+                    if count >= CALIBRATION_MIN_SLOT_SAMPLES:
+                        slot_deltas[slot] = (
+                            slot_a[slot] - slot_p[slot]
+                        ) / count
+                calibration_by_slot[window_days] = slot_deltas
         if weighting == "soft" and window_scores:
             best_score = min(window_scores.values())
             raw_weights = {
@@ -1394,6 +1546,10 @@ def _evaluate_adaptive_windows(
             "blend_temperature": (
                 blend_temperature if weighting == "soft" else None
             ),
+            "calibration_scope": calibration_scope,
+            "calibration_days": (
+                calibration_days if calibration_scope != "none" else None
+            ),
         }
         for window_days in window_days_list:
             choice[f"score_{window_days}d"] = window_scores.get(window_days)
@@ -1410,6 +1566,17 @@ def _evaluate_adaptive_windows(
                 if prediction is None:
                     continue
                 candidate, slot_actual = prediction
+                if calibration_scope != "none":
+                    delta = (
+                        calibration_by_slot[window_days].get(slot)
+                        if calibration_scope == "slot"
+                        else None
+                    )
+                    if delta is None:
+                        delta = calibration_global.get(window_days, 0.0)
+                    candidate = _calibrate_active_probability(
+                        candidate, delta, bin_width_w=bin_width_w
+                    )
                 weighted_candidates.append((weight, candidate))
                 if actual is None:
                     actual = slot_actual
@@ -1470,6 +1637,10 @@ def _evaluate_adaptive_windows(
         "weighting": weighting,
         "blend_temperature": (
             blend_temperature if weighting == "soft" else None
+        ),
+        "calibration_scope": calibration_scope,
+        "calibration_days": (
+            calibration_days if calibration_scope != "none" else None
         ),
     }
     rows: list[dict] = []
@@ -1726,6 +1897,24 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--adaptive-calibration-scope",
+        choices=("none", "global", "slot"),
+        default="none",
+        help=(
+            "Recalibrate active probability using validation active bias, "
+            "globally or per slot (default: none)"
+        ),
+    )
+    parser.add_argument(
+        "--adaptive-calibration-days",
+        type=int,
+        default=0,
+        help=(
+            "Prior days used for active-probability calibration; 0 uses "
+            "--adaptive-selection-days"
+        ),
+    )
+    parser.add_argument(
         "--output-dir",
         default="data/analysis/heatpump_histogram_research",
     )
@@ -1763,6 +1952,17 @@ def run(args: argparse.Namespace) -> dict:
     adaptive_blend_temperature = float(
         getattr(args, "adaptive_blend_temperature", 0.005)
     )
+    adaptive_calibration_scope = str(
+        getattr(args, "adaptive_calibration_scope", "none")
+    )
+    adaptive_calibration_days_raw = int(
+        getattr(args, "adaptive_calibration_days", 0)
+    )
+    adaptive_calibration_days = (
+        adaptive_calibration_days_raw
+        if adaptive_calibration_days_raw > 0
+        else adaptive_selection_days
+    )
     if any(value <= 0 for value in windows):
         raise ValueError("window-days must be positive")
     if any(value <= 0 for value in adaptive_windows):
@@ -1777,6 +1977,13 @@ def run(args: argparse.Namespace) -> dict:
         raise ValueError(f"Unknown adaptive-weighting {adaptive_weighting!r}")
     if adaptive_blend_temperature <= 0:
         raise ValueError("adaptive-blend-temperature must be positive")
+    if adaptive_calibration_scope not in ("none", "global", "slot"):
+        raise ValueError(
+            f"Unknown adaptive-calibration-scope "
+            f"{adaptive_calibration_scope!r}"
+        )
+    if adaptive_calibration_days_raw < 0:
+        raise ValueError("adaptive-calibration-days must be non-negative")
     if any(value <= 0 for value in bandwidths):
         raise ValueError("bandwidths must be positive")
     if args.bin_width_w <= 0:
@@ -1867,6 +2074,8 @@ def run(args: argparse.Namespace) -> dict:
                 switch_margin=adaptive_switch_margin,
                 weighting=adaptive_weighting,
                 blend_temperature=adaptive_blend_temperature,
+                calibration_scope=adaptive_calibration_scope,
+                calibration_days=adaptive_calibration_days,
                 bandwidth=bandwidths[0],
                 bin_width_w=args.bin_width_w,
                 recency_mode=args.recency_mode,
@@ -1952,6 +2161,16 @@ def run(args: argparse.Namespace) -> dict:
             "adaptive_blend_temperature": (
                 adaptive_blend_temperature
                 if adaptive_windows and adaptive_weighting == "soft"
+                else None
+            ),
+            "adaptive_calibration_scope": (
+                adaptive_calibration_scope
+                if adaptive_windows and adaptive_calibration_scope != "none"
+                else None
+            ),
+            "adaptive_calibration_days": (
+                adaptive_calibration_days
+                if adaptive_windows and adaptive_calibration_scope != "none"
                 else None
             ),
             "dhw_windows": [window.label for window in dhw_windows],
