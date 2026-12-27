@@ -77,6 +77,7 @@ class Observation:
     temperature_c: float
     regime: str
     trailing_temperature_c: Optional[float] = None
+    solar_irradiance_wm2: Optional[float] = None
 
 
 def _parse_clock(text: str) -> int:
@@ -169,16 +170,28 @@ def load_observations(
     legionella_windows: Sequence[ScheduleWindow] = (),
     sample_minutes: int = 5,
     trailing_hours: int = 0,
+    solar_series: Optional[str] = None,
+    solar_hours: int = 1,
 ) -> list[Observation]:
     """Load 5-minute heat-pump power and join hourly weather temperature."""
     if trailing_hours < 0:
         raise ValueError("trailing_hours must be non-negative")
+    if solar_hours < 1:
+        raise ValueError("solar_hours must be positive")
     influx, _ = load_influx(influx_path, slot_minutes=sample_minutes)
     heatpump = influx.get("heatpump") or {}
     if not heatpump:
         raise ValueError(f"No heatpump series found in {influx_path}")
     weather, _ = load_weather(weather_path, zone)
     temperatures = weather.get("temperature_c") or {}
+    solar_values: dict[datetime, float] = {}
+    if solar_series:
+        solar_values = weather.get(solar_series) or {}
+        if not solar_values:
+            raise ValueError(
+                f"Weather series {solar_series!r} not found in "
+                f"{weather_path}"
+            )
     trailing_cache: dict[datetime, Optional[float]] = {}
 
     def trailing_for(hour_key: datetime) -> Optional[float]:
@@ -197,6 +210,26 @@ def load_observations(
             values.append(float(value))
         result = sum(values) / len(values)
         trailing_cache[hour_key] = result
+        return result
+
+    solar_cache: dict[datetime, Optional[float]] = {}
+
+    def solar_for(hour_key: datetime) -> Optional[float]:
+        if not solar_series:
+            return None
+        if hour_key in solar_cache:
+            return solar_cache[hour_key]
+        values = []
+        for offset in range(solar_hours):
+            value = solar_values.get(
+                hour_key - timedelta(hours=offset)
+            )
+            if value is None:
+                solar_cache[hour_key] = None
+                return None
+            values.append(float(value))
+        result = sum(values) / len(values)
+        solar_cache[hour_key] = result
         return result
 
     observations: list[Observation] = []
@@ -226,6 +259,7 @@ def load_observations(
                     local, dhw_windows, legionella_windows
                 ),
                 trailing_temperature_c=trailing_for(hour_key),
+                solar_irradiance_wm2=solar_for(hour_key),
             )
         )
     return observations
@@ -253,6 +287,8 @@ def weighted_histogram(
     recency_half_life_days: float = 180.0,
     target_trailing_temp: Optional[float] = None,
     trailing_bandwidth_c: Optional[float] = None,
+    target_solar_wm2: Optional[float] = None,
+    solar_bandwidth_wm2: Optional[float] = None,
 ) -> Optional[dict]:
     """Build a recency-weighted historical power distribution.
 
@@ -300,6 +336,17 @@ def weighted_histogram(
             delta = (
                 sample.trailing_temperature_c - target_trailing_temp
             ) / trailing_bandwidth_c
+            weight *= math.exp(-0.5 * delta * delta)
+        if regime == "space" and solar_bandwidth_wm2 is not None:
+            if (
+                solar_bandwidth_wm2 <= 0
+                or target_solar_wm2 is None
+                or sample.solar_irradiance_wm2 is None
+            ):
+                continue
+            delta = (
+                sample.solar_irradiance_wm2 - target_solar_wm2
+            ) / solar_bandwidth_wm2
             weight *= math.exp(-0.5 * delta * delta)
         if regime != "space" and weekday_mode == "weekly":
             if sample.weekday != target_day.weekday():
@@ -356,6 +403,8 @@ def mixed_weighted_histogram(
     recency_half_life_days: float = 180.0,
     target_trailing_temp: Optional[float] = None,
     trailing_bandwidth_c: Optional[float] = None,
+    target_solar_wm2: Optional[float] = None,
+    solar_bandwidth_wm2: Optional[float] = None,
 ) -> Optional[dict]:
     """Mix regime-conditional histograms for a partly scheduled slot.
 
@@ -394,6 +443,8 @@ def mixed_weighted_histogram(
             recency_half_life_days=recency_half_life_days,
             target_trailing_temp=target_trailing_temp,
             trailing_bandwidth_c=trailing_bandwidth_c,
+            target_solar_wm2=target_solar_wm2,
+            solar_bandwidth_wm2=solar_bandwidth_wm2,
         )
         if candidate is None:
             return None
@@ -839,6 +890,7 @@ def _evaluate_mode(
     recency_mode: str,
     recency_half_life_days: float,
     trailing_bandwidth_c: Optional[float],
+    solar_bandwidth_wm2: Optional[float],
     temperature_bin_c: float,
     min_samples: int,
     current_history_days: int,
@@ -929,6 +981,16 @@ def _evaluate_mode(
                             if trailing_values
                             else None
                         )
+                        solar_samples = [
+                            item.solar_irradiance_wm2
+                            for item in items
+                            if item.solar_irradiance_wm2 is not None
+                        ]
+                        target_solar = (
+                            sum(solar_samples) / len(solar_samples)
+                            if solar_samples
+                            else None
+                        )
                         candidate = weighted_histogram(
                             by_regime_samples[slot],
                             target_day=day,
@@ -942,6 +1004,8 @@ def _evaluate_mode(
                             recency_half_life_days=recency_half_life_days,
                             target_trailing_temp=target_trailing,
                             trailing_bandwidth_c=trailing_bandwidth_c,
+                            target_solar_wm2=target_solar,
+                            solar_bandwidth_wm2=solar_bandwidth_wm2,
                         )
                         if candidate is None:
                             continue
@@ -972,6 +1036,7 @@ def _evaluate_mode(
                             else None
                         ),
                         "trailing_bandwidth_c": trailing_bandwidth_c,
+                        "solar_bandwidth_wm2": solar_bandwidth_wm2,
                         "test_start": test_start.isoformat(),
                         "test_end": test_end.isoformat(),
                         **acc.row(),
@@ -1005,6 +1070,16 @@ def _evaluate_mode(
                                 if trailing_values
                                 else None
                             )
+                            solar_samples = [
+                                item.solar_irradiance_wm2
+                                for item in items
+                                if item.solar_irradiance_wm2 is not None
+                            ]
+                            target_solar = (
+                                sum(solar_samples) / len(solar_samples)
+                                if solar_samples
+                                else None
+                            )
                             candidate = mixed_weighted_histogram(
                                 by_regime_samples[slot],
                                 target_day=day,
@@ -1020,6 +1095,8 @@ def _evaluate_mode(
                                 recency_half_life_days=recency_half_life_days,
                                 target_trailing_temp=target_trailing,
                                 trailing_bandwidth_c=trailing_bandwidth_c,
+                                target_solar_wm2=target_solar,
+                                solar_bandwidth_wm2=solar_bandwidth_wm2,
                             )
                             if candidate is None:
                                 continue
@@ -1054,6 +1131,7 @@ def _evaluate_mode(
                                 else None
                             ),
                             "trailing_bandwidth_c": trailing_bandwidth_c,
+                            "solar_bandwidth_wm2": solar_bandwidth_wm2,
                             "test_start": test_start.isoformat(),
                             "test_end": test_end.isoformat(),
                             **acc.row(),
@@ -1064,6 +1142,228 @@ def _evaluate_mode(
         "test_days": [day.isoformat() for day in test_days],
         "test_slots": len(test_groups),
     }
+
+
+def _trailing_mean(
+    items: Sequence[Observation], attribute: str
+) -> Optional[float]:
+    values = [
+        getattr(item, attribute)
+        for item in items
+        if getattr(item, attribute) is not None
+    ]
+    if not values:
+        return None
+    return sum(values) / len(values)
+
+
+def _evaluate_adaptive_windows(
+    mode: str,
+    observations: Sequence[Observation],
+    *,
+    zone: ZoneInfo,
+    test_start: date,
+    test_end: date,
+    window_days_list: Sequence[int],
+    selection_days: int,
+    bandwidth: float,
+    bin_width_w: float,
+    recency_mode: str,
+    recency_half_life_days: float,
+    trailing_bandwidth_c: Optional[float],
+    solar_bandwidth_wm2: Optional[float],
+    temperature_bin_c: float,
+    min_samples: int,
+    current_history_days: int,
+) -> tuple[list[dict], list[dict]]:
+    """Walk-forward window selection using only prior validation days.
+
+    For each test day, score each candidate history window on the previous
+    ``selection_days`` of space-heating slots using that day's own causal
+    forecast, then use the best-scoring window for the test day.
+    """
+    groups = _slot_groups(observations)
+    by_slot: dict[int, list[Observation]] = defaultdict(list)
+    for item in observations:
+        by_slot[item.slot].append(item)
+    validation_start = test_start - timedelta(days=selection_days)
+    day_slots: dict[
+        date, list[tuple[int, list[Observation]]]
+    ] = defaultdict(list)
+    for (day, slot), items in groups.items():
+        if day < validation_start or day > test_end:
+            continue
+        if _slot_category(items) != "space":
+            continue
+        day_slots[day].append((slot, items))
+    all_days = sorted(day_slots)
+    test_days = [day for day in all_days if test_start <= day <= test_end]
+    if not test_days:
+        raise ValueError("No adaptive test slots in the selected period")
+    max_power = max(item.power_w for item in observations)
+    bin_count = max(1, int(math.floor(max_power / bin_width_w)) + 1)
+    current = _current_predictions(
+        observations,
+        test_days,
+        zone,
+        history_days=current_history_days,
+        temperature_bin_c=temperature_bin_c,
+        min_samples=min_samples,
+    )
+    target_features: dict[
+        tuple[date, int], tuple[Optional[float], Optional[float], Optional[float]]
+    ] = {}
+    for day in all_days:
+        for slot, items in day_slots[day]:
+            target_features[(day, slot)] = (
+                sum(item.temperature_c for item in items) / len(items),
+                _trailing_mean(items, "trailing_temperature_c"),
+                _trailing_mean(items, "solar_irradiance_wm2"),
+            )
+    daily_crps: dict[int, dict[date, float]] = {}
+    test_predictions: dict[int, dict[tuple[date, int], tuple[dict, list[float]]]] = {}
+    for window_days in window_days_list:
+        scores: dict[date, float] = {}
+        predictions: dict[tuple[date, int], tuple[dict, list[float]]] = {}
+        for day in all_days:
+            total = 0.0
+            count = 0
+            for slot, items in day_slots[day]:
+                target_temp, target_trailing, target_solar = (
+                    target_features[(day, slot)]
+                )
+                candidate = weighted_histogram(
+                    by_slot[slot],
+                    target_day=day,
+                    target_temp=target_temp,
+                    regime="space",
+                    window_days=window_days,
+                    bin_width_w=bin_width_w,
+                    bin_count=bin_count,
+                    bandwidth_c=bandwidth,
+                    recency_mode=recency_mode,
+                    recency_half_life_days=recency_half_life_days,
+                    target_trailing_temp=target_trailing,
+                    trailing_bandwidth_c=trailing_bandwidth_c,
+                    target_solar_wm2=target_solar,
+                    solar_bandwidth_wm2=solar_bandwidth_wm2,
+                )
+                if candidate is None:
+                    continue
+                actual = [item.power_w for item in items]
+                crps = histogram_crps_kw(
+                    candidate["probabilities"], actual, bin_width_w
+                )
+                if crps is not None:
+                    total += float(crps)
+                    count += 1
+                if day >= test_start:
+                    predictions[(day, slot)] = (candidate, actual)
+            if count:
+                scores[day] = total / count
+        daily_crps[window_days] = scores
+        test_predictions[window_days] = predictions
+
+    choices: list[dict] = []
+    adaptive_acc = _Accumulator()
+    fixed_accs = {window: _Accumulator() for window in window_days_list}
+    for day in test_days:
+        validation_days = [
+            candidate_day
+            for candidate_day in all_days
+            if day - timedelta(days=selection_days)
+            <= candidate_day
+            < day
+        ]
+        window_scores: dict[int, float] = {}
+        for window_days in window_days_list:
+            values = [
+                daily_crps[window_days][candidate_day]
+                for candidate_day in validation_days
+                if candidate_day in daily_crps[window_days]
+            ]
+            if values:
+                window_scores[window_days] = sum(values) / len(values)
+        if window_scores:
+            selected = min(
+                window_scores,
+                key=lambda window: (window_scores[window], window),
+            )
+        else:
+            selected = window_days_list[-1]
+        choice = {
+            "weather": mode,
+            "date": day.isoformat(),
+            "selected_window_days": selected,
+            "selection_days": selection_days,
+        }
+        for window_days in window_days_list:
+            choice[f"score_{window_days}d"] = window_scores.get(window_days)
+        choices.append(choice)
+        for slot, _items in day_slots[day]:
+            prediction = test_predictions[selected].get((day, slot))
+            if prediction is not None:
+                candidate, actual = prediction
+                crps = histogram_crps_kw(
+                    candidate["probabilities"], actual, bin_width_w
+                )
+                adaptive_acc.add(
+                    actual_power_w=actual,
+                    candidate=candidate,
+                    current_p50=current.get((day, slot)),
+                    crps=crps,
+                    bin_width_w=bin_width_w,
+                )
+            for window_days in window_days_list:
+                fixed_pred = test_predictions[window_days].get((day, slot))
+                if fixed_pred is None:
+                    continue
+                candidate, actual = fixed_pred
+                crps = histogram_crps_kw(
+                    candidate["probabilities"], actual, bin_width_w
+                )
+                fixed_accs[window_days].add(
+                    actual_power_w=actual,
+                    candidate=candidate,
+                    current_p50=current.get((day, slot)),
+                    crps=crps,
+                    bin_width_w=bin_width_w,
+                )
+
+    common = {
+        "weather": mode,
+        "regime": "space",
+        "bandwidth_c": bandwidth,
+        "weekday_mode": "uniform",
+        "weekday_other_weight": None,
+        "recency_mode": recency_mode,
+        "recency_half_life_days": (
+            recency_half_life_days if recency_mode == "exp" else None
+        ),
+        "trailing_bandwidth_c": trailing_bandwidth_c,
+        "solar_bandwidth_wm2": solar_bandwidth_wm2,
+        "test_start": test_start.isoformat(),
+        "test_end": test_end.isoformat(),
+        "selection_days": selection_days,
+    }
+    rows: list[dict] = []
+    adaptive_row = {
+        **common,
+        "strategy": "adaptive",
+        "window_days": "adaptive",
+        **adaptive_acc.row(),
+    }
+    rows.append(adaptive_row)
+    for window_days in window_days_list:
+        rows.append(
+            {
+                **common,
+                "strategy": "fixed",
+                "window_days": window_days,
+                **fixed_accs[window_days].row(),
+            }
+        )
+    return rows, choices
 
 
 def _write_csv(path: Path, rows: Sequence[dict]) -> None:
@@ -1203,6 +1503,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="Kernel bandwidth for the trailing-temperature feature",
     )
     parser.add_argument(
+        "--solar-series",
+        choices=(
+            "none",
+            "ghi_wm2",
+            "tilted_irradiance_wm2",
+            "dni_wm2",
+            "dhi_wm2",
+        ),
+        default="none",
+        help=(
+            "Weather series used as a solar-gain kernel feature for space "
+            "heating (default: none)"
+        ),
+    )
+    parser.add_argument(
+        "--solar-hours",
+        type=int,
+        default=1,
+        help="Average the solar feature over this many hours incl. current",
+    )
+    parser.add_argument(
+        "--solar-bandwidth-wm2",
+        type=float,
+        default=150.0,
+        help="Kernel bandwidth for the solar-gain feature (W/m2)",
+    )
+    parser.add_argument(
         "--temperature-bin-c",
         type=float,
         default=2.0,
@@ -1217,6 +1544,24 @@ def build_parser() -> argparse.ArgumentParser:
         "--current-history-days",
         type=int,
         default=DEFAULT_CURRENT_HISTORY_DAYS,
+    )
+    parser.add_argument(
+        "--adaptive-window-days",
+        default="",
+        help=(
+            "Comma-separated history windows for causal walk-forward "
+            "selection (e.g. 28,90,180,365). Uses the first --bandwidths "
+            "value and writes adaptive_metrics.csv and adaptive_choices.csv"
+        ),
+    )
+    parser.add_argument(
+        "--adaptive-selection-days",
+        type=int,
+        default=28,
+        help=(
+            "Prior days scored when selecting an adaptive window "
+            "(default: 28)"
+        ),
     )
     parser.add_argument(
         "--output-dir",
@@ -1237,8 +1582,19 @@ def run(args: argparse.Namespace) -> dict:
     ]
     windows = _parse_list(args.window_days, int)
     bandwidths = _parse_list(args.bandwidths, float)
+    adaptive_text = getattr(args, "adaptive_window_days", "") or ""
+    adaptive_windows = (
+        _parse_list(adaptive_text, int) if adaptive_text.strip() else []
+    )
+    adaptive_selection_days = int(
+        getattr(args, "adaptive_selection_days", 28)
+    )
     if any(value <= 0 for value in windows):
         raise ValueError("window-days must be positive")
+    if any(value <= 0 for value in adaptive_windows):
+        raise ValueError("adaptive-window-days must be positive")
+    if adaptive_windows and adaptive_selection_days <= 0:
+        raise ValueError("adaptive-selection-days must be positive")
     if any(value <= 0 for value in bandwidths):
         raise ValueError("bandwidths must be positive")
     if args.bin_width_w <= 0:
@@ -1249,6 +1605,10 @@ def run(args: argparse.Namespace) -> dict:
         raise ValueError("trailing-hours must be non-negative")
     if args.trailing_bandwidth_c <= 0:
         raise ValueError("trailing-bandwidth-c must be positive")
+    if args.solar_hours < 1:
+        raise ValueError("solar-hours must be positive")
+    if args.solar_bandwidth_wm2 <= 0:
+        raise ValueError("solar-bandwidth-wm2 must be positive")
     if not (0.0 <= args.weekday_other_weight <= 1.0):
         raise ValueError("weekday-other-weight must be between 0 and 1")
 
@@ -1256,8 +1616,16 @@ def run(args: argparse.Namespace) -> dict:
     if args.forecast_weather:
         modes.append(("forecast", args.forecast_weather))
     all_rows: list[dict] = []
+    adaptive_rows: list[dict] = []
+    adaptive_choices: list[dict] = []
     mode_meta: dict[str, dict] = {}
     schedule: dict = {}
+    trailing_bandwidth_c = (
+        args.trailing_bandwidth_c if args.trailing_hours > 0 else None
+    )
+    solar_bandwidth_wm2 = (
+        args.solar_bandwidth_wm2 if args.solar_series != "none" else None
+    )
     for mode, weather_path in modes:
         observations = load_observations(
             args.influx,
@@ -1267,6 +1635,12 @@ def run(args: argparse.Namespace) -> dict:
             legionella_windows=legionella_windows,
             sample_minutes=args.sample_minutes,
             trailing_hours=args.trailing_hours,
+            solar_series=(
+                None
+                if args.solar_series == "none"
+                else args.solar_series
+            ),
+            solar_hours=args.solar_hours,
         )
         if not observations:
             raise ValueError(
@@ -1291,16 +1665,34 @@ def run(args: argparse.Namespace) -> dict:
             weekday_other_weight=args.weekday_other_weight,
             recency_mode=args.recency_mode,
             recency_half_life_days=args.recency_half_life_days,
-            trailing_bandwidth_c=(
-                args.trailing_bandwidth_c
-                if args.trailing_hours > 0
-                else None
-            ),
+            trailing_bandwidth_c=trailing_bandwidth_c,
+            solar_bandwidth_wm2=solar_bandwidth_wm2,
             temperature_bin_c=args.temperature_bin_c,
             min_samples=args.current_min_samples,
             current_history_days=args.current_history_days,
         )
         all_rows.extend(rows)
+        if adaptive_windows:
+            adaptive_mode_rows, mode_choices = _evaluate_adaptive_windows(
+                mode,
+                observations,
+                zone=zone,
+                test_start=test_start,
+                test_end=test_end,
+                window_days_list=adaptive_windows,
+                selection_days=adaptive_selection_days,
+                bandwidth=bandwidths[0],
+                bin_width_w=args.bin_width_w,
+                recency_mode=args.recency_mode,
+                recency_half_life_days=args.recency_half_life_days,
+                trailing_bandwidth_c=trailing_bandwidth_c,
+                solar_bandwidth_wm2=solar_bandwidth_wm2,
+                temperature_bin_c=args.temperature_bin_c,
+                min_samples=args.current_min_samples,
+                current_history_days=args.current_history_days,
+            )
+            adaptive_rows.extend(adaptive_mode_rows)
+            adaptive_choices.extend(mode_choices)
         mode_meta[mode] = {
             **meta,
             "weather_path": str(weather_path),
@@ -1321,6 +1713,9 @@ def run(args: argparse.Namespace) -> dict:
         output_dir / "schedule_by_hour.csv",
         schedule.get("by_hour", []),
     )
+    if adaptive_rows:
+        _write_csv(output_dir / "adaptive_metrics.csv", adaptive_rows)
+        _write_csv(output_dir / "adaptive_choices.csv", adaptive_choices)
     summary = {
         "settings": {
             "test_days": args.test_days,
@@ -1342,6 +1737,23 @@ def run(args: argparse.Namespace) -> dict:
                 if args.trailing_hours > 0
                 else None
             ),
+            "solar_series": (
+                args.solar_series
+                if args.solar_series != "none"
+                else None
+            ),
+            "solar_hours": (
+                args.solar_hours if args.solar_series != "none" else None
+            ),
+            "solar_bandwidth_wm2": (
+                args.solar_bandwidth_wm2
+                if args.solar_series != "none"
+                else None
+            ),
+            "adaptive_window_days": adaptive_windows or None,
+            "adaptive_selection_days": (
+                adaptive_selection_days if adaptive_windows else None
+            ),
             "dhw_windows": [window.label for window in dhw_windows],
             "legionella_windows": [
                 window.label for window in legionella_windows
@@ -1350,6 +1762,8 @@ def run(args: argparse.Namespace) -> dict:
         "modes": mode_meta,
         "schedule": schedule.get("counts", {}),
         "metrics": all_rows,
+        "adaptive_metrics": adaptive_rows,
+        "adaptive_choices": adaptive_choices,
     }
     (output_dir / "summary.json").write_text(
         json.dumps(summary, indent=2, sort_keys=True) + "\n",
@@ -1385,6 +1799,13 @@ def run(args: argparse.Namespace) -> dict:
                 f"activeErr={row['active_probability_mae']:.3f} "
                 f"currMAE={row['current_p50_mae_kw']:.3f} "
                 f"effDays={row['mean_effective_days']:.1f}"
+            )
+        for row in adaptive_rows:
+            print(
+                f"adaptive {row['weather']} {row['strategy']} "
+                f"win={row['window_days']} CRPS={row['crps_kw']:.3f} "
+                f"pin50={row['pinball_50_kw']:.3f} "
+                f"actErr={row['active_probability_mae']:.3f}"
             )
         print("schedule counts:", summary["schedule"])
         weekday_dhw = [

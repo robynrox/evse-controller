@@ -54,7 +54,9 @@ def test_classify_window_prefers_legionella_then_dhw():
     assert research.classify_window(other, dhw, leg) == "space"
 
 
-def _obs(day, slot, power_w, temp, regime="space", trailing=None):
+def _obs(
+    day, slot, power_w, temp, regime="space", trailing=None, solar=None
+):
     local = datetime(2026, 1, day, slot // 2, 30 * (slot % 2),
                      tzinfo=ZoneInfo("Europe/London"))
     return research.Observation(
@@ -66,6 +68,7 @@ def _obs(day, slot, power_w, temp, regime="space", trailing=None):
         temperature_c=temp,
         regime=regime,
         trailing_temperature_c=trailing,
+        solar_irradiance_wm2=solar,
     )
 
 
@@ -254,6 +257,28 @@ def test_trailing_temperature_kernel_conditions_the_histogram():
     assert result["probabilities"][10] > 0.999
 
 
+def test_solar_kernel_conditions_the_histogram():
+    samples = [
+        _obs(1, 24, 1000.0, 5.0, solar=0.0),
+        _obs(2, 24, 2000.0, 5.0, solar=600.0),
+    ]
+    result = research.weighted_histogram(
+        samples,
+        target_day=date(2026, 1, 3),
+        target_temp=5.0,
+        regime="space",
+        window_days=2,
+        bin_width_w=100.0,
+        bin_count=40,
+        bandwidth_c=10.0,
+        recency_mode="uniform",
+        target_solar_wm2=0.0,
+        solar_bandwidth_wm2=100.0,
+    )
+    assert result is not None
+    assert result["probabilities"][10] > 0.999
+
+
 def test_exponential_recency_weights_recent_days():
     samples = [
         _obs(1, 24, 1000.0, 10.0),
@@ -366,9 +391,14 @@ def test_research_harness_runs_end_to_end(tmp_path):
         recency_half_life_days=180.0,
         trailing_hours=0,
         trailing_bandwidth_c=2.0,
+        solar_series="none",
+        solar_hours=1,
+        solar_bandwidth_wm2=150.0,
         temperature_bin_c=2.0,
         current_min_samples=1,
         current_history_days=30,
+        adaptive_window_days="2,3",
+        adaptive_selection_days=2,
         output_dir=str(out),
         quiet=True,
     )
@@ -378,6 +408,11 @@ def test_research_harness_runs_end_to_end(tmp_path):
     assert (out / "metrics.csv").exists()
     assert (out / "summary.json").exists()
     assert (out / "schedule_by_weekday.csv").exists()
+    assert (out / "adaptive_metrics.csv").exists()
+    assert (out / "adaptive_choices.csv").exists()
+    adaptive = summary["adaptive_metrics"]
+    assert {row["strategy"] for row in adaptive} == {"adaptive", "fixed"}
+    assert summary["adaptive_choices"]
     assert summary["schedule"]["space"]["samples"] > 0
     assert summary["schedule"]["dhw"]["samples"] > 0
     rows = summary["metrics"]
@@ -411,3 +446,5 @@ def test_research_parser_supports_expected_arguments():
     )
     assert args.dhw_window == ["23:30-00:30"]
     assert args.legionella_window == ["Sun 23:30-00:30"]
+    assert args.adaptive_window_days == ""
+    assert args.adaptive_selection_days == 28

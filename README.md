@@ -2335,7 +2335,13 @@ heating. The space-heating kernel can optionally add the mean outdoor
 temperature over preceding hours (`--trailing-hours 24`,
 `--trailing-bandwidth-c 2.0`) as a thermal-inertia feature; recency weighting
 also supports an exponential half-life (`--recency-mode exp
---recency-half-life-days 120`). Mean/median MAE and bias remain reference
+--recency-half-life-days 120`). Optional solar-gain conditioning is available
+with `--solar-series ghi_wm2` and `--solar-hours`/`--solar-bandwidth-wm2`.
+Causal walk-forward window selection can be tested with
+`--adaptive-window-days 28,90,180,365 --adaptive-selection-days 28`: each
+test day uses the history window with the lowest CRPS over the preceding
+selection days and writes `adaptive_metrics.csv` and `adaptive_choices.csv`.
+Mean/median MAE and bias remain reference
 diagnostics against the current scalar P50 model. Outputs
 `metrics.csv`, `schedule_by_weekday.csv`,
 `schedule_by_hour.csv` and `summary.json` under
