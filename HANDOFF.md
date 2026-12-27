@@ -1474,6 +1474,11 @@ section 1 and re-run the static-model update described in REVIEW.md §8.
     quantiles for the DP.  Use the historical forecast weather for realistic
     skill; the component forecast beat persistence in all four seasonal
     holdouts.
+  - `src/evse_controller/tools/heatpump_histogram_research.py` — offline
+    temperature-weighted/scheduled heat-pump histogram research harness
+    against the exported Influx CSV; walk-forward comparison with the live
+    slot/temperature-bin model, including weekly legionella and daily DHW
+    windows.
   - `forecasting/component.py` — loads the combined model and replaces a
     recorded run's load inputs with component samples for the shadow backtest.
     The re-solve job's `load_source=component` uses it; the baseline stays on

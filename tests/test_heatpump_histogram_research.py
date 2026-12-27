@@ -1,0 +1,263 @@
+"""Tests for the heat-pump histogram research harness."""
+
+import gzip
+from datetime import date, datetime, timedelta, timezone
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from evse_controller.tools import heatpump_histogram_research as research
+
+
+def test_daily_window_wraps_across_midnight():
+    window = research.parse_window("23:30-00:30")
+    zone = ZoneInfo("Europe/London")
+
+    def at(day, hour, minute):
+        return datetime(2026, 1, day, hour, minute, tzinfo=zone)
+
+    assert research.window_contains(window, at(1, 23, 30))
+    assert research.window_contains(window, at(1, 23, 55))
+    assert research.window_contains(window, at(2, 0, 0))
+    assert research.window_contains(window, at(2, 0, 29))
+    assert not research.window_contains(window, at(2, 0, 30))
+    assert not research.window_contains(window, at(1, 23, 29))
+
+
+def test_weekly_legionella_window_uses_start_weekday_across_midnight():
+    # 2026-01-04 is a Sunday.
+    window = research.parse_window("Sun 23:30-00:30")
+    zone = ZoneInfo("Europe/London")
+
+    def at(day, hour, minute):
+        return datetime(2026, 1, day, hour, minute, tzinfo=zone)
+
+    assert research.window_contains(window, at(4, 23, 45))
+    assert research.window_contains(window, at(5, 0, 15))
+    assert not research.window_contains(window, at(5, 23, 45))
+    assert not research.window_contains(window, at(4, 23, 0))
+    # A Monday midnight belongs to Sunday's weekly cycle, not a Monday one.
+    monday = research.parse_window("Mon 23:30-00:30")
+    assert not research.window_contains(monday, at(5, 0, 15))
+
+
+def test_classify_window_prefers_legionella_then_dhw():
+    zone = ZoneInfo("Europe/London")
+    when = datetime(2026, 1, 4, 23, 45, tzinfo=zone)
+    dhw = [research.parse_window("23:30-00:30")]
+    leg = [research.parse_window("Sun 23:30-00:30")]
+
+    assert research.classify_window(when, dhw, leg) == "legionella"
+    assert research.classify_window(when, dhw, []) == "dhw"
+    other = datetime(2026, 1, 5, 12, 0, tzinfo=zone)
+    assert research.classify_window(other, dhw, leg) == "space"
+
+
+def _obs(day, slot, power_w, temp, regime="space"):
+    local = datetime(2026, 1, day, slot // 2, 30 * (slot % 2),
+                     tzinfo=ZoneInfo("Europe/London"))
+    return research.Observation(
+        when=local,
+        day=local.date(),
+        slot=slot,
+        weekday=local.weekday(),
+        power_w=power_w,
+        temperature_c=temp,
+        regime=regime,
+    )
+
+
+def test_weighted_histogram_uses_temperature_and_recency_weights():
+    samples = [
+        _obs(1, 24, 1000.0, 10.0),
+        _obs(2, 24, 2000.0, 12.0),
+        _obs(3, 24, 3000.0, 10.0),
+    ]
+
+    result = research.weighted_histogram(
+        samples,
+        target_day=date(2026, 1, 4),
+        target_temp=10.0,
+        regime="space",
+        window_days=3,
+        bin_width_w=100.0,
+        bin_count=40,
+        bandwidth_c=1.0,
+    )
+
+    assert result is not None
+    probs = result["probabilities"]
+    # Day 3 has weight 1 and temp match (3.0 kW); day 2 has weight
+    # 2/3 * exp(-2) (2.0 kW); day 1 has age 3, weight 1/3 and temp match
+    # (1.0 kW).
+    newest = probs[30]     # 3.0 kW, day 3
+    warm = probs[20]       # 2.0 kW, day 2
+    oldest = probs[10]     # 1.0 kW, day 1
+    assert newest > oldest > warm
+    assert result["mean_kw"] == pytest.approx(
+        3.0 * newest + 2.0 * warm + 1.0 * oldest
+    )
+    assert 1.0 < result["effective_days"] < 3.0
+    assert result["median_kw"] == 3.0
+
+
+def test_weighted_histogram_uniform_recency_ignores_day_age():
+    samples = [
+        _obs(1, 24, 1000.0, 10.0),
+        _obs(3, 24, 3000.0, 10.0),
+    ]
+    linear = research.weighted_histogram(
+        samples,
+        target_day=date(2026, 1, 4),
+        target_temp=10.0,
+        regime="space",
+        window_days=3,
+        bin_width_w=100.0,
+        bin_count=40,
+        bandwidth_c=10.0,
+    )
+    uniform = research.weighted_histogram(
+        samples,
+        target_day=date(2026, 1, 4),
+        target_temp=10.0,
+        regime="space",
+        window_days=3,
+        bin_width_w=100.0,
+        bin_count=40,
+        bandwidth_c=10.0,
+        recency_mode="uniform",
+    )
+    assert linear is not None and uniform is not None
+    assert linear["mean_kw"] > uniform["mean_kw"]
+    assert uniform["mean_kw"] == pytest.approx(2.0, abs=1e-9)
+
+
+def test_weighted_histogram_weekday_weighting_for_dhw():
+    # 2026-01-11 is Sunday; Jan 4 Sun, Jan 1 Thu.
+    samples = [
+        _obs(1, 47, 500.0, 5.0, regime="dhw"),   # Thursday
+        _obs(4, 47, 3000.0, 5.0, regime="dhw"),  # Sunday
+    ]
+    uniform = research.weighted_histogram(
+        samples,
+        target_day=date(2026, 1, 11),
+        target_temp=None,
+        regime="dhw",
+        window_days=10,
+        bin_width_w=100.0,
+        bin_count=40,
+        weekday_mode="uniform",
+    )
+    weekly = research.weighted_histogram(
+        samples,
+        target_day=date(2026, 1, 11),
+        target_temp=None,
+        regime="dhw",
+        window_days=10,
+        bin_width_w=100.0,
+        bin_count=40,
+        weekday_mode="weekly",
+        weekday_other_weight=0.25,
+    )
+
+    assert uniform is not None and weekly is not None
+    assert weekly["probabilities"][30] > uniform["probabilities"][30]
+    assert weekly["probabilities"][5] < uniform["probabilities"][5]
+
+
+def test_histogram_crps_is_zero_at_centre_and_counts_within_bin_error():
+    probs = [0.0] * 10
+    probs[5] = 1.0  # 500-600 W bin, centre 550 W
+
+    assert research.histogram_crps_kw(
+        probs, [550.0, 550.0], 100.0
+    ) == pytest.approx(0.0, abs=1e-12)
+    assert research.histogram_crps_kw(
+        probs, [560.0], 100.0
+    ) == pytest.approx(0.010, abs=1e-12)
+
+
+def _write_tiny_inputs(tmp_path):
+    influx = tmp_path / "influx.csv.gz"
+    weather = tmp_path / "weather.csv"
+    rows = ["timestamp,series,value"]
+    weather_rows = ["timestamp,series,value"]
+    start = date(2026, 1, 1)
+    for offset in range(10):
+        day = start + timedelta(days=offset)
+        # A noon sample and a late-evening DHW sample.
+        for hour, minute, power in (
+            (12, 0, 1000.0 + 100.0 * offset),
+            (23, 35, 2500.0 if offset % 2 else 500.0),
+        ):
+            stamp = f"{day.isoformat()}T{hour:02d}:{minute:02d}:00+00:00"
+            rows.append(f"{stamp},heatpump,{power}")
+        for hour in (12, 23):
+            stamp = f"{day.isoformat()}T{hour:02d}:00:00"
+            weather_rows.append(f"{stamp},temperature_c,10.0")
+    with gzip.open(influx, "wt", encoding="utf-8") as handle:
+        handle.write("\n".join(rows) + "\n")
+    weather.write_text("\n".join(weather_rows) + "\n", encoding="utf-8")
+    return influx, weather
+
+
+def test_research_harness_runs_end_to_end(tmp_path):
+    influx, weather = _write_tiny_inputs(tmp_path)
+    out = tmp_path / "research"
+    args = SimpleNamespace(
+        influx=str(influx),
+        weather=str(weather),
+        forecast_weather=None,
+        timezone="Europe/London",
+        sample_minutes=5,
+        dhw_window=["23:30-00:30"],
+        legionella_window=[],
+        test_days=2,
+        test_end=None,
+        window_days="3",
+        bandwidths="1.0",
+        bin_width_w=100.0,
+        weekday_other_weight=0.25,
+        recency_mode="linear",
+        temperature_bin_c=2.0,
+        current_min_samples=1,
+        current_history_days=30,
+        output_dir=str(out),
+        quiet=True,
+    )
+
+    summary = research.run(args)
+
+    assert (out / "metrics.csv").exists()
+    assert (out / "summary.json").exists()
+    assert (out / "schedule_by_weekday.csv").exists()
+    assert summary["schedule"]["space"]["samples"] > 0
+    assert summary["schedule"]["dhw"]["samples"] > 0
+    rows = summary["metrics"]
+    space = [row for row in rows if row["regime"] == "space"]
+    dhw = [row for row in rows if row["regime"] == "dhw"]
+    assert space and space[0]["slots"] == 2
+    assert space[0]["current_p50_mae_kw"] is not None
+    assert space[0]["crps_kw"] is not None
+    assert dhw and dhw[0]["bandwidth_c"] is None
+    weekday = [
+        row for row in rows if row["weekday_mode"] == "weekly"
+    ]
+    assert weekday
+
+
+def test_research_parser_supports_expected_arguments():
+    parser = research.build_parser()
+    args = parser.parse_args(
+        [
+            "--dhw-window",
+            "23:30-00:30",
+            "--legionella-window",
+            "Sun 23:30-00:30",
+            "--test-days",
+            "60",
+        ]
+    )
+    assert args.dhw_window == ["23:30-00:30"]
+    assert args.legionella_window == ["Sun 23:30-00:30"]

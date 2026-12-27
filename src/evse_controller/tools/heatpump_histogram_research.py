@@ -1,0 +1,969 @@
+#!/usr/bin/env python3
+"""Offline research harness for heat-pump histogram forecasting.
+
+The first experiment asks a narrow question: on held-out days, does a
+temperature-weighted mixture of historical power histograms beat the current
+slot/temperature-bin heat-pump model for space-heating slots?  It also
+summarises user-declared DHW/legionella windows and tests simple same-slot
+weekday weighting for those scheduled classes.
+
+It reads the exported InfluxDB CSV (normally
+``data/analysis/influx_analysis.csv.gz``) and an observed or historical
+forecast weather CSV.  Nothing here changes live control or the component
+model.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
+from typing import Iterable, Optional, Sequence
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from evse_controller.forecasting.heatpump import (
+    HeatPumpSample,
+    fit_heatpump_model,
+)
+from evse_controller.tools.analyse_weather_components import (
+    load_influx,
+    load_weather,
+)
+
+
+WEEKDAYS = {
+    "mon": 0,
+    "tue": 1,
+    "wed": 2,
+    "thu": 3,
+    "fri": 4,
+    "sat": 5,
+    "sun": 6,
+}
+DEFAULT_WINDOWS = "28,90,365"
+DEFAULT_BANDWIDTHS = "1.0,1.5,2.0"
+DEFAULT_BIN_WIDTH_W = 100.0
+DEFAULT_TEST_DAYS = 60
+DEFAULT_CURRENT_HISTORY_DAYS = 400
+
+
+@dataclass(frozen=True)
+class ScheduleWindow:
+    """A recurring daily or weekly local-time window."""
+
+    label: str
+    weekday: Optional[int]
+    start_minute: int
+    duration_minutes: int
+
+
+@dataclass(frozen=True)
+class Observation:
+    """One heat-pump power sample with local time and weather context."""
+
+    when: datetime
+    day: date
+    slot: int
+    weekday: int
+    power_w: float
+    temperature_c: float
+    regime: str
+
+
+def _parse_clock(text: str) -> int:
+    parts = text.strip().split(":")
+    if len(parts) != 2:
+        raise ValueError(f"Invalid clock time {text!r}; expected HH:MM")
+    hour, minute = int(parts[0]), int(parts[1])
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"Invalid clock time {text!r}")
+    return hour * 60 + minute
+
+
+def parse_window(text: str) -> ScheduleWindow:
+    """Parse ``HH:MM-HH:MM`` or ``Mon HH:MM-HH:MM``."""
+    raw = str(text).strip()
+    tokens = raw.split()
+    weekday = None
+    if len(tokens) == 2:
+        key = tokens[0].lower()[:3]
+        if key not in WEEKDAYS:
+            raise ValueError(
+                f"Unknown weekday {tokens[0]!r} in window {text!r}"
+            )
+        weekday = WEEKDAYS[key]
+        time_part = tokens[1]
+    elif len(tokens) == 1:
+        time_part = tokens[0]
+    else:
+        raise ValueError(
+            f"Invalid window {text!r}; use HH:MM-HH:MM or Mon HH:MM-HH:MM"
+        )
+    if "-" not in time_part:
+        raise ValueError(f"Invalid window time range {time_part!r}")
+    start_text, end_text = time_part.split("-", 1)
+    start = _parse_clock(start_text)
+    end = _parse_clock(end_text)
+    duration = (end - start) % 1440
+    if duration == 0:
+        duration = 1440
+    return ScheduleWindow(
+        label=raw,
+        weekday=weekday,
+        start_minute=start,
+        duration_minutes=duration,
+    )
+
+
+def window_contains(window: ScheduleWindow, when: datetime) -> bool:
+    """Whether local-aware *when* falls inside a recurring *window*."""
+    if window.weekday is None:
+        local_minute = when.hour * 60 + when.minute
+        return (
+            (local_minute - window.start_minute) % 1440
+            < window.duration_minutes
+        )
+    days = int(math.ceil(window.duration_minutes / 1440.0)) + 1
+    for offset in range(days + 1):
+        anchor_date = when.date() - timedelta(days=offset)
+        if anchor_date.weekday() != window.weekday:
+            continue
+        anchor = datetime.combine(
+            anchor_date, time.min, tzinfo=when.tzinfo
+        ) + timedelta(minutes=window.start_minute)
+        if anchor <= when < anchor + timedelta(
+            minutes=window.duration_minutes
+        ):
+            return True
+    return False
+
+
+def classify_window(
+    when: datetime,
+    dhw_windows: Sequence[ScheduleWindow],
+    legionella_windows: Sequence[ScheduleWindow],
+) -> str:
+    """Return ``legionella``, ``dhw`` or ``space`` for a local sample time."""
+    if any(window_contains(window, when) for window in legionella_windows):
+        return "legionella"
+    if any(window_contains(window, when) for window in dhw_windows):
+        return "dhw"
+    return "space"
+
+
+def load_observations(
+    influx_path: str | Path,
+    weather_path: str | Path,
+    zone: ZoneInfo,
+    *,
+    dhw_windows: Sequence[ScheduleWindow] = (),
+    legionella_windows: Sequence[ScheduleWindow] = (),
+    sample_minutes: int = 5,
+) -> list[Observation]:
+    """Load 5-minute heat-pump power and join hourly weather temperature."""
+    influx, _ = load_influx(influx_path, slot_minutes=sample_minutes)
+    heatpump = influx.get("heatpump") or {}
+    if not heatpump:
+        raise ValueError(f"No heatpump series found in {influx_path}")
+    weather, _ = load_weather(weather_path, zone)
+    temperatures = weather.get("temperature_c") or {}
+    observations: list[Observation] = []
+    for utc, raw_power in sorted(heatpump.items()):
+        try:
+            power = float(raw_power)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(power):
+            continue
+        local = utc.astimezone(zone)
+        hour_key = utc.astimezone(timezone.utc).replace(
+            minute=0, second=0, microsecond=0
+        )
+        temperature = temperatures.get(hour_key)
+        if temperature is None:
+            continue
+        observations.append(
+            Observation(
+                when=local,
+                day=local.date(),
+                slot=local.hour * 2 + (1 if local.minute >= 30 else 0),
+                weekday=local.weekday(),
+                power_w=max(0.0, power),
+                temperature_c=float(temperature),
+                regime=classify_window(
+                    local, dhw_windows, legionella_windows
+                ),
+            )
+        )
+    return observations
+
+
+def _bin_index(power_w: float, bin_width_w: float, bin_count: int) -> int:
+    return max(
+        0, min(bin_count - 1, int(math.floor(power_w / bin_width_w)))
+    )
+
+
+def weighted_histogram(
+    samples: Sequence[Observation],
+    *,
+    target_day: date,
+    target_temp: Optional[float],
+    regime: str,
+    window_days: int,
+    bin_width_w: float,
+    bin_count: int,
+    bandwidth_c: Optional[float] = None,
+    weekday_mode: str = "uniform",
+    weekday_other_weight: float = 0.25,
+    recency_mode: str = "linear",
+) -> Optional[dict]:
+    """Build a recency-weighted historical power distribution.
+
+    For ``space`` observations the weight also includes a Gaussian
+    temperature-similarity kernel around *target_temp*.  For scheduled DHW
+    classes the weekday mode can favour the same weekday.  ``recency_mode``
+    is ``linear`` (newest day weight 1 down to ``1/window_days`` for the
+    oldest) or ``uniform``.
+    """
+    if recency_mode not in ("linear", "uniform"):
+        raise ValueError(f"Unknown recency_mode {recency_mode!r}")
+    weights = [0.0] * bin_count
+    weighted_powers: list[tuple[float, float]] = []
+    day_weights: dict[date, float] = defaultdict(float)
+    for sample in samples:
+        if sample.regime != regime:
+            continue
+        age = (target_day - sample.day).days
+        if age <= 0 or age > window_days:
+            continue
+        if recency_mode == "uniform":
+            recency = 1.0
+        else:
+            recency = (window_days - age + 1) / float(window_days)
+        weight = recency
+        if regime == "space":
+            if (
+                bandwidth_c is None
+                or bandwidth_c <= 0
+                or target_temp is None
+            ):
+                continue
+            delta = (sample.temperature_c - target_temp) / bandwidth_c
+            weight *= math.exp(-0.5 * delta * delta)
+        elif weekday_mode == "weekly":
+            if sample.weekday != target_day.weekday():
+                weight *= weekday_other_weight
+        if weight <= 0:
+            continue
+        power_w = max(0.0, sample.power_w)
+        index = _bin_index(power_w, bin_width_w, bin_count)
+        weights[index] += weight
+        weighted_powers.append((power_w, weight))
+        day_weights[sample.day] += weight
+    total = sum(weights)
+    if total <= 0 or not day_weights:
+        return None
+    probabilities = tuple(value / total for value in weights)
+    # Compute the mean and median from the unbinned weighted samples so a
+    # low-power pile-up in bin 0 is not shifted toward the bin centre.
+    mean_w = sum(power * weight for power, weight in weighted_powers) / total
+    weighted_powers.sort(key=lambda pair: pair[0])
+    cumulative = 0.0
+    median_w = weighted_powers[-1][0]
+    for power, weight in weighted_powers:
+        cumulative += weight
+        if cumulative >= 0.5 * total:
+            median_w = power
+            break
+    sum_sq = sum(value * value for value in day_weights.values())
+    effective_days = (
+        sum(day_weights.values()) ** 2 / sum_sq if sum_sq > 0 else 0.0
+    )
+    return {
+        "probabilities": probabilities,
+        "mean_kw": mean_w / 1000.0,
+        "median_kw": median_w / 1000.0,
+        "effective_days": effective_days,
+        "matched_samples": len(weighted_powers),
+        "total_weight": total,
+    }
+
+
+def histogram_crps_kw(
+    probabilities: Sequence[float],
+    samples_w: Sequence[float],
+    bin_width_w: float,
+) -> Optional[float]:
+    """CRPS of a binned distribution against sample values, in kW.
+
+    Bin probabilities are treated as point masses at bin centres.  The score
+    uses the energy form ``E|X - y| - 0.5 E|X - X'|``, so within-bin sample
+    positions still count rather than being rounded to the bin centre.
+    """
+    if not probabilities or not samples_w:
+        return None
+    if abs(sum(probabilities) - 1.0) > 1e-6:
+        return None
+    centers = [
+        (index + 0.5) * bin_width_w
+        for index in range(len(probabilities))
+    ]
+    # Half the expected distance between two independent draws from the
+    # predicted distribution, accumulated in sorted bin order.
+    cum_probability = 0.0
+    cum_weighted_center = 0.0
+    spread = 0.0
+    for center, probability in zip(centers, probabilities):
+        if probability <= 0:
+            continue
+        spread += probability * (
+            center * cum_probability - cum_weighted_center
+        )
+        cum_probability += probability
+        cum_weighted_center += probability * center
+    total = 0.0
+    for sample in samples_w:
+        expected_distance = sum(
+            probability * abs(center - sample)
+            for center, probability in zip(centers, probabilities)
+            if probability > 0
+        )
+        total += expected_distance - spread
+    return total / len(samples_w) / 1000.0
+
+
+def _slot_groups(
+    observations: Sequence[Observation],
+) -> dict[tuple[date, int], list[Observation]]:
+    groups: dict[tuple[date, int], list[Observation]] = defaultdict(list)
+    for item in observations:
+        groups[(item.day, item.slot)].append(item)
+    return groups
+
+
+def _current_predictions(
+    observations: Sequence[Observation],
+    test_days: Sequence[date],
+    zone: ZoneInfo,
+    *,
+    history_days: int,
+    temperature_bin_c: float,
+    min_samples: int,
+) -> dict[tuple[date, int], float]:
+    """Walk-forward P50 predictions from the current HeatPumpModel."""
+    by_day_slot: dict[tuple[date, int], list[Observation]] = defaultdict(
+        list
+    )
+    for item in observations:
+        by_day_slot[(item.day, item.slot)].append(item)
+    slot_samples: dict[date, list[HeatPumpSample]] = defaultdict(list)
+    for (day, slot), items in by_day_slot.items():
+        power = sum(item.power_w for item in items) / len(items)
+        temp = sum(item.temperature_c for item in items) / len(items)
+        when = datetime.combine(day, time.min, tzinfo=zone) + timedelta(
+            minutes=30 * slot
+        )
+        slot_samples[day].append(
+            HeatPumpSample(
+                when=when,
+                temperature_c=temp,
+                power_w=power,
+            )
+        )
+    all_days = sorted(slot_samples)
+    predictions: dict[tuple[date, int], float] = {}
+    for target_day in test_days:
+        train: list[HeatPumpSample] = []
+        earliest = target_day - timedelta(days=history_days)
+        for day in all_days:
+            if day < target_day and day >= earliest:
+                train.extend(slot_samples[day])
+        if not train:
+            continue
+        model = fit_heatpump_model(
+            train,
+            timezone=zone.key,
+            temperature_bin_c=temperature_bin_c,
+            min_samples=min_samples,
+        )
+        for slot in range(48):
+            items = by_day_slot.get((target_day, slot))
+            if not items:
+                continue
+            temp = sum(item.temperature_c for item in items) / len(items)
+            when = datetime.combine(
+                target_day, time.min, tzinfo=zone
+            ) + timedelta(minutes=30 * slot)
+            predictions[(target_day, slot)] = (
+                model.predict(when, temp, quantile="p50") / 1000.0
+            )
+    return predictions
+
+
+class _Accumulator:
+    def __init__(self):
+        self.n = 0
+        self.candidate_mean_abs = 0.0
+        self.candidate_mean_bias = 0.0
+        self.candidate_median_abs = 0.0
+        self.crps_sum = 0.0
+        self.current_abs = 0.0
+        self.current_bias = 0.0
+        self.effective_days = 0.0
+
+    def add(
+        self,
+        *,
+        actual_mean: float,
+        candidate: dict,
+        current_p50: Optional[float],
+        crps: Optional[float],
+    ) -> None:
+        self.n += 1
+        mean_kw = float(candidate["mean_kw"])
+        self.candidate_mean_abs += abs(mean_kw - actual_mean)
+        self.candidate_mean_bias += mean_kw - actual_mean
+        self.candidate_median_abs += abs(
+            float(candidate["median_kw"]) - actual_mean
+        )
+        self.crps_sum += float(crps) if crps is not None else 0.0
+        self.effective_days += float(candidate["effective_days"])
+        if current_p50 is not None:
+            self.current_abs += abs(current_p50 - actual_mean)
+            self.current_bias += current_p50 - actual_mean
+
+    def row(self) -> dict:
+        if not self.n:
+            return {
+                "slots": 0,
+                "candidate_mean_mae_kw": None,
+                "candidate_mean_bias_kw": None,
+                "candidate_median_mae_kw": None,
+                "crps_kw": None,
+                "current_p50_mae_kw": None,
+                "current_p50_bias_kw": None,
+                "mean_effective_days": None,
+            }
+        return {
+            "slots": self.n,
+            "candidate_mean_mae_kw": self.candidate_mean_abs / self.n,
+            "candidate_mean_bias_kw": self.candidate_mean_bias / self.n,
+            "candidate_median_mae_kw": self.candidate_median_abs / self.n,
+            "crps_kw": self.crps_sum / self.n,
+            "current_p50_mae_kw": self.current_abs / self.n,
+            "current_p50_bias_kw": self.current_bias / self.n,
+            "mean_effective_days": self.effective_days / self.n,
+        }
+
+
+def _schedule_summary(observations: Sequence[Observation]) -> dict:
+    counts = defaultdict(int)
+    days = defaultdict(set)
+    by_weekday = defaultdict(list)
+    by_hour = defaultdict(list)
+    for item in observations:
+        counts[item.regime] += 1
+        days[item.regime].add(item.day)
+        by_weekday[(item.regime, item.weekday)].append(item.power_w)
+        by_hour[(item.regime, item.when.hour)].append(item.power_w)
+    weekday_rows = []
+    for (regime, weekday), values in sorted(by_weekday.items()):
+        weekday_rows.append(
+            {
+                "regime": regime,
+                "weekday": weekday,
+                "weekday_name": (
+                    "Mon Tue Wed Thu Fri Sat Sun".split()[weekday]
+                ),
+                "samples": len(values),
+                "mean_power_kw": sum(values) / len(values) / 1000.0,
+            }
+        )
+    hour_rows = []
+    for (regime, hour), values in sorted(by_hour.items()):
+        hour_rows.append(
+            {
+                "regime": regime,
+                "hour": hour,
+                "samples": len(values),
+                "mean_power_kw": sum(values) / len(values) / 1000.0,
+            }
+        )
+    return {
+        "counts": {
+            regime: {
+                "samples": count,
+                "days": len(days[regime]),
+            }
+            for regime, count in sorted(counts.items())
+        },
+        "by_weekday": weekday_rows,
+        "by_hour": hour_rows,
+    }
+
+
+def _parse_list(text: str, cast):
+    values = []
+    for part in str(text).split(","):
+        part = part.strip()
+        if part:
+            values.append(cast(part))
+    if not values:
+        raise ValueError("Expected at least one comma-separated value")
+    return values
+
+
+def _evaluate_mode(
+    mode: str,
+    observations: Sequence[Observation],
+    *,
+    zone: ZoneInfo,
+    test_start: date,
+    test_end: date,
+    windows: Sequence[int],
+    bandwidths: Sequence[float],
+    bin_width_w: float,
+    weekday_other_weight: float,
+    recency_mode: str,
+    temperature_bin_c: float,
+    min_samples: int,
+    current_history_days: int,
+) -> tuple[list[dict], dict]:
+    groups = _slot_groups(observations)
+    test_groups = {
+        key: items
+        for key, items in groups.items()
+        if test_start <= key[0] <= test_end
+    }
+    test_days = sorted({key[0] for key in test_groups})
+    if not test_days:
+        raise ValueError("No test observations in the selected period")
+    max_power = max(item.power_w for item in observations)
+    bin_count = max(
+        1, int(math.floor(max_power / bin_width_w)) + 1
+    )
+    current = _current_predictions(
+        observations,
+        test_days,
+        zone,
+        history_days=current_history_days,
+        temperature_bin_c=temperature_bin_c,
+        min_samples=min_samples,
+    )
+    by_regime_samples: dict[int, list[Observation]] = defaultdict(list)
+    for item in observations:
+        by_regime_samples[item.slot].append(item)
+
+    rows: list[dict] = []
+    for regime in ("space", "dhw", "legionella"):
+        regime_groups = [
+            (key, items)
+            for key, items in test_groups.items()
+            if items[0].regime == regime
+        ]
+        if not regime_groups:
+            continue
+        if regime == "space":
+            for window_days in windows:
+                for bandwidth in bandwidths:
+                    acc = _Accumulator()
+                    for (day, slot), items in regime_groups:
+                        target_temp = sum(
+                            item.temperature_c for item in items
+                        ) / len(items)
+                        candidate = weighted_histogram(
+                            by_regime_samples[slot],
+                            target_day=day,
+                            target_temp=target_temp,
+                            regime=regime,
+                            window_days=window_days,
+                            bin_width_w=bin_width_w,
+                            bin_count=bin_count,
+                            bandwidth_c=bandwidth,
+                            recency_mode=recency_mode,
+                        )
+                        if candidate is None:
+                            continue
+                        actual = [item.power_w for item in items]
+                        actual_mean = sum(actual) / len(actual) / 1000.0
+                        crps = histogram_crps_kw(
+                            candidate["probabilities"],
+                            actual,
+                            bin_width_w,
+                        )
+                        acc.add(
+                            actual_mean=actual_mean,
+                            candidate=candidate,
+                            current_p50=current.get((day, slot)),
+                            crps=crps,
+                        )
+                    row = {
+                        "weather": mode,
+                        "regime": regime,
+                        "window_days": window_days,
+                        "bandwidth_c": bandwidth,
+                        "weekday_mode": "uniform",
+                        "weekday_other_weight": None,
+                        "recency_mode": recency_mode,
+                        "test_start": test_start.isoformat(),
+                        "test_end": test_end.isoformat(),
+                        **acc.row(),
+                    }
+                    if acc.n:
+                        rows.append(row)
+        else:
+            for window_days in windows:
+                for weekday_mode in ("uniform", "weekly"):
+                    acc = _Accumulator()
+                    for (day, slot), items in regime_groups:
+                        candidate = weighted_histogram(
+                            by_regime_samples[slot],
+                            target_day=day,
+                            target_temp=None,
+                            regime=regime,
+                            window_days=window_days,
+                            bin_width_w=bin_width_w,
+                            bin_count=bin_count,
+                            weekday_mode=weekday_mode,
+                            weekday_other_weight=weekday_other_weight,
+                            recency_mode=recency_mode,
+                        )
+                        if candidate is None:
+                            continue
+                        actual = [item.power_w for item in items]
+                        actual_mean = sum(actual) / len(actual) / 1000.0
+                        crps = histogram_crps_kw(
+                            candidate["probabilities"],
+                            actual,
+                            bin_width_w,
+                        )
+                        acc.add(
+                            actual_mean=actual_mean,
+                            candidate=candidate,
+                            current_p50=current.get((day, slot)),
+                            crps=crps,
+                        )
+                    row = {
+                        "weather": mode,
+                        "regime": regime,
+                        "window_days": window_days,
+                        "bandwidth_c": None,
+                        "weekday_mode": weekday_mode,
+                        "weekday_other_weight": (
+                            weekday_other_weight
+                            if weekday_mode == "weekly"
+                            else None
+                        ),
+                        "recency_mode": recency_mode,
+                        "test_start": test_start.isoformat(),
+                        "test_end": test_end.isoformat(),
+                        **acc.row(),
+                    }
+                    if acc.n:
+                        rows.append(row)
+    return rows, {
+        "test_days": [day.isoformat() for day in test_days],
+        "test_slots": len(test_groups),
+    }
+
+
+def _write_csv(path: Path, rows: Sequence[dict]) -> None:
+    if not rows:
+        return
+    fields = list(rows[0].keys())
+    for row in rows[1:]:
+        for key in row:
+            if key not in fields:
+                fields.append(key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Offline research harness for temperature-filtered heat-pump "
+            "power histograms and scheduled DHW/legionella windows."
+        )
+    )
+    parser.add_argument(
+        "--influx",
+        default="data/analysis/influx_analysis.csv.gz",
+        help="Tidy Influx export containing the heatpump series",
+    )
+    parser.add_argument(
+        "--weather",
+        default="data/analysis/weather_history.csv.gz",
+        help="Observed/reanalysis weather CSV",
+    )
+    parser.add_argument(
+        "--forecast-weather",
+        default=None,
+        help=(
+            "Optional historical forecast weather CSV; evaluates a second "
+            "weather-input mode"
+        ),
+    )
+    parser.add_argument(
+        "--timezone", default="Europe/London"
+    )
+    parser.add_argument(
+        "--sample-minutes",
+        type=int,
+        default=5,
+        choices=(1, 5, 10, 15, 30),
+        help="Influx aggregation interval (default 5 minutes)",
+    )
+    parser.add_argument(
+        "--dhw-window",
+        action="append",
+        default=[],
+        help=(
+            "Recurring daily DHW window HH:MM-HH:MM; repeatable. "
+            "Example: --dhw-window 23:30-00:30"
+        ),
+    )
+    parser.add_argument(
+        "--legionella-window",
+        action="append",
+        default=[],
+        help=(
+            "Recurring weekly legionella window 'Mon HH:MM-HH:MM'; "
+            "repeatable"
+        ),
+    )
+    parser.add_argument(
+        "--test-days", type=int, default=DEFAULT_TEST_DAYS
+    )
+    parser.add_argument(
+        "--test-end",
+        default=None,
+        help=(
+            "Last test local date YYYY-MM-DD; defaults to the latest "
+            "available day"
+        ),
+    )
+    parser.add_argument(
+        "--window-days",
+        default=DEFAULT_WINDOWS,
+        help=f"Comma-separated training windows (default {DEFAULT_WINDOWS})",
+    )
+    parser.add_argument(
+        "--bandwidths",
+        default=DEFAULT_BANDWIDTHS,
+        help=(
+            "Comma-separated temperature kernel bandwidths in °C "
+            f"(default {DEFAULT_BANDWIDTHS})"
+        ),
+    )
+    parser.add_argument(
+        "--bin-width-w",
+        type=float,
+        default=DEFAULT_BIN_WIDTH_W,
+    )
+    parser.add_argument(
+        "--weekday-other-weight",
+        type=float,
+        default=0.25,
+        help=(
+            "Weight for non-matching weekdays in weekly DHW mode "
+            "(default 0.25)"
+        ),
+    )
+    parser.add_argument(
+        "--recency-mode",
+        choices=("linear", "uniform"),
+        default="linear",
+        help=(
+            "Within-window recency weighting: linear (newest weight 1 down "
+            "to 1/window) or uniform (default: linear)"
+        ),
+    )
+    parser.add_argument(
+        "--temperature-bin-c",
+        type=float,
+        default=2.0,
+        help="Current HeatPumpModel temperature bin width",
+    )
+    parser.add_argument(
+        "--current-min-samples",
+        type=int,
+        default=5,
+    )
+    parser.add_argument(
+        "--current-history-days",
+        type=int,
+        default=DEFAULT_CURRENT_HISTORY_DAYS,
+    )
+    parser.add_argument(
+        "--output-dir",
+        default="data/analysis/heatpump_histogram_research",
+    )
+    parser.add_argument("--quiet", action="store_true")
+    return parser
+
+
+def run(args: argparse.Namespace) -> dict:
+    try:
+        zone = ZoneInfo(args.timezone)
+    except ZoneInfoNotFoundError:
+        raise ValueError(f"Unknown timezone {args.timezone!r}") from None
+    dhw_windows = [parse_window(text) for text in args.dhw_window]
+    legionella_windows = [
+        parse_window(text) for text in args.legionella_window
+    ]
+    windows = _parse_list(args.window_days, int)
+    bandwidths = _parse_list(args.bandwidths, float)
+    if any(value <= 0 for value in windows):
+        raise ValueError("window-days must be positive")
+    if any(value <= 0 for value in bandwidths):
+        raise ValueError("bandwidths must be positive")
+    if args.bin_width_w <= 0:
+        raise ValueError("bin-width-w must be positive")
+    if not (0.0 <= args.weekday_other_weight <= 1.0):
+        raise ValueError("weekday-other-weight must be between 0 and 1")
+
+    modes = [("observed", args.weather)]
+    if args.forecast_weather:
+        modes.append(("forecast", args.forecast_weather))
+    all_rows: list[dict] = []
+    mode_meta: dict[str, dict] = {}
+    schedule: dict = {}
+    for mode, weather_path in modes:
+        observations = load_observations(
+            args.influx,
+            weather_path,
+            zone,
+            dhw_windows=dhw_windows,
+            legionella_windows=legionella_windows,
+            sample_minutes=args.sample_minutes,
+        )
+        if not observations:
+            raise ValueError(
+                f"No overlapping heat-pump/weather observations for {mode}"
+            )
+        latest_day = max(item.day for item in observations)
+        if args.test_end:
+            test_end = date.fromisoformat(args.test_end)
+        else:
+            test_end = latest_day
+        test_start = test_end - timedelta(days=max(1, args.test_days) - 1)
+        schedule = _schedule_summary(observations)
+        rows, meta = _evaluate_mode(
+            mode,
+            observations,
+            zone=zone,
+            test_start=test_start,
+            test_end=test_end,
+            windows=windows,
+            bandwidths=bandwidths,
+            bin_width_w=args.bin_width_w,
+            weekday_other_weight=args.weekday_other_weight,
+            recency_mode=args.recency_mode,
+            temperature_bin_c=args.temperature_bin_c,
+            min_samples=args.current_min_samples,
+            current_history_days=args.current_history_days,
+        )
+        all_rows.extend(rows)
+        mode_meta[mode] = {
+            **meta,
+            "weather_path": str(weather_path),
+            "observation_days": (
+                min(item.day for item in observations).isoformat(),
+                latest_day.isoformat(),
+            ),
+            "observations": len(observations),
+        }
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    _write_csv(output_dir / "metrics.csv", all_rows)
+    _write_csv(
+        output_dir / "schedule_by_weekday.csv",
+        schedule.get("by_weekday", []),
+    )
+    _write_csv(
+        output_dir / "schedule_by_hour.csv",
+        schedule.get("by_hour", []),
+    )
+    summary = {
+        "settings": {
+            "test_days": args.test_days,
+            "test_end": args.test_end,
+            "window_days": windows,
+            "bandwidths_c": bandwidths,
+            "bin_width_w": args.bin_width_w,
+            "weekday_other_weight": args.weekday_other_weight,
+            "recency_mode": args.recency_mode,
+            "dhw_windows": [window.label for window in dhw_windows],
+            "legionella_windows": [
+                window.label for window in legionella_windows
+            ],
+        },
+        "modes": mode_meta,
+        "schedule": schedule.get("counts", {}),
+        "metrics": all_rows,
+    }
+    (output_dir / "summary.json").write_text(
+        json.dumps(summary, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    if not args.quiet:
+        print(
+            f"Wrote {len(all_rows)} metric rows to {output_dir / 'metrics.csv'}"
+        )
+        for mode, meta in mode_meta.items():
+            print(
+                f"{mode}: {meta['test_slots']} test slots "
+                f"{meta['test_days'][0]}..{meta['test_days'][-1]}"
+            )
+        space = [
+            row
+            for row in all_rows
+            if row["regime"] == "space" and row["slots"]
+        ]
+        space.sort(key=lambda row: (row["crps_kw"], row["weather"]))
+        for row in space[:8]:
+            print(
+                f"space {row['weather']} win={row['window_days']} "
+                f"h={row['bandwidth_c']} CRPS={row['crps_kw']:.3f} "
+                f"meanMAE={row['candidate_mean_mae_kw']:.3f} "
+                f"currMAE={row['current_p50_mae_kw']:.3f} "
+                f"effDays={row['mean_effective_days']:.1f}"
+            )
+        print("schedule counts:", summary["schedule"])
+        weekday_dhw = [
+            row
+            for row in schedule.get("by_weekday", [])
+            if row["regime"] in ("dhw", "legionella")
+        ]
+        for row in weekday_dhw:
+            print(
+                f"  {row['regime']} {row['weekday_name']} "
+                f"{row['mean_power_kw']:.3f} kW "
+                f"({row['samples']} samples)"
+            )
+    return summary
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        run(args)
+    except (OSError, ValueError) as error:
+        print(f"error: {error}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

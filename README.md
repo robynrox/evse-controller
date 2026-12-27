@@ -2304,6 +2304,32 @@ running. Sparse temperature bins fall back to the slot profile, and P50/P90
 are both stored. Outputs are `model.json`, `evaluation.csv` and `summary.json`
 under `data/analysis/heatpump_model/`.
 
+To research temperature-filtered heat-pump power histograms and scheduled
+water heating (offline only):
+
+```bash
+python -m evse_controller.tools.heatpump_histogram_research \
+    --influx data/analysis/influx_analysis.csv.gz \
+    --weather data/analysis/weather_history.csv.gz \
+    --forecast-weather data/analysis/weather_forecast_history.csv.gz \
+    --dhw-window 23:30-00:30 \
+    --legionella-window "Thu 23:30-00:45" \
+    --test-days 60 --window-days 28,90,365 \
+    --bandwidths 1.0,1.5,2.0 --recency-mode uniform
+```
+
+It aligns the exported Influx CSV with observed or historical-forecast
+weather and classifies each sample as weekly legionella, daily DHW or space
+heating using repeatable `--dhw-window` (daily `HH:MM-HH:MM`) and
+`--legionella-window` (`Mon HH:MM-HH:MM`) options; windows may cross midnight
+and use the start weekday for the weekly cycle. For each held-out day it
+compares the current slot/temperature-bin model with a recency- or
+temperature-weighted mixture of historical half-hour power histograms,
+reporting CRPS, mean/median MAE and bias, and effective contributing days.
+Outputs `metrics.csv`, `schedule_by_weekday.csv`, `schedule_by_hour.csv` and
+`summary.json` under `data/analysis/heatpump_histogram_research/`. This does
+not change live forecasting.
+
 To compare the combined component forecast with net-grid persistence:
 
 ```bash
