@@ -2343,6 +2343,59 @@ running. Sparse temperature bins fall back to the slot profile, and P50/P90
 are both stored. Outputs are `model.json`, `evaluation.csv` and `summary.json`
 under `data/analysis/heatpump_model/`.
 
+To research temperature-filtered heat-pump power histograms and scheduled
+water heating (offline only):
+
+```bash
+python -m evse_controller.tools.heatpump_histogram_research \
+    --influx data/analysis/influx_analysis.csv.gz \
+    --weather data/analysis/weather_history.csv.gz \
+    --forecast-weather data/analysis/weather_forecast_history.csv.gz \
+    --dhw-window 23:40-00:10 \
+    --legionella-window "Fri 00:00-00:30" \
+    --test-days 60 --window-days 365 \
+    --bandwidths 1.0,1.5 --recency-mode uniform
+```
+
+It aligns the exported Influx CSV with observed or historical-forecast
+weather and classifies each sample as weekly legionella, daily DHW or space
+heating using repeatable `--dhw-window` (daily `HH:MM-HH:MM`) and
+`--legionella-window` (`Mon HH:MM-HH:MM`) options; windows may cross midnight
+and use the start weekday for the weekly cycle. Where windows overlap, the
+weekly legionella class takes precedence over daily DHW. A half-hour slot
+straddling a schedule boundary mixes the regime-specific historical
+distributions in proportion to its share of each regime. For each held-out day it
+compares the current slot/temperature-bin model with a recency- or
+temperature-weighted mixture of historical power histograms, defaulting to the
+25 W bins used by load profiles. Distribution metrics are primary: CRPS,
+pinball loss at P10/P50/P90, 80% interval coverage, active-power probability
+error (`>=100 W`), and an unconditioned slot-histogram baseline for space
+heating. The space-heating kernel can optionally add the mean outdoor
+temperature over preceding hours (`--trailing-hours 24`,
+`--trailing-bandwidth-c 2.0`) as a thermal-inertia feature; recency weighting
+also supports an exponential half-life (`--recency-mode exp
+--recency-half-life-days 120`). Optional solar-gain conditioning is available
+with `--solar-series ghi_wm2` and `--solar-hours`/`--solar-bandwidth-wm2`.
+Causal walk-forward window selection can be tested with
+`--adaptive-window-days 28,90,180,365 --adaptive-selection-days 28`: each
+test day uses the history window with the lowest CRPS over the preceding
+selection days and writes `adaptive_metrics.csv` and `adaptive_choices.csv`.
+`--adaptive-min-hold-days`, `--adaptive-switch-margin` and
+`--adaptive-weighting soft --adaptive-blend-temperature` are available for
+experiments with switching hysteresis or soft blends of window histograms.
+Causal active-probability recalibration is available with
+`--adaptive-calibration-scope global|slot` and `--adaptive-calibration-days`:
+it adjusts active-bin mass using validation-period active bias without
+changing the conditioning features. Metrics include signed
+`active_probability_bias`, below/above 80%-interval miss rates, CRPS,
+pinball loss and interval coverage.
+Mean/median MAE and bias remain reference
+diagnostics against the current scalar P50 model. Outputs
+`metrics.csv`, `schedule_by_weekday.csv`,
+`schedule_by_hour.csv` and `summary.json` under
+`data/analysis/heatpump_histogram_research/`. This does not change live
+forecasting.
+
 To compare the combined component forecast with net-grid persistence:
 
 ```bash
