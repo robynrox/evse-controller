@@ -38,7 +38,8 @@ from evse_controller.weather import forecast_archive
 
 
 DEFAULT_LOOKBACK_DAYS = 28
-DEFAULT_BIN_WIDTH_KW = 0.1
+#: 25 W bins match the load-profile and heat-pump histogram resolution.
+DEFAULT_BIN_WIDTH_KW = 0.025
 SOLAR_CIVIL_ELEVATION_DEG = -6.0
 FORECAST_LEAD_TARGETS_HOURS = (24.0, 18.0, 12.0, 6.0, 3.0)
 FORECAST_LEAD_MATCH_WINDOW_HOURS = 3.0
@@ -338,6 +339,7 @@ def _model_prediction(
     gti_wm2: Optional[float],
     *,
     quantile: str = "p50",
+    trailing_temperature_c: Optional[float] = None,
 ) -> Optional[float]:
     if component == "solar":
         if gti_wm2 is None:
@@ -349,6 +351,14 @@ def _model_prediction(
     if temperature_c is None:
         return None
     try:
+        if model.uses_histogram:
+            q = 0.9 if str(quantile).lower() in ("p90", "0.9") else 0.5
+            return model.heatpump_histogram_model.predict_quantile(
+                when,
+                float(temperature_c),
+                trailing_temperature_c,
+                quantile=q,
+            )
         return float(
             model.heatpump_model.predict(
                 when, temperature_c, quantile=quantile
@@ -357,6 +367,48 @@ def _model_prediction(
         )
     except Exception:
         return None
+
+
+def _trailing_from_table(
+    table: Mapping[datetime, float],
+    hour_utc: datetime,
+    hours: int,
+) -> Optional[float]:
+    if hours <= 0:
+        return None
+    values = []
+    for offset in range(hours):
+        value = table.get(hour_utc - timedelta(hours=offset))
+        if value is None:
+            return None
+        values.append(float(value))
+    return sum(values) / len(values)
+
+
+def _snapshot_trailing_temperature(
+    snapshot: Any, target: datetime, hours: int
+) -> Optional[float]:
+    if hours <= 0:
+        return None
+    target_naive = target.replace(tzinfo=None, second=0, microsecond=0)
+    values = []
+    for offset in range(hours):
+        wanted = target_naive - timedelta(hours=offset)
+        found = None
+        for row in getattr(snapshot, "hours", ()) or ():
+            stamp = getattr(row, "time", None)
+            if stamp is None:
+                continue
+            stamp_naive = stamp.replace(
+                tzinfo=None, second=0, microsecond=0
+            )
+            if stamp_naive == wanted:
+                found = getattr(row, "temperature_c", None)
+                break
+        if found is None:
+            return None
+        values.append(float(found))
+    return sum(values) / len(values)
 
 
 def _forecast_snapshots(
@@ -394,8 +446,26 @@ def _forecast_cell(
     temperature = getattr(who, "temperature_c", None)
     gti = getattr(who, "tilted_irradiance_wm2", None)
     cloud = getattr(who, "cloud_cover_pct", None)
+    trailing = None
+    if (
+        model is not None
+        and component == "heatpump"
+        and model.uses_histogram
+    ):
+        trailing = _snapshot_trailing_temperature(
+            snapshot,
+            target,
+            model.heatpump_histogram_model.params.trailing_hours,
+        )
     predicted = (
-        _model_prediction(model, component, target, temperature, gti)
+        _model_prediction(
+            model,
+            component,
+            target,
+            temperature,
+            gti,
+            trailing_temperature_c=trailing,
+        )
         if model is not None
         else None
     )
@@ -408,6 +478,7 @@ def _forecast_cell(
             temperature,
             gti,
             quantile="p90",
+            trailing_temperature_c=trailing,
         )
     return ForecastPoint(
         target_lead_hours=target_lead,
@@ -622,18 +693,50 @@ def build_component_diagnostics(
                             )
                             source = "forecast"
                         gti = gti_table.get(hour_utc)
-                    predicted = _model_prediction(
-                        model,
-                        component,
-                        slot_start,
-                        temperature,
-                        gti,
-                    )
-                    if predicted is None:
-                        continue
-                    replay_pairs[hour].append(
-                        (predicted, weight * coverage)
-                    )
+                    if (
+                        component == "heatpump"
+                        and model.uses_histogram
+                        and temperature is not None
+                    ):
+                        trailing_table = (
+                            temperature_table
+                            if source == "archive"
+                            else forecast_temperature
+                        )
+                        trailing = _trailing_from_table(
+                            trailing_table,
+                            hour_utc,
+                            model.heatpump_histogram_model.params.trailing_hours,
+                        )
+                        distribution = (
+                            model.heatpump_histogram_model.predict_distribution(
+                                slot_start,
+                                float(temperature),
+                                trailing,
+                            )
+                        )
+                        if not distribution:
+                            continue
+                        for value_kw, probability in distribution:
+                            replay_pairs[hour].append(
+                                (
+                                    value_kw,
+                                    weight * coverage * probability,
+                                )
+                            )
+                    else:
+                        predicted = _model_prediction(
+                            model,
+                            component,
+                            slot_start,
+                            temperature,
+                            gti,
+                        )
+                        if predicted is None:
+                            continue
+                        replay_pairs[hour].append(
+                            (predicted, weight * coverage)
+                        )
                     replay_days[hour].add(hist_day)
                     if source == "archive":
                         replay_archive_days.add(hist_day)

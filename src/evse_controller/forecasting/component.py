@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import datetime, timezone
-from typing import Any, Mapping, Sequence
+from datetime import datetime, timedelta, timezone
+from typing import Any, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from evse_controller.forecasting.heatpump import HeatPumpModel
+from evse_controller.forecasting.heatpump_histogram import (
+    HeatPumpHistogramModel,
+    samples_quantile,
+)
 from evse_controller.forecasting.solar import SolarModel
 from evse_controller.planner.dp import PlannerSlot
+from evse_controller.utils.logging_config import warning
 
 
 class MissingForecastWeather(ValueError):
@@ -28,6 +33,11 @@ class ComponentLoadModel:
         heatpump_model: HeatPumpModel,
         residual_quantiles_kw: Mapping[str, float],
         timezone: str = "Europe/London",
+        heatpump_histogram_model: Optional[
+            HeatPumpHistogramModel
+        ] = None,
+        histogram_enabled: bool = True,
+        histogram_residual_mode: str = "none",
     ):
         self.baseload_profile_kw = {
             int(slot): float(value)
@@ -41,10 +51,44 @@ class ComponentLoadModel:
             for key, value in residual_quantiles_kw.items()
         }
         self.timezone = timezone
+        if histogram_residual_mode not in (
+            "none",
+            "median",
+            "convolve",
+        ):
+            raise ValueError(
+                "histogram_residual_mode must be none, median or convolve"
+            )
+        self.histogram_enabled = bool(histogram_enabled)
+        self.heatpump_histogram_model = (
+            heatpump_histogram_model if self.histogram_enabled else None
+        )
+        self.histogram_residual_mode = histogram_residual_mode
+        self.histogram_error: Optional[str] = None
+
+    @property
+    def uses_histogram(self) -> bool:
+        return self.heatpump_histogram_model is not None
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> "ComponentLoadModel":
-        return cls(
+        histogram_model = None
+        histogram_error = None
+        histogram_enabled = bool(
+            payload.get("heatpump_histogram_enabled", True)
+        )
+        if histogram_enabled and payload.get("heatpump_histogram_model"):
+            try:
+                histogram_model = HeatPumpHistogramModel.from_dict(
+                    payload.get("heatpump_histogram_model") or {}
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                histogram_error = str(exc)
+                warning(
+                    "Component model: ignoring invalid heat-pump "
+                    f"histogram model: {exc}"
+                )
+        model = cls(
             baseload_profile_kw=payload.get("baseload_profile_kw") or {},
             baseload_overall_kw=float(
                 payload.get("baseload_overall_kw", 0.0)
@@ -59,21 +103,118 @@ class ComponentLoadModel:
                 payload.get("residual_quantiles_kw") or {}
             ),
             timezone=str(payload.get("timezone", "Europe/London")),
+            heatpump_histogram_model=histogram_model,
+            histogram_enabled=histogram_enabled,
+            histogram_residual_mode=str(
+                payload.get("heatpump_histogram_residual_mode", "none")
+            ),
         )
+        model.histogram_error = histogram_error
+        return model
 
     def _slot(self, when: datetime) -> int:
         local = when.astimezone(ZoneInfo(self.timezone))
         return local.hour * 2 + (1 if local.minute >= 30 else 0)
 
+    def _histogram_heat_samples(
+        self,
+        when: datetime,
+        temperature_c: Optional[float],
+        trailing_temperature_c: Optional[float],
+    ) -> tuple[tuple[float, float], ...]:
+        model = self.heatpump_histogram_model
+        if model is None or temperature_c is None:
+            return ()
+        try:
+            return model.predict_distribution(
+                when,
+                float(temperature_c),
+                trailing_temperature_c,
+            )
+        except Exception as exc:
+            warning(
+                "Component model: heat-pump histogram prediction failed, "
+                f"using scalar fallback: {exc}"
+            )
+            return ()
+
+    def _histogram_samples(
+        self,
+        when: datetime,
+        temperature_c: float,
+        gti_wm2: float,
+        trailing_temperature_c: Optional[float],
+        baseload: float,
+        solar: float,
+    ) -> tuple[tuple[float, float], ...]:
+        heat_samples = self._histogram_heat_samples(
+            when, temperature_c, trailing_temperature_c
+        )
+        if not heat_samples:
+            return ()
+        shift = baseload - solar
+        if self.histogram_residual_mode == "none":
+            return tuple(
+                (shift + kw, weight)
+                for kw, weight in heat_samples
+            )
+        if self.histogram_residual_mode == "median":
+            median = self.residual_quantiles_kw.get("0.5", 0.0)
+            return tuple(
+                (shift + kw + median, weight)
+                for kw, weight in heat_samples
+            )
+        residuals = list(self.residual_quantiles_kw.values()) or [0.0]
+        residual_weight = 1.0 / len(residuals)
+        combined: dict[float, float] = {}
+        for kw, weight in heat_samples:
+            for residual in residuals:
+                value = round(shift + kw + float(residual), 6)
+                combined[value] = (
+                    combined.get(value, 0.0)
+                    + weight * residual_weight
+                )
+        return tuple(sorted(combined.items()))
+
     def predict(
-        self, when: datetime, temperature_c: float, gti_wm2: float
+        self,
+        when: datetime,
+        temperature_c: float,
+        gti_wm2: float,
+        trailing_temperature_c: Optional[float] = None,
     ) -> float:
-        """Median net-grid load in kW (positive import)."""
+        """Median/expected net-grid load in kW (positive import)."""
         slot = self._slot(when)
         baseload = self.baseload_profile_kw.get(
             slot, self.baseload_overall_kw
         )
         solar = self.solar_model.predict(when, gti_wm2)
+        if self.heatpump_histogram_model is not None:
+            heat_samples = self._histogram_heat_samples(
+                when, temperature_c, trailing_temperature_c
+            )
+            if heat_samples:
+                if self.histogram_residual_mode == "convolve":
+                    samples = self._histogram_samples(
+                        when,
+                        temperature_c,
+                        gti_wm2,
+                        trailing_temperature_c,
+                        baseload,
+                        solar,
+                    )
+                    return _weighted_median(samples)
+                median_residual = (
+                    self.residual_quantiles_kw.get("0.5", 0.0)
+                    if self.histogram_residual_mode == "median"
+                    else 0.0
+                )
+                return (
+                    baseload
+                    - solar
+                    + samples_quantile(heat_samples, 0.5)
+                    + median_residual
+                )
         heat = (
             self.heatpump_model.predict(
                 when, temperature_c, quantile="p50"
@@ -84,7 +225,11 @@ class ComponentLoadModel:
         return baseload + heat - solar + median_residual
 
     def samples(
-        self, when: datetime, temperature_c: float, gti_wm2: float
+        self,
+        when: datetime,
+        temperature_c: float,
+        gti_wm2: float,
+        trailing_temperature_c: Optional[float] = None,
     ) -> tuple[tuple[float, float], ...]:
         """Net-grid load samples for the DP's expected-cost calculation."""
         slot = self._slot(when)
@@ -92,6 +237,17 @@ class ComponentLoadModel:
             slot, self.baseload_overall_kw
         )
         solar = self.solar_model.predict(when, gti_wm2)
+        if self.heatpump_histogram_model is not None:
+            histogram_samples = self._histogram_samples(
+                when,
+                temperature_c,
+                gti_wm2,
+                trailing_temperature_c,
+                baseload,
+                solar,
+            )
+            if histogram_samples:
+                return histogram_samples
         heat = (
             self.heatpump_model.predict(
                 when, temperature_c, quantile="p50"
@@ -104,6 +260,24 @@ class ComponentLoadModel:
         return tuple(
             (base + float(residual), weight) for residual in values
         )
+
+
+def _weighted_median(
+    samples: Sequence[tuple[float, float]]
+) -> float:
+    if not samples:
+        return 0.0
+    ordered = sorted(samples, key=lambda item: item[0])
+    total = sum(weight for _, weight in ordered)
+    if total <= 0:
+        return 0.0
+    target = total / 2.0
+    cumulative = 0.0
+    for value, weight in ordered:
+        cumulative += weight
+        if cumulative >= target:
+            return value
+    return ordered[-1][0]
 
 
 def _aware(when: datetime, zone: ZoneInfo) -> datetime:
@@ -129,9 +303,37 @@ def _samples_for_when(
         raise MissingForecastWeather(
             "No forecast weather for " f"{local.isoformat()}"
         )
-    samples = model.samples(
-        local, float(temperature_c), float(gti_wm2)
-    )
+    uses_histogram = bool(getattr(model, "uses_histogram", False))
+    if uses_histogram:
+        trailing_temperature_c = None
+        hours = model.heatpump_histogram_model.params.trailing_hours
+        trailing_map = weather.get("trailing_temperature_c") or {}
+        trailing_value = trailing_map.get(hour)
+        if trailing_value is not None:
+            trailing_temperature_c = float(trailing_value)
+        elif hours > 0:
+            temperatures = weather.get("temperature_c") or {}
+            trailing_values = []
+            for offset in range(hours):
+                value = temperatures.get(hour - timedelta(hours=offset))
+                if value is None:
+                    trailing_values = []
+                    break
+                trailing_values.append(float(value))
+            if trailing_values:
+                trailing_temperature_c = sum(trailing_values) / len(
+                    trailing_values
+                )
+        samples = model.samples(
+            local,
+            float(temperature_c),
+            float(gti_wm2),
+            trailing_temperature_c=trailing_temperature_c,
+        )
+    else:
+        samples = model.samples(
+            local, float(temperature_c), float(gti_wm2)
+        )
     total_weight = sum(weight for _, weight in samples)
     if total_weight <= 0:
         raise ValueError(

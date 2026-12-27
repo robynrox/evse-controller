@@ -18,6 +18,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo
 
 from evse_controller.utils.logging_config import warning
 
@@ -42,6 +43,107 @@ def _write_json(path: Path, payload: dict) -> None:
 def _temp_csv(path: Path) -> Path:
     """A gzip-compatible temporary path next to *path*."""
     return path.with_suffix(path.suffix + ".tmp.gz")
+
+
+def _fit_histogram_model(
+    job: dict,
+    source: str,
+    influx_path: Path,
+    weather_path: Path,
+):
+    """Build the optional heat-pump histogram payload and status."""
+    if not bool(job.get("heatpump_histogram_enabled", False)):
+        return None, {"status": "disabled"}
+    if not bool(job.get("heatpump_available", True)):
+        return None, {
+            "status": "skipped",
+            "reason": "heat pump monitoring is not enabled",
+        }
+    from evse_controller.forecasting.heatpump_histogram import (
+        HeatPumpSchedule,
+        HistogramForecastParams,
+        fit_heatpump_histogram,
+    )
+    from evse_controller.forecasting.histogram_history import (
+        load_influx_observations,
+        load_profile_observations,
+    )
+
+    schedule = HeatPumpSchedule.from_config(
+        job.get("heatpump_schedule") or {}
+    )
+    if not schedule.configured:
+        return None, {
+            "status": "skipped",
+            "reason": "no heat-pump schedule windows configured",
+        }
+    timezone_name = str(job.get("timezone", "Europe/London"))
+    trailing_hours = 24
+    if source == "influx":
+        observations = load_influx_observations(
+            influx_path,
+            weather_path,
+            schedule,
+            timezone_name=timezone_name,
+            trailing_hours=trailing_hours,
+        )
+        regime_mode = "sample"
+    elif source == "daily_reports":
+        profile_dir = job.get("load_profile_dir")
+        if not profile_dir:
+            from evse_controller.utils.config import config
+
+            profile_dir = str(config.LOAD_PROFILE_DIR)
+        observations = load_profile_observations(
+            profile_dir,
+            weather_path,
+            schedule,
+            series_key=job.get("heatpump_series_key"),
+            timezone_name=timezone_name,
+            trailing_hours=trailing_hours,
+            regime_mode="dominant",
+        )
+        regime_mode = "dominant"
+    else:
+        return None, {
+            "status": "skipped",
+            "reason": f"unsupported source {source!r}",
+        }
+    local_zone = ZoneInfo(timezone_name)
+    today = datetime.now(local_zone).date()
+    observations = [
+        observation
+        for observation in observations
+        if observation.when.astimezone(local_zone).date() < today
+    ]
+    if not observations:
+        return None, {
+            "status": "skipped",
+            "reason": "no complete heat-pump history days",
+        }
+    params = HistogramForecastParams(regime_mode=regime_mode)
+    model = fit_heatpump_histogram(
+        observations,
+        schedule,
+        timezone=timezone_name,
+        params=params,
+    )
+    payload = model.to_dict()
+    status = {
+        "status": "complete",
+        "selected_window_days": model.selected_window_days,
+        "scheduled_window_days": model.scheduled_window_days,
+        "validation": model.validation,
+        "observations": len(observations),
+        "source_entries": sum(
+            len(entries) for entries in model.sources.values()
+        ),
+        "payload_bytes": len(
+            json.dumps(payload, separators=(",", ":"))
+        ),
+        "regime_mode": regime_mode,
+    }
+    return payload, status
 
 
 def _refresh_observed_weather_archive(
@@ -239,6 +341,23 @@ def run_job(job_dir: Path) -> int:
             _write_json(job_path, job)
             return 0
 
+        histogram_payload = None
+        histogram_status: dict = {"status": "disabled"}
+        if bool(job.get("heatpump_histogram_enabled", False)):
+            try:
+                histogram_payload, histogram_status = (
+                    _fit_histogram_model(
+                        job,
+                        source,
+                        influx_path,
+                        weather_path,
+                    )
+                )
+            except Exception as exc:
+                histogram_status = {
+                    "status": "failed",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
         summary = fit_all(
             records,
             kwp=float(job["kwp"]),
@@ -259,6 +378,7 @@ def run_job(job_dir: Path) -> int:
             min_days=min_days,
             solar_available=solar_available,
             heatpump_available=heatpump_available,
+            heatpump_histogram_model=histogram_payload,
             quiet=True,
         )
         os.replace(model_tmp, model_path)
@@ -268,6 +388,7 @@ def run_job(job_dir: Path) -> int:
         summary["runtime_seconds"] = round(
             time.perf_counter() - started, 2
         )
+        summary["heatpump_histogram"] = histogram_status
         job["status"] = "complete"
         job["finished_at"] = datetime.now(timezone.utc).isoformat()
         job["summary"] = summary

@@ -1763,6 +1763,20 @@
                    min="7" max="2000" step="1">
             <small>How much measured history to refresh and fit on each day.</small>
         </div>
+        <div class="form-group">
+            <label>
+                <input type="checkbox" id="live_model_heatpump_histogram_enabled"
+                       name="live_model[heatpump_histogram_enabled]" value="true"
+                       {% if live_model.get('heatpump_histogram_enabled') %}checked{% endif %}>
+                Use the heat-pump histogram predictor when available
+            </label>
+            <small>
+                Replaces the scalar heat-pump forecast with the
+                temperature-and-schedule-conditioned 25 W histogram model.
+                Requires the heat-pump schedule below and sufficient local
+                history; otherwise the scalar model remains the fallback.
+            </small>
+        </div>
     </div>
 
     <div class="config-section" id="heatpump-schedule" data-config-group="integrations">

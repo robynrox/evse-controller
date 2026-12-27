@@ -534,6 +534,14 @@ The fit needs `array_kwp` and the weather location/panel values. If there are
 not enough measured days, or the fit fails, the previous live model is kept
 and the job retries the next day.
 
+The optional **Use the heat-pump histogram predictor when available** switch
+(`live_model.heatpump_histogram_enabled`, default off) fits a sparse 25 W-bin
+heat-pump distribution model alongside the scalar fallback. It requires a
+configured heat-pump schedule and enough local history; when fitted and
+enabled it replaces the scalar heat-pump point forecast in the component and
+DP input. A histogram fit failure is recorded in the job summary and leaves
+the scalar model and any previous live model usable.
+
 When configured, the controller fetches and caches the Open-Meteo series
 automatically in the background. It checks about every ten minutes, refreshes
 a snapshot older than three hours, and retries a failed fetch after fifteen

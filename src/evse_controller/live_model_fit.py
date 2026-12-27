@@ -172,6 +172,16 @@ class LiveModelFitScheduler:
             ),
             "solar_available": config.SOLAR_MONITORED,
             "heatpump_available": config.HEATPUMP_MONITORED,
+            "heatpump_histogram_enabled": (
+                config.LIVE_MODEL_HISTOGRAM_ENABLED
+            ),
+            "heatpump_schedule": {
+                "dhw_windows": config.HEATPUMP_DHW_WINDOWS,
+                "legionella_windows": (
+                    config.HEATPUMP_LEGIONELLA_WINDOWS
+                ),
+            },
+            "load_profile_dir": str(config.LOAD_PROFILE_DIR),
             "daily_report_dir": str(config.DAILY_REPORT_DIR),
             "influx_path": str(config.INFLUX_ANALYSIS_FILE),
             "weather_path": str(config.WEATHER_FORECAST_HISTORY_FILE),

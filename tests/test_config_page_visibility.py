@@ -112,6 +112,8 @@ def test_heatpump_schedule_section_is_on_config_page(app):
     assert 'name="heatpump_schedule[dhw_windows]"' in body
     assert 'name="heatpump_schedule[legionella_windows]"' in body
     assert "effective date" in body
+    assert 'name="live_model[heatpump_histogram_enabled]"' in body
+    assert "heat-pump histogram predictor" in body
 
 
 def test_config_sections_have_checklist_anchors(app):

@@ -1486,6 +1486,12 @@ def config_page():
             config.LIVE_MODEL_AUTO_ENABLED = (
                 request.form.get("live_model[auto_enabled]") == "true"
             )
+            config.LIVE_MODEL_HISTOGRAM_ENABLED = (
+                request.form.get(
+                    "live_model[heatpump_histogram_enabled]"
+                )
+                == "true"
+            )
             for field, attribute in (
                 ("fit_hour", "LIVE_MODEL_FIT_HOUR"),
                 ("min_days", "LIVE_MODEL_MIN_DAYS"),

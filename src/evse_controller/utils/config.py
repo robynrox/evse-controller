@@ -366,6 +366,18 @@ class Config:
         ),
     )
 
+    LIVE_MODEL_HISTOGRAM_ENABLED = property(
+        lambda self: self._bool_setting(
+            self.get("live_model.heatpump_histogram_enabled", False),
+            False,
+        ),
+        lambda self, value: self._set_config_value(
+            "live_model",
+            "heatpump_histogram_enabled",
+            self._bool_setting(value, False),
+        ),
+    )
+
     @staticmethod
     def _schedule_lines(value) -> list[str]:
         if value is None:
@@ -2274,6 +2286,9 @@ class Config:
                 'fit_hour': self.LIVE_MODEL_FIT_HOUR,
                 'min_days': self.LIVE_MODEL_MIN_DAYS,
                 'history_days': self.LIVE_MODEL_HISTORY_DAYS,
+                'heatpump_histogram_enabled': (
+                    self.LIVE_MODEL_HISTOGRAM_ENABLED
+                ),
             },
             'heatpump_schedule': {
                 'dhw_windows': self.HEATPUMP_DHW_WINDOWS,

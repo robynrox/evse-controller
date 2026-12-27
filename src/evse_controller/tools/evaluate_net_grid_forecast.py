@@ -426,9 +426,10 @@ def component_model_dict(
     training_end: str,
     test_start: Optional[str],
     fit_mode: str,
+    heatpump_histogram_model: Optional[dict] = None,
 ) -> dict:
     """Serialise a fitted component model for the live planner or backtest."""
-    return {
+    payload = {
         "timezone": timezone,
         "kwp": kwp,
         "inverter_limit_kw": inverter_limit_kw,
@@ -444,6 +445,11 @@ def component_model_dict(
         "solar_model": fitted.solar_model.to_dict(),
         "heatpump_model": fitted.heat_model.to_dict(),
     }
+    if heatpump_histogram_model is not None:
+        payload["heatpump_histogram_model"] = heatpump_histogram_model
+        payload["heatpump_histogram_enabled"] = True
+        payload["heatpump_histogram_residual_mode"] = "none"
+    return payload
 
 
 def fit_and_evaluate(
@@ -619,6 +625,7 @@ def fit_all(
     min_days: int = 1,
     solar_available: bool = True,
     heatpump_available: bool = True,
+    heatpump_histogram_model: Optional[dict] = None,
     quiet: bool = False,
 ) -> dict:
     """Fit the component model on every record and write a live model."""
@@ -657,6 +664,7 @@ def fit_all(
         training_end=records[-1].when.isoformat(),
         test_start=None,
         fit_mode="all",
+        heatpump_histogram_model=heatpump_histogram_model,
     )
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
@@ -676,6 +684,9 @@ def fit_all(
         "residual_quantiles_kw": fitted.residual_quantiles,
         "heatpump_temperature_bins": len(fitted.heat_model.bins),
         "heatpump_slot_profiles": len(fitted.heat_model.slot_profiles),
+        "heatpump_histogram_enabled": (
+            heatpump_histogram_model is not None
+        ),
     }
     if not quiet:
         print(json.dumps(summary, indent=2, sort_keys=True))

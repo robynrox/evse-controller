@@ -81,7 +81,7 @@ def test_schedule_mixture_forecast_preserves_bimodal_histogram():
                 temperature_c=10.0,
                 trailing_temperature_c=10.0,
                 regime="space",
-                powers_w=((50.0, 1.0),),
+                bins=((2, 1.0),),
             ),
             SourceSample(
                 day=date(2026, 1, 1),
@@ -89,7 +89,7 @@ def test_schedule_mixture_forecast_preserves_bimodal_histogram():
                 temperature_c=10.0,
                 trailing_temperature_c=10.0,
                 regime="dhw",
-                powers_w=((3000.0, 1.0),),
+                bins=((120, 1.0),),
             ),
         )
     }

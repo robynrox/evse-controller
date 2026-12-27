@@ -1,7 +1,8 @@
 """Tests for the daily live-model fit worker."""
 
+import gzip
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -209,6 +210,67 @@ def test_worker_uses_daily_reports_without_influx(
     assert (tmp_path / "live_model.json").exists()
     assert (tmp_path / "weather.csv.gz").exists()
     assert not (tmp_path / "influx.csv.gz").exists()
+
+
+def test_histogram_fit_helper_reads_influx_and_schedule(tmp_path):
+    from evse_controller.forecasting.heatpump_histogram import (
+        HeatPumpHistogramModel,
+    )
+
+    influx = tmp_path / "influx.csv.gz"
+    weather = tmp_path / "weather.csv"
+    start = date(2026, 1, 1)
+    influx_rows = ["timestamp,series,value"]
+    weather_rows = ["timestamp,series,value"]
+    for offset in range(10):
+        day = start + timedelta(days=offset)
+        for hour, minute in ((12, 0), (12, 5), (23, 45)):
+            stamp = (
+                f"{day.isoformat()}T{hour:02d}:{minute:02d}:00+00:00"
+            )
+            power = 300.0 + (offset % 3) * 100.0
+            influx_rows.append(f"{stamp},heatpump,{power}")
+        for hour in (0, 12, 23):
+            weather_rows.append(
+                f"{day.isoformat()}T{hour:02d}:00:00,temperature_c,5.0"
+            )
+    with gzip.open(influx, "wt", encoding="utf-8") as handle:
+        handle.write("\n".join(influx_rows) + "\n")
+    weather.write_text("\n".join(weather_rows) + "\n", encoding="utf-8")
+    job = {
+        "heatpump_histogram_enabled": True,
+        "heatpump_available": True,
+        "heatpump_schedule": {
+            "dhw_windows": ["23:40-00:10"],
+            "legionella_windows": ["Fri 00:00-00:30"],
+        },
+        "timezone": "UTC",
+    }
+    payload, status = live_model_job._fit_histogram_model(
+        job, "influx", influx, weather
+    )
+    assert status["status"] == "complete"
+    assert status["regime_mode"] == "sample"
+    assert status["observations"] > 0
+    assert payload is not None
+    model = HeatPumpHistogramModel.from_dict(payload)
+    assert model.selected_window_days in model.params.candidate_windows
+
+
+def test_histogram_fit_helper_skips_without_schedule(tmp_path):
+    payload, status = live_model_job._fit_histogram_model(
+        {
+            "heatpump_histogram_enabled": True,
+            "heatpump_available": True,
+            "heatpump_schedule": {},
+        },
+        "influx",
+        tmp_path / "influx.csv.gz",
+        tmp_path / "weather.csv",
+    )
+    assert payload is None
+    assert status["status"] == "skipped"
+    assert "schedule" in status["reason"]
 
 
 def test_worker_skips_when_there_are_too_few_days(

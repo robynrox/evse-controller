@@ -1,6 +1,6 @@
 """Tests for the component load forecast used by the shadow planner."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -21,6 +21,51 @@ class StubSolar:
 class StubHeatPump:
     def predict(self, when, temperature_c, quantile="p50"):
         return 250.0
+
+
+class StubHistogram:
+    class _Params:
+        trailing_hours = 2
+
+    params = _Params()
+
+    def __init__(self):
+        self.calls = []
+
+    def predict_distribution(
+        self, when, temperature_c, trailing_temperature_c=None
+    ):
+        self.calls.append(
+            (when, temperature_c, trailing_temperature_c)
+        )
+        if temperature_c is None:
+            return ()
+        return ((0.0, 0.5), (0.5, 0.5))
+
+
+class FailingHeatPump:
+    def predict(self, when, temperature_c, quantile="p50"):
+        raise AssertionError("scalar predictor should have been replaced")
+
+
+def _histogram_model(
+    histogram=None, residual_mode="none", histogram_enabled=True
+):
+    return ComponentLoadModel(
+        baseload_profile_kw={0: 0.3},
+        baseload_overall_kw=0.3,
+        solar_model=StubSolar(),
+        heatpump_model=FailingHeatPump(),
+        heatpump_histogram_model=histogram or StubHistogram(),
+        histogram_residual_mode=residual_mode,
+        histogram_enabled=histogram_enabled,
+        residual_quantiles_kw={
+            "0.1": -0.1,
+            "0.5": 0.05,
+            "0.9": 0.2,
+        },
+        timezone="Europe/London",
+    )
 
 
 def _model():
@@ -138,6 +183,94 @@ def test_component_load_can_replace_planner_slots():
     assert updated[0].load_kw == pytest.approx(0.183333, abs=1e-6)
     assert len(updated[0].load_samples) == 3
     assert slot.load_source == "profile"
+
+
+def test_histogram_replaces_scalar_heatpump_distribution():
+    histogram = StubHistogram()
+    model = _histogram_model(histogram)
+    when = datetime(2026, 11, 7, 0, 0, tzinfo=timezone.utc)
+
+    samples = model.samples(when, 9.0, 0.0, trailing_temperature_c=8.0)
+
+    assert model.uses_histogram
+    assert histogram.calls
+    assert [kw for kw, _ in samples] == pytest.approx([-0.1, 0.4])
+    assert sum(weight for _, weight in samples) == pytest.approx(1.0)
+    # predict is the median of the histogram after baseload - solar.
+    assert model.predict(
+        when, 9.0, 0.0, trailing_temperature_c=8.0
+    ) == pytest.approx(-0.1)
+
+
+def test_histogram_residual_modes_and_disabled_fallback():
+    when = datetime(2026, 11, 7, 0, 0, tzinfo=timezone.utc)
+    median_model = _histogram_model(residual_mode="median")
+    assert [
+        kw for kw, _ in median_model.samples(when, 9.0, 0.0)
+    ] == pytest.approx([-0.05, 0.45])
+    assert median_model.predict(when, 9.0, 0.0) == pytest.approx(-0.05)
+
+    convolve_model = _histogram_model(residual_mode="convolve")
+    convolved = convolve_model.samples(when, 9.0, 0.0)
+    assert len(convolved) == 6
+    assert sum(weight for _, weight in convolved) == pytest.approx(1.0)
+
+    disabled = _histogram_model(histogram_enabled=False)
+    disabled.heatpump_model = StubHeatPump()
+    assert not disabled.uses_histogram
+    disabled_samples = disabled.samples(when, 9.0, 0.0)
+    assert [kw for kw, _ in disabled_samples] == pytest.approx(
+        [0.05, 0.20, 0.35]
+    )
+    assert [weight for _, weight in disabled_samples] == pytest.approx(
+        [1 / 3, 1 / 3, 1 / 3]
+    )
+
+
+def test_component_apply_computes_trailing_temperature_from_weather():
+    histogram = StubHistogram()
+    model = _histogram_model(histogram)
+    hour = datetime(2026, 11, 7, 0, 0, tzinfo=timezone.utc)
+    weather = {
+        "temperature_c": {
+            hour - timedelta(hours=1): 8.0,
+            hour: 10.0,
+        },
+        "tilted_irradiance_wm2": {hour: 0.0},
+    }
+
+    updated = apply_component_load_to_run(_run(), model, weather)
+
+    assert histogram.calls
+    assert histogram.calls[-1][2] == pytest.approx(9.0)
+    assert updated["inputs"][0]["load_source"] == "component"
+
+
+def test_component_from_dict_falls_back_when_histogram_is_invalid():
+    payload = {
+        "baseload_profile_kw": {"0": 0.3},
+        "baseload_overall_kw": 0.3,
+        "solar_model": {
+            "kwp": 4.7,
+            "latitude": 51.5,
+            "longitude": -3.2,
+            "performance_ratio": 0.8,
+        },
+        "heatpump_model": {
+            "timezone": "Europe/London",
+            "temperature_bin_c": 2.0,
+            "min_samples": 5,
+            "bins": {},
+            "slot_profiles": {},
+            "overall": {"n": 0, "p50": 0.0, "p90": 0.0},
+            "samples": 0,
+        },
+        "residual_quantiles_kw": {"0.5": 0.0},
+        "heatpump_histogram_model": {"version": 999},
+    }
+    model = ComponentLoadModel.from_dict(payload)
+    assert not model.uses_histogram
+    assert model.histogram_error
 
 
 def test_weather_from_snapshot_converts_local_hours_to_utc():

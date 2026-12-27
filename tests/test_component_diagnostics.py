@@ -225,6 +225,7 @@ def test_solar_diagnostics_histograms_replay_and_forecast_age(
     assert diag.model_error is None
     assert diag.profile_error is None
     assert diag.title == "Solar"
+    assert diag.bin_width_kw == pytest.approx(0.025)
     assert diag.weather_note == "archive/reanalysis"
     assert diag.archive_snapshot_count == 2
     assert diag.civil_dawn is not None

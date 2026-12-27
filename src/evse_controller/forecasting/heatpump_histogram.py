@@ -335,7 +335,8 @@ class SourceSample:
     temperature_c: Optional[float]
     trailing_temperature_c: Optional[float]
     regime: str
-    powers_w: tuple[tuple[float, float], ...]
+    #: Sparse ``(bin_index, weight)`` pairs; zero-mass bins are omitted.
+    bins: tuple[tuple[int, float], ...]
 
 
 @dataclass(frozen=True)
@@ -482,9 +483,12 @@ def _build_sources(
                 "trailing_weight": 0.0,
             }
             grouped[key] = entry
+        bin_index = int(
+            math.floor(max(0.0, float(observation.power_w)) / bin_width_w)
+        )
         _append_power(
             entry["bins"],
-            float(observation.power_w),
+            float(bin_index),
             float(observation.weight),
         )
         if observation.temperature_c is not None:
@@ -518,9 +522,10 @@ def _build_sources(
                 temperature_c=temp,
                 trailing_temperature_c=trailing,
                 regime=regime,
-                powers_w=tuple(
-                    (round(power, 3), round(weight, 6))
-                    for power, weight in sorted(entry["bins"].items())
+                bins=tuple(
+                    (int(index), round(weight, 6))
+                    for index, weight in sorted(entry["bins"].items())
+                    if weight > 0
                 ),
             )
         )
@@ -601,15 +606,9 @@ def _distribution_from_sources(
                     continue
             if weight <= 0:
                 continue
-            for power_w, sample_weight in entry.powers_w:
-                index = int(
-                    math.floor(
-                        max(0.0, float(power_w))
-                        / params.bin_width_w
-                    )
-                )
+            for index, sample_weight in entry.bins:
                 contribution = weight * float(sample_weight)
-                regime_bins[index] += contribution
+                regime_bins[int(index)] += contribution
                 regime_total += contribution
         if regime_total <= 0:
             continue
@@ -887,9 +886,9 @@ class HeatPumpHistogramModel:
                             sample.trailing_temperature_c
                         ),
                         "regime": sample.regime,
-                        "powers_w": [
-                            [power, weight]
-                            for power, weight in sample.powers_w
+                        "bins": [
+                            [index, weight]
+                            for index, weight in sample.bins
                         ],
                     }
                     for sample in entries
@@ -917,9 +916,13 @@ class HeatPumpHistogramModel:
                     continue
                 try:
                     day = date.fromisoformat(str(entry["day"]))
-                    powers = tuple(
-                        (float(power), float(weight))
-                        for power, weight in entry.get("powers_w") or []
+                    raw_bins = entry.get("bins")
+                    if raw_bins is None:
+                        raw_bins = []
+                    bins = tuple(
+                        (int(index), float(weight))
+                        for index, weight in raw_bins
+                        if float(weight) > 0
                     )
                     parsed.append(
                         SourceSample(
@@ -941,7 +944,7 @@ class HeatPumpHistogramModel:
                                 )
                             ),
                             regime=str(entry.get("regime") or "space"),
-                            powers_w=powers,
+                            bins=bins,
                         )
                     )
                 except (KeyError, TypeError, ValueError):
