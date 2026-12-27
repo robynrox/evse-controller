@@ -47,7 +47,10 @@ WEEKDAYS = {
 }
 DEFAULT_WINDOWS = "28,90,365"
 DEFAULT_BANDWIDTHS = "1.0,1.5,2.0"
-DEFAULT_BIN_WIDTH_W = 100.0
+DEFAULT_BIN_WIDTH_W = 25.0
+ACTIVE_THRESHOLD_W = 100.0
+PINBALL_QUANTILES = (0.1, 0.5, 0.9)
+INTERVAL_QUANTILES = (0.1, 0.9)
 DEFAULT_TEST_DAYS = 60
 DEFAULT_CURRENT_HISTORY_DAYS = 400
 
@@ -226,10 +229,11 @@ def weighted_histogram(
     """Build a recency-weighted historical power distribution.
 
     For ``space`` observations the weight also includes a Gaussian
-    temperature-similarity kernel around *target_temp*.  For scheduled DHW
-    classes the weekday mode can favour the same weekday.  ``recency_mode``
-    is ``linear`` (newest day weight 1 down to ``1/window_days`` for the
-    oldest) or ``uniform``.
+    temperature-similarity kernel around *target_temp* when *bandwidth_c* is
+    given; ``bandwidth_c=None`` builds an unconditioned slot baseline.  For
+    scheduled DHW classes the weekday mode can favour the same weekday.
+    ``recency_mode`` is ``linear`` (newest day weight 1 down to
+    ``1/window_days`` for the oldest) or ``uniform``.
     """
     if recency_mode not in ("linear", "uniform"):
         raise ValueError(f"Unknown recency_mode {recency_mode!r}")
@@ -247,12 +251,8 @@ def weighted_histogram(
         else:
             recency = (window_days - age + 1) / float(window_days)
         weight = recency
-        if regime == "space":
-            if (
-                bandwidth_c is None
-                or bandwidth_c <= 0
-                or target_temp is None
-            ):
+        if regime == "space" and bandwidth_c is not None:
+            if bandwidth_c <= 0 or target_temp is None:
                 continue
             delta = (sample.temperature_c - target_temp) / bandwidth_c
             weight *= math.exp(-0.5 * delta * delta)
@@ -427,6 +427,64 @@ def histogram_crps_kw(
     return total / len(samples_w) / 1000.0
 
 
+def histogram_quantile_kw(
+    probabilities: Sequence[float],
+    quantile: float,
+    bin_width_w: float,
+) -> float:
+    """Lower quantile of a binned distribution using bin centres, in kW."""
+    if not probabilities:
+        return 0.0
+    if quantile <= 0:
+        return 0.5 * bin_width_w / 1000.0
+    if quantile >= 1:
+        return (len(probabilities) - 0.5) * bin_width_w / 1000.0
+    cumulative = 0.0
+    for index, probability in enumerate(probabilities):
+        cumulative += float(probability)
+        if cumulative >= quantile:
+            return (index + 0.5) * bin_width_w / 1000.0
+    return (len(probabilities) - 0.5) * bin_width_w / 1000.0
+
+
+def pinball_loss_kw(
+    prediction_kw: float,
+    samples_w: Sequence[float],
+    quantile: float,
+) -> Optional[float]:
+    """Average pinball loss for a predicted quantile, in kW."""
+    if not samples_w:
+        return None
+    total = 0.0
+    for sample in samples_w:
+        actual_kw = float(sample) / 1000.0
+        difference = actual_kw - float(prediction_kw)
+        if difference >= 0:
+            total += quantile * difference
+        else:
+            total += (quantile - 1.0) * difference
+    return total / len(samples_w)
+
+
+def histogram_active_probability(
+    probabilities: Sequence[float],
+    bin_width_w: float,
+    threshold_w: float = ACTIVE_THRESHOLD_W,
+) -> float:
+    """Probability mass above the active-power threshold."""
+    return sum(
+        float(probability)
+        for index, probability in enumerate(probabilities)
+        if (index + 0.5) * bin_width_w >= threshold_w
+    )
+
+
+def classify_active_power(
+    power_w: float, threshold_w: float = ACTIVE_THRESHOLD_W
+) -> bool:
+    return float(power_w) >= threshold_w
+
+
 def _slot_groups(
     observations: Sequence[Observation],
 ) -> dict[tuple[date, int], list[Observation]]:
@@ -502,6 +560,9 @@ class _Accumulator:
         self.candidate_mean_bias = 0.0
         self.candidate_median_abs = 0.0
         self.crps_sum = 0.0
+        self.pinball_sums = {q: 0.0 for q in PINBALL_QUANTILES}
+        self.coverage_sum = 0.0
+        self.active_probability_abs = 0.0
         self.current_abs = 0.0
         self.current_bias = 0.0
         self.effective_days = 0.0
@@ -509,19 +570,62 @@ class _Accumulator:
     def add(
         self,
         *,
-        actual_mean: float,
+        actual_power_w: Sequence[float],
         candidate: dict,
         current_p50: Optional[float],
         crps: Optional[float],
+        bin_width_w: float,
     ) -> None:
+        if not actual_power_w:
+            return
         self.n += 1
+        actual_mean = (
+            sum(float(value) for value in actual_power_w)
+            / len(actual_power_w)
+            / 1000.0
+        )
         mean_kw = float(candidate["mean_kw"])
         self.candidate_mean_abs += abs(mean_kw - actual_mean)
         self.candidate_mean_bias += mean_kw - actual_mean
         self.candidate_median_abs += abs(
             float(candidate["median_kw"]) - actual_mean
         )
-        self.crps_sum += float(crps) if crps is not None else 0.0
+        probabilities = candidate["probabilities"]
+        if crps is not None:
+            self.crps_sum += float(crps)
+        for quantile in PINBALL_QUANTILES:
+            predicted = histogram_quantile_kw(
+                probabilities, quantile, bin_width_w
+            )
+            loss = pinball_loss_kw(
+                predicted, actual_power_w, quantile
+            )
+            if loss is not None:
+                self.pinball_sums[quantile] += loss
+        low_kw = histogram_quantile_kw(
+            probabilities, INTERVAL_QUANTILES[0], bin_width_w
+        )
+        high_kw = histogram_quantile_kw(
+            probabilities, INTERVAL_QUANTILES[1], bin_width_w
+        )
+        low_w = low_kw * 1000.0
+        high_w = high_kw * 1000.0
+        self.coverage_sum += sum(
+            1.0
+            for value in actual_power_w
+            if low_w <= float(value) <= high_w
+        ) / len(actual_power_w)
+        predicted_active = histogram_active_probability(
+            probabilities, bin_width_w
+        )
+        actual_active = sum(
+            1.0
+            for value in actual_power_w
+            if classify_active_power(value)
+        ) / len(actual_power_w)
+        self.active_probability_abs += abs(
+            predicted_active - actual_active
+        )
         self.effective_days += float(candidate["effective_days"])
         if current_p50 is not None:
             self.current_abs += abs(current_p50 - actual_mean)
@@ -535,6 +639,11 @@ class _Accumulator:
                 "candidate_mean_bias_kw": None,
                 "candidate_median_mae_kw": None,
                 "crps_kw": None,
+                "pinball_10_kw": None,
+                "pinball_50_kw": None,
+                "pinball_90_kw": None,
+                "interval_80_coverage": None,
+                "active_probability_mae": None,
                 "current_p50_mae_kw": None,
                 "current_p50_bias_kw": None,
                 "mean_effective_days": None,
@@ -545,6 +654,13 @@ class _Accumulator:
             "candidate_mean_bias_kw": self.candidate_mean_bias / self.n,
             "candidate_median_mae_kw": self.candidate_median_abs / self.n,
             "crps_kw": self.crps_sum / self.n,
+            "pinball_10_kw": self.pinball_sums[0.1] / self.n,
+            "pinball_50_kw": self.pinball_sums[0.5] / self.n,
+            "pinball_90_kw": self.pinball_sums[0.9] / self.n,
+            "interval_80_coverage": self.coverage_sum / self.n,
+            "active_probability_mae": (
+                self.active_probability_abs / self.n
+            ),
             "current_p50_mae_kw": self.current_abs / self.n,
             "current_p50_bias_kw": self.current_bias / self.n,
             "mean_effective_days": self.effective_days / self.n,
@@ -684,6 +800,38 @@ def _evaluate_mode(
             continue
         if regime == "space":
             for window_days in windows:
+                baseline_acc = _Accumulator()
+                for (day, slot), items in regime_groups:
+                    target_temp = sum(
+                        item.temperature_c for item in items
+                    ) / len(items)
+                    baseline_candidate = weighted_histogram(
+                        by_regime_samples[slot],
+                        target_day=day,
+                        target_temp=target_temp,
+                        regime=regime,
+                        window_days=window_days,
+                        bin_width_w=bin_width_w,
+                        bin_count=bin_count,
+                        bandwidth_c=None,
+                        recency_mode=recency_mode,
+                    )
+                    if baseline_candidate is None:
+                        continue
+                    actual = [item.power_w for item in items]
+                    crps = histogram_crps_kw(
+                        baseline_candidate["probabilities"],
+                        actual,
+                        bin_width_w,
+                    )
+                    baseline_acc.add(
+                        actual_power_w=actual,
+                        candidate=baseline_candidate,
+                        current_p50=current.get((day, slot)),
+                        crps=crps,
+                        bin_width_w=bin_width_w,
+                    )
+                baseline_row = baseline_acc.row()
                 for bandwidth in bandwidths:
                     acc = _Accumulator()
                     for (day, slot), items in regime_groups:
@@ -704,17 +852,17 @@ def _evaluate_mode(
                         if candidate is None:
                             continue
                         actual = [item.power_w for item in items]
-                        actual_mean = sum(actual) / len(actual) / 1000.0
                         crps = histogram_crps_kw(
                             candidate["probabilities"],
                             actual,
                             bin_width_w,
                         )
                         acc.add(
-                            actual_mean=actual_mean,
+                            actual_power_w=actual,
                             candidate=candidate,
                             current_p50=current.get((day, slot)),
                             crps=crps,
+                            bin_width_w=bin_width_w,
                         )
                     row = {
                         "weather": mode,
@@ -728,6 +876,14 @@ def _evaluate_mode(
                         "test_end": test_end.isoformat(),
                         **acc.row(),
                     }
+                    for key, value in baseline_row.items():
+                        if key in (
+                            "slots",
+                            "current_p50_mae_kw",
+                            "current_p50_bias_kw",
+                        ):
+                            continue
+                        row[f"baseline_{key}"] = value
                     if acc.n:
                         rows.append(row)
         else:
@@ -755,17 +911,17 @@ def _evaluate_mode(
                             if candidate is None:
                                 continue
                             actual = [item.power_w for item in items]
-                            actual_mean = sum(actual) / len(actual) / 1000.0
                             crps = histogram_crps_kw(
                                 candidate["probabilities"],
                                 actual,
                                 bin_width_w,
                             )
                             acc.add(
-                                actual_mean=actual_mean,
+                                actual_power_w=actual,
                                 candidate=candidate,
                                 current_p50=current.get((day, slot)),
                                 crps=crps,
+                                bin_width_w=bin_width_w,
                             )
                         row = {
                             "weather": mode,
@@ -1019,6 +1175,7 @@ def run(args: argparse.Namespace) -> dict:
             "window_days": windows,
             "bandwidths_c": bandwidths,
             "bin_width_w": args.bin_width_w,
+            "active_threshold_w": ACTIVE_THRESHOLD_W,
             "weekday_other_weight": args.weekday_other_weight,
             "recency_mode": args.recency_mode,
             "dhw_windows": [window.label for window in dhw_windows],
@@ -1050,10 +1207,18 @@ def run(args: argparse.Namespace) -> dict:
         ]
         space.sort(key=lambda row: (row["crps_kw"], row["weather"]))
         for row in space[:8]:
+            baseline_crps = row.get("baseline_crps_kw")
+            baseline_text = (
+                f" baseCRPS={baseline_crps:.3f}"
+                if baseline_crps is not None
+                else ""
+            )
             print(
                 f"space {row['weather']} win={row['window_days']} "
-                f"h={row['bandwidth_c']} CRPS={row['crps_kw']:.3f} "
-                f"meanMAE={row['candidate_mean_mae_kw']:.3f} "
+                f"h={row['bandwidth_c']} CRPS={row['crps_kw']:.3f}"
+                f"{baseline_text} "
+                f"pin50={row['pinball_50_kw']:.3f} "
+                f"activeErr={row['active_probability_mae']:.3f} "
                 f"currMAE={row['current_p50_mae_kw']:.3f} "
                 f"effDays={row['mean_effective_days']:.1f}"
             )

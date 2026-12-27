@@ -2327,11 +2327,15 @@ weekly legionella class takes precedence over daily DHW. A half-hour slot
 straddling a schedule boundary mixes the regime-specific historical
 distributions in proportion to its share of each regime. For each held-out day it
 compares the current slot/temperature-bin model with a recency- or
-temperature-weighted mixture of historical half-hour power histograms,
-reporting CRPS, mean/median MAE and bias, and effective contributing days.
-Outputs `metrics.csv`, `schedule_by_weekday.csv`, `schedule_by_hour.csv` and
-`summary.json` under `data/analysis/heatpump_histogram_research/`. This does
-not change live forecasting.
+temperature-weighted mixture of historical power histograms, defaulting to the
+25 W bins used by load profiles. Distribution metrics are primary: CRPS,
+pinball loss at P10/P50/P90, 80% interval coverage, active-power probability
+error (`>=100 W`), and an unconditioned slot-histogram baseline for space
+heating. Mean/median MAE and bias remain reference diagnostics against the
+current scalar P50 model. Outputs `metrics.csv`, `schedule_by_weekday.csv`,
+`schedule_by_hour.csv` and `summary.json` under
+`data/analysis/heatpump_histogram_research/`. This does not change live
+forecasting.
 
 To compare the combined component forecast with net-grid persistence:
 

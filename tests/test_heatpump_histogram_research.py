@@ -198,6 +198,58 @@ def test_mixed_histogram_weights_partially_scheduled_slot():
     assert result["probabilities"][5] == pytest.approx(1 / 3)
 
 
+def test_unconditioned_space_histogram_ignores_temperature():
+    samples = [
+        _obs(1, 24, 1000.0, 0.0),
+        _obs(2, 24, 2000.0, 20.0),
+    ]
+    baseline = research.weighted_histogram(
+        samples,
+        target_day=date(2026, 1, 3),
+        target_temp=0.0,
+        regime="space",
+        window_days=2,
+        bin_width_w=100.0,
+        bin_count=40,
+        bandwidth_c=None,
+        recency_mode="uniform",
+    )
+    conditioned = research.weighted_histogram(
+        samples,
+        target_day=date(2026, 1, 3),
+        target_temp=0.0,
+        regime="space",
+        window_days=2,
+        bin_width_w=100.0,
+        bin_count=40,
+        bandwidth_c=1.0,
+        recency_mode="uniform",
+    )
+    assert baseline is not None and conditioned is not None
+    assert baseline["probabilities"][10] == pytest.approx(0.5)
+    assert baseline["probabilities"][20] == pytest.approx(0.5)
+    assert conditioned["probabilities"][10] > 0.99
+
+
+def test_distribution_metrics_on_bimodal_histogram():
+    probs = [0.5, 0.0, 0.0, 0.5]  # 50 W dormant / 350 W active
+    assert research.histogram_quantile_kw(probs, 0.1, 100.0) == pytest.approx(
+        0.05
+    )
+    assert research.histogram_quantile_kw(probs, 0.9, 100.0) == pytest.approx(
+        0.35
+    )
+    assert research.histogram_active_probability(probs, 100.0) == pytest.approx(
+        0.5
+    )
+    assert research.pinball_loss_kw(
+        0.2, [300.0], 0.5
+    ) == pytest.approx(0.05)
+    assert research.pinball_loss_kw(
+        0.4, [300.0], 0.5
+    ) == pytest.approx(0.05)
+
+
 def test_histogram_crps_is_zero_at_centre_and_counts_within_bin_error():
     probs = [0.0] * 10
     probs[5] = 1.0  # 500-600 W bin, centre 550 W
@@ -272,6 +324,10 @@ def test_research_harness_runs_end_to_end(tmp_path):
     assert space and space[0]["slots"] == 2
     assert space[0]["current_p50_mae_kw"] is not None
     assert space[0]["crps_kw"] is not None
+    assert space[0]["baseline_crps_kw"] is not None
+    assert space[0]["pinball_50_kw"] is not None
+    assert space[0]["interval_80_coverage"] is not None
+    assert space[0]["active_probability_mae"] is not None
     assert dhw and dhw[0]["bandwidth_c"] == 1.0
     weekday = [
         row for row in rows if row["weekday_mode"] == "weekly"
