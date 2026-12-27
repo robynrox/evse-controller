@@ -1157,6 +1157,50 @@ def _trailing_mean(
     return sum(values) / len(values)
 
 
+def _blend_histogram_candidates(
+    weighted_candidates: Sequence[tuple[float, dict]],
+    *,
+    bin_width_w: float,
+) -> Optional[dict]:
+    """Mix full histograms from several candidate models by weight."""
+    total_weight = sum(float(weight) for weight, _ in weighted_candidates)
+    if total_weight <= 0:
+        return None
+    probabilities_by_bin: Optional[list[float]] = None
+    mean_kw = 0.0
+    effective_days = 0.0
+    matched_samples = 0.0
+    for weight, candidate in weighted_candidates:
+        fraction = float(weight) / total_weight
+        probabilities = candidate["probabilities"]
+        if probabilities_by_bin is None:
+            probabilities_by_bin = [0.0] * len(probabilities)
+        for index, probability in enumerate(probabilities):
+            if index < len(probabilities_by_bin):
+                probabilities_by_bin[index] += fraction * float(probability)
+        mean_kw += fraction * float(candidate["mean_kw"])
+        effective_days += fraction * float(candidate["effective_days"])
+        matched_samples += fraction * float(candidate["matched_samples"])
+    if not probabilities_by_bin:
+        return None
+    probabilities_tuple = tuple(probabilities_by_bin)
+    median_kw = 0.0
+    cumulative = 0.0
+    for index, probability in enumerate(probabilities_tuple):
+        cumulative += probability
+        if cumulative >= 0.5:
+            median_kw = (index + 0.5) * bin_width_w / 1000.0
+            break
+    return {
+        "probabilities": probabilities_tuple,
+        "mean_kw": mean_kw,
+        "median_kw": median_kw,
+        "effective_days": effective_days,
+        "matched_samples": int(round(matched_samples)),
+        "total_weight": sum(probabilities_tuple),
+    }
+
+
 def _evaluate_adaptive_windows(
     mode: str,
     observations: Sequence[Observation],
@@ -1166,6 +1210,10 @@ def _evaluate_adaptive_windows(
     test_end: date,
     window_days_list: Sequence[int],
     selection_days: int,
+    min_hold_days: int,
+    switch_margin: float,
+    weighting: str,
+    blend_temperature: float,
     bandwidth: float,
     bin_width_w: float,
     recency_mode: str,
@@ -1267,6 +1315,8 @@ def _evaluate_adaptive_windows(
     choices: list[dict] = []
     adaptive_acc = _Accumulator()
     fixed_accs = {window: _Accumulator() for window in window_days_list}
+    previous_selected: Optional[int] = None
+    days_on_current = 0
     for day in test_days:
         validation_days = [
             candidate_day
@@ -1285,35 +1335,105 @@ def _evaluate_adaptive_windows(
             if values:
                 window_scores[window_days] = sum(values) / len(values)
         if window_scores:
-            selected = min(
+            best_window = min(
                 window_scores,
                 key=lambda window: (window_scores[window], window),
             )
         else:
-            selected = window_days_list[-1]
+            best_window = None
+        if weighting == "soft" and window_scores:
+            best_score = min(window_scores.values())
+            raw_weights = {
+                window: math.exp(
+                    -(score - best_score) / blend_temperature
+                )
+                for window, score in window_scores.items()
+            }
+            raw_total = sum(raw_weights.values())
+            window_weights = {
+                int(window): weight / raw_total
+                for window, weight in raw_weights.items()
+            }
+            selected = None
+            selected_label = "blend"
+        else:
+            if previous_selected is None:
+                selected = (
+                    best_window
+                    if best_window is not None
+                    else window_days_list[-1]
+                )
+            else:
+                selected = previous_selected
+                if best_window is not None:
+                    current_score = window_scores.get(previous_selected)
+                    best_score = window_scores[best_window]
+                    can_switch = days_on_current >= min_hold_days
+                    much_better = (
+                        current_score is None
+                        or best_score
+                        < current_score * (1.0 - switch_margin)
+                    )
+                    if can_switch and much_better:
+                        selected = best_window
+            if previous_selected is None or selected == previous_selected:
+                days_on_current += 1
+            else:
+                days_on_current = 1
+            previous_selected = selected
+            window_weights = {int(selected): 1.0}
+            selected_label = str(selected)
         choice = {
             "weather": mode,
             "date": day.isoformat(),
-            "selected_window_days": selected,
+            "selected_window_days": selected_label,
             "selection_days": selection_days,
+            "min_hold_days": min_hold_days,
+            "switch_margin": switch_margin,
+            "weighting": weighting,
+            "blend_temperature": (
+                blend_temperature if weighting == "soft" else None
+            ),
         }
         for window_days in window_days_list:
             choice[f"score_{window_days}d"] = window_scores.get(window_days)
+            if weighting == "soft":
+                choice[f"weight_{window_days}d"] = window_weights.get(
+                    window_days, 0.0
+                )
         choices.append(choice)
         for slot, _items in day_slots[day]:
-            prediction = test_predictions[selected].get((day, slot))
-            if prediction is not None:
-                candidate, actual = prediction
-                crps = histogram_crps_kw(
-                    candidate["probabilities"], actual, bin_width_w
+            weighted_candidates: list[tuple[float, dict]] = []
+            actual: Optional[list[float]] = None
+            for window_days, weight in window_weights.items():
+                prediction = test_predictions[window_days].get((day, slot))
+                if prediction is None:
+                    continue
+                candidate, slot_actual = prediction
+                weighted_candidates.append((weight, candidate))
+                if actual is None:
+                    actual = slot_actual
+            if not weighted_candidates or actual is None:
+                continue
+            if len(weighted_candidates) == 1:
+                candidate = weighted_candidates[0][1]
+            else:
+                combined = _blend_histogram_candidates(
+                    weighted_candidates, bin_width_w=bin_width_w
                 )
-                adaptive_acc.add(
-                    actual_power_w=actual,
-                    candidate=candidate,
-                    current_p50=current.get((day, slot)),
-                    crps=crps,
-                    bin_width_w=bin_width_w,
-                )
+                if combined is None:
+                    continue
+                candidate = combined
+            crps = histogram_crps_kw(
+                candidate["probabilities"], actual, bin_width_w
+            )
+            adaptive_acc.add(
+                actual_power_w=actual,
+                candidate=candidate,
+                current_p50=current.get((day, slot)),
+                crps=crps,
+                bin_width_w=bin_width_w,
+            )
             for window_days in window_days_list:
                 fixed_pred = test_predictions[window_days].get((day, slot))
                 if fixed_pred is None:
@@ -1345,6 +1465,12 @@ def _evaluate_adaptive_windows(
         "test_start": test_start.isoformat(),
         "test_end": test_end.isoformat(),
         "selection_days": selection_days,
+        "min_hold_days": min_hold_days,
+        "switch_margin": switch_margin,
+        "weighting": weighting,
+        "blend_temperature": (
+            blend_temperature if weighting == "soft" else None
+        ),
     }
     rows: list[dict] = []
     adaptive_row = {
@@ -1564,6 +1690,42 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--adaptive-min-hold-days",
+        type=int,
+        default=1,
+        help=(
+            "Minimum days before the adaptive selector may switch window "
+            "(default: 1)"
+        ),
+    )
+    parser.add_argument(
+        "--adaptive-switch-margin",
+        type=float,
+        default=0.0,
+        help=(
+            "Relative CRPS improvement required before switching adaptive "
+            "window, e.g. 0.02 for 2% (default: 0)"
+        ),
+    )
+    parser.add_argument(
+        "--adaptive-weighting",
+        choices=("hard", "soft"),
+        default="hard",
+        help=(
+            "Use one selected window or a softmax blend of window "
+            "histograms weighted by validation CRPS (default: hard)"
+        ),
+    )
+    parser.add_argument(
+        "--adaptive-blend-temperature",
+        type=float,
+        default=0.005,
+        help=(
+            "Softmax temperature in CRPS kW for --adaptive-weighting soft "
+            "(default: 0.005)"
+        ),
+    )
+    parser.add_argument(
         "--output-dir",
         default="data/analysis/heatpump_histogram_research",
     )
@@ -1589,12 +1751,32 @@ def run(args: argparse.Namespace) -> dict:
     adaptive_selection_days = int(
         getattr(args, "adaptive_selection_days", 28)
     )
+    adaptive_min_hold_days = int(
+        getattr(args, "adaptive_min_hold_days", 1)
+    )
+    adaptive_switch_margin = float(
+        getattr(args, "adaptive_switch_margin", 0.0)
+    )
+    adaptive_weighting = str(
+        getattr(args, "adaptive_weighting", "hard")
+    )
+    adaptive_blend_temperature = float(
+        getattr(args, "adaptive_blend_temperature", 0.005)
+    )
     if any(value <= 0 for value in windows):
         raise ValueError("window-days must be positive")
     if any(value <= 0 for value in adaptive_windows):
         raise ValueError("adaptive-window-days must be positive")
     if adaptive_windows and adaptive_selection_days <= 0:
         raise ValueError("adaptive-selection-days must be positive")
+    if adaptive_min_hold_days <= 0:
+        raise ValueError("adaptive-min-hold-days must be positive")
+    if adaptive_switch_margin < 0:
+        raise ValueError("adaptive-switch-margin must be non-negative")
+    if adaptive_weighting not in ("hard", "soft"):
+        raise ValueError(f"Unknown adaptive-weighting {adaptive_weighting!r}")
+    if adaptive_blend_temperature <= 0:
+        raise ValueError("adaptive-blend-temperature must be positive")
     if any(value <= 0 for value in bandwidths):
         raise ValueError("bandwidths must be positive")
     if args.bin_width_w <= 0:
@@ -1681,6 +1863,10 @@ def run(args: argparse.Namespace) -> dict:
                 test_end=test_end,
                 window_days_list=adaptive_windows,
                 selection_days=adaptive_selection_days,
+                min_hold_days=adaptive_min_hold_days,
+                switch_margin=adaptive_switch_margin,
+                weighting=adaptive_weighting,
+                blend_temperature=adaptive_blend_temperature,
                 bandwidth=bandwidths[0],
                 bin_width_w=args.bin_width_w,
                 recency_mode=args.recency_mode,
@@ -1753,6 +1939,20 @@ def run(args: argparse.Namespace) -> dict:
             "adaptive_window_days": adaptive_windows or None,
             "adaptive_selection_days": (
                 adaptive_selection_days if adaptive_windows else None
+            ),
+            "adaptive_min_hold_days": (
+                adaptive_min_hold_days if adaptive_windows else None
+            ),
+            "adaptive_switch_margin": (
+                adaptive_switch_margin if adaptive_windows else None
+            ),
+            "adaptive_weighting": (
+                adaptive_weighting if adaptive_windows else None
+            ),
+            "adaptive_blend_temperature": (
+                adaptive_blend_temperature
+                if adaptive_windows and adaptive_weighting == "soft"
+                else None
             ),
             "dhw_windows": [window.label for window in dhw_windows],
             "legionella_windows": [

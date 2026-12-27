@@ -257,6 +257,35 @@ def test_trailing_temperature_kernel_conditions_the_histogram():
     assert result["probabilities"][10] > 0.999
 
 
+def test_blend_histogram_candidates_mixes_probabilities():
+    first = {
+        "probabilities": tuple(
+            1.0 if index == 10 else 0.0 for index in range(40)
+        ),
+        "mean_kw": 1.0,
+        "median_kw": 1.0,
+        "effective_days": 10.0,
+        "matched_samples": 100,
+    }
+    second = {
+        "probabilities": tuple(
+            1.0 if index == 20 else 0.0 for index in range(40)
+        ),
+        "mean_kw": 2.0,
+        "median_kw": 2.0,
+        "effective_days": 20.0,
+        "matched_samples": 200,
+    }
+    blended = research._blend_histogram_candidates(
+        [(0.75, first), (0.25, second)], bin_width_w=100.0
+    )
+    assert blended is not None
+    assert blended["probabilities"][10] == pytest.approx(0.75)
+    assert blended["probabilities"][20] == pytest.approx(0.25)
+    assert blended["mean_kw"] == pytest.approx(1.25)
+    assert blended["effective_days"] == pytest.approx(12.5)
+
+
 def test_solar_kernel_conditions_the_histogram():
     samples = [
         _obs(1, 24, 1000.0, 5.0, solar=0.0),
@@ -399,6 +428,10 @@ def test_research_harness_runs_end_to_end(tmp_path):
         current_history_days=30,
         adaptive_window_days="2,3",
         adaptive_selection_days=2,
+        adaptive_min_hold_days=1,
+        adaptive_switch_margin=0.0,
+        adaptive_weighting="hard",
+        adaptive_blend_temperature=0.005,
         output_dir=str(out),
         quiet=True,
     )

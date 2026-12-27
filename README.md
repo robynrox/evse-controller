@@ -2341,6 +2341,9 @@ Causal walk-forward window selection can be tested with
 `--adaptive-window-days 28,90,180,365 --adaptive-selection-days 28`: each
 test day uses the history window with the lowest CRPS over the preceding
 selection days and writes `adaptive_metrics.csv` and `adaptive_choices.csv`.
+`--adaptive-min-hold-days`, `--adaptive-switch-margin` and
+`--adaptive-weighting soft --adaptive-blend-temperature` are available for
+experiments with switching hysteresis or soft blends of window histograms.
 Mean/median MAE and bias remain reference
 diagnostics against the current scalar P50 model. Outputs
 `metrics.csv`, `schedule_by_weekday.csv`,
