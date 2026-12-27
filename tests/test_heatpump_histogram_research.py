@@ -54,7 +54,7 @@ def test_classify_window_prefers_legionella_then_dhw():
     assert research.classify_window(other, dhw, leg) == "space"
 
 
-def _obs(day, slot, power_w, temp, regime="space"):
+def _obs(day, slot, power_w, temp, regime="space", trailing=None):
     local = datetime(2026, 1, day, slot // 2, 30 * (slot % 2),
                      tzinfo=ZoneInfo("Europe/London"))
     return research.Observation(
@@ -65,6 +65,7 @@ def _obs(day, slot, power_w, temp, regime="space"):
         power_w=power_w,
         temperature_c=temp,
         regime=regime,
+        trailing_temperature_c=trailing,
     )
 
 
@@ -231,6 +232,61 @@ def test_unconditioned_space_histogram_ignores_temperature():
     assert conditioned["probabilities"][10] > 0.99
 
 
+def test_trailing_temperature_kernel_conditions_the_histogram():
+    samples = [
+        _obs(1, 24, 1000.0, 5.0, trailing=5.0),
+        _obs(2, 24, 2000.0, 5.0, trailing=15.0),
+    ]
+    result = research.weighted_histogram(
+        samples,
+        target_day=date(2026, 1, 3),
+        target_temp=5.0,
+        regime="space",
+        window_days=2,
+        bin_width_w=100.0,
+        bin_count=40,
+        bandwidth_c=10.0,
+        recency_mode="uniform",
+        target_trailing_temp=5.0,
+        trailing_bandwidth_c=1.0,
+    )
+    assert result is not None
+    assert result["probabilities"][10] > 0.999
+
+
+def test_exponential_recency_weights_recent_days():
+    samples = [
+        _obs(1, 24, 1000.0, 10.0),
+        _obs(3, 24, 3000.0, 10.0),
+    ]
+    exponential = research.weighted_histogram(
+        samples,
+        target_day=date(2026, 1, 4),
+        target_temp=10.0,
+        regime="space",
+        window_days=3,
+        bin_width_w=100.0,
+        bin_count=40,
+        bandwidth_c=10.0,
+        recency_mode="exp",
+        recency_half_life_days=1.0,
+    )
+    linear = research.weighted_histogram(
+        samples,
+        target_day=date(2026, 1, 4),
+        target_temp=10.0,
+        regime="space",
+        window_days=3,
+        bin_width_w=100.0,
+        bin_count=40,
+        bandwidth_c=10.0,
+        recency_mode="linear",
+    )
+    assert exponential is not None and linear is not None
+    # Exponential half-life 1 gives 4:1 recent:old; linear gives 3:1.
+    assert exponential["probabilities"][30] > linear["probabilities"][30]
+
+
 def test_distribution_metrics_on_bimodal_histogram():
     probs = [0.5, 0.0, 0.0, 0.5]  # 50 W dormant / 350 W active
     assert research.histogram_quantile_kw(probs, 0.1, 100.0) == pytest.approx(
@@ -239,6 +295,9 @@ def test_distribution_metrics_on_bimodal_histogram():
     assert research.histogram_quantile_kw(probs, 0.9, 100.0) == pytest.approx(
         0.35
     )
+    assert research.histogram_interval_bounds_w(
+        probs, 0.1, 0.9, 100.0
+    ) == pytest.approx((0.0, 400.0))
     assert research.histogram_active_probability(probs, 100.0) == pytest.approx(
         0.5
     )
@@ -304,6 +363,9 @@ def test_research_harness_runs_end_to_end(tmp_path):
         bin_width_w=100.0,
         weekday_other_weight=0.25,
         recency_mode="linear",
+        recency_half_life_days=180.0,
+        trailing_hours=0,
+        trailing_bandwidth_c=2.0,
         temperature_bin_c=2.0,
         current_min_samples=1,
         current_history_days=30,

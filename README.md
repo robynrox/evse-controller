@@ -2331,8 +2331,13 @@ temperature-weighted mixture of historical power histograms, defaulting to the
 25 W bins used by load profiles. Distribution metrics are primary: CRPS,
 pinball loss at P10/P50/P90, 80% interval coverage, active-power probability
 error (`>=100 W`), and an unconditioned slot-histogram baseline for space
-heating. Mean/median MAE and bias remain reference diagnostics against the
-current scalar P50 model. Outputs `metrics.csv`, `schedule_by_weekday.csv`,
+heating. The space-heating kernel can optionally add the mean outdoor
+temperature over preceding hours (`--trailing-hours 24`,
+`--trailing-bandwidth-c 2.0`) as a thermal-inertia feature; recency weighting
+also supports an exponential half-life (`--recency-mode exp
+--recency-half-life-days 120`). Mean/median MAE and bias remain reference
+diagnostics against the current scalar P50 model. Outputs
+`metrics.csv`, `schedule_by_weekday.csv`,
 `schedule_by_hour.csv` and `summary.json` under
 `data/analysis/heatpump_histogram_research/`. This does not change live
 forecasting.

@@ -76,6 +76,7 @@ class Observation:
     power_w: float
     temperature_c: float
     regime: str
+    trailing_temperature_c: Optional[float] = None
 
 
 def _parse_clock(text: str) -> int:
@@ -167,14 +168,37 @@ def load_observations(
     dhw_windows: Sequence[ScheduleWindow] = (),
     legionella_windows: Sequence[ScheduleWindow] = (),
     sample_minutes: int = 5,
+    trailing_hours: int = 0,
 ) -> list[Observation]:
     """Load 5-minute heat-pump power and join hourly weather temperature."""
+    if trailing_hours < 0:
+        raise ValueError("trailing_hours must be non-negative")
     influx, _ = load_influx(influx_path, slot_minutes=sample_minutes)
     heatpump = influx.get("heatpump") or {}
     if not heatpump:
         raise ValueError(f"No heatpump series found in {influx_path}")
     weather, _ = load_weather(weather_path, zone)
     temperatures = weather.get("temperature_c") or {}
+    trailing_cache: dict[datetime, Optional[float]] = {}
+
+    def trailing_for(hour_key: datetime) -> Optional[float]:
+        if trailing_hours <= 0:
+            return None
+        if hour_key in trailing_cache:
+            return trailing_cache[hour_key]
+        values = []
+        for offset in range(trailing_hours):
+            value = temperatures.get(
+                hour_key - timedelta(hours=offset)
+            )
+            if value is None:
+                trailing_cache[hour_key] = None
+                return None
+            values.append(float(value))
+        result = sum(values) / len(values)
+        trailing_cache[hour_key] = result
+        return result
+
     observations: list[Observation] = []
     for utc, raw_power in sorted(heatpump.items()):
         try:
@@ -201,6 +225,7 @@ def load_observations(
                 regime=classify_window(
                     local, dhw_windows, legionella_windows
                 ),
+                trailing_temperature_c=trailing_for(hour_key),
             )
         )
     return observations
@@ -225,18 +250,25 @@ def weighted_histogram(
     weekday_mode: str = "uniform",
     weekday_other_weight: float = 0.25,
     recency_mode: str = "linear",
+    recency_half_life_days: float = 180.0,
+    target_trailing_temp: Optional[float] = None,
+    trailing_bandwidth_c: Optional[float] = None,
 ) -> Optional[dict]:
     """Build a recency-weighted historical power distribution.
 
     For ``space`` observations the weight also includes a Gaussian
     temperature-similarity kernel around *target_temp* when *bandwidth_c* is
-    given; ``bandwidth_c=None`` builds an unconditioned slot baseline.  For
-    scheduled DHW classes the weekday mode can favour the same weekday.
-    ``recency_mode`` is ``linear`` (newest day weight 1 down to
-    ``1/window_days`` for the oldest) or ``uniform``.
+    given; ``bandwidth_c=None`` builds an unconditioned slot baseline.  When
+    *trailing_bandwidth_c* is given, a second Gaussian kernel compares the
+    trailing mean temperature.  For scheduled DHW classes the weekday mode can
+    favour the same weekday.  ``recency_mode`` is ``linear`` (newest day weight
+    1 down to ``1/window_days`` for the oldest), ``uniform`` or ``exp``
+    (half-life in days).
     """
-    if recency_mode not in ("linear", "uniform"):
+    if recency_mode not in ("linear", "uniform", "exp"):
         raise ValueError(f"Unknown recency_mode {recency_mode!r}")
+    if recency_mode == "exp" and recency_half_life_days <= 0:
+        raise ValueError("recency_half_life_days must be positive")
     weights = [0.0] * bin_count
     weighted_powers: list[tuple[float, float]] = []
     day_weights: dict[date, float] = defaultdict(float)
@@ -248,6 +280,8 @@ def weighted_histogram(
             continue
         if recency_mode == "uniform":
             recency = 1.0
+        elif recency_mode == "exp":
+            recency = 0.5 ** (age / recency_half_life_days)
         else:
             recency = (window_days - age + 1) / float(window_days)
         weight = recency
@@ -256,7 +290,18 @@ def weighted_histogram(
                 continue
             delta = (sample.temperature_c - target_temp) / bandwidth_c
             weight *= math.exp(-0.5 * delta * delta)
-        elif weekday_mode == "weekly":
+        if regime == "space" and trailing_bandwidth_c is not None:
+            if (
+                trailing_bandwidth_c <= 0
+                or target_trailing_temp is None
+                or sample.trailing_temperature_c is None
+            ):
+                continue
+            delta = (
+                sample.trailing_temperature_c - target_trailing_temp
+            ) / trailing_bandwidth_c
+            weight *= math.exp(-0.5 * delta * delta)
+        if regime != "space" and weekday_mode == "weekly":
             if sample.weekday != target_day.weekday():
                 weight *= weekday_other_weight
         if weight <= 0:
@@ -308,6 +353,9 @@ def mixed_weighted_histogram(
     weekday_mode: str = "uniform",
     weekday_other_weight: float = 0.25,
     recency_mode: str = "linear",
+    recency_half_life_days: float = 180.0,
+    target_trailing_temp: Optional[float] = None,
+    trailing_bandwidth_c: Optional[float] = None,
 ) -> Optional[dict]:
     """Mix regime-conditional histograms for a partly scheduled slot.
 
@@ -343,6 +391,9 @@ def mixed_weighted_histogram(
             weekday_mode=weekday_mode,
             weekday_other_weight=weekday_other_weight,
             recency_mode=recency_mode,
+            recency_half_life_days=recency_half_life_days,
+            target_trailing_temp=target_trailing_temp,
+            trailing_bandwidth_c=trailing_bandwidth_c,
         )
         if candidate is None:
             return None
@@ -464,6 +515,35 @@ def pinball_loss_kw(
         else:
             total += (quantile - 1.0) * difference
     return total / len(samples_w)
+
+
+def histogram_interval_bounds_w(
+    probabilities: Sequence[float],
+    low_quantile: float,
+    high_quantile: float,
+    bin_width_w: float,
+) -> tuple[float, float]:
+    """Outer bin edges enclosing the requested central predictive interval."""
+    if not probabilities:
+        return 0.0, 0.0
+    low_index = len(probabilities) - 1
+    high_index = len(probabilities) - 1
+    cumulative = 0.0
+    found_low = False
+    found_high = False
+    for index, probability in enumerate(probabilities):
+        cumulative += float(probability)
+        if not found_low and cumulative >= low_quantile:
+            low_index = index
+            found_low = True
+        if not found_high and cumulative >= high_quantile:
+            high_index = index
+            found_high = True
+            break
+    return (
+        low_index * bin_width_w,
+        (high_index + 1) * bin_width_w,
+    )
 
 
 def histogram_active_probability(
@@ -602,14 +682,12 @@ class _Accumulator:
             )
             if loss is not None:
                 self.pinball_sums[quantile] += loss
-        low_kw = histogram_quantile_kw(
-            probabilities, INTERVAL_QUANTILES[0], bin_width_w
+        low_w, high_w = histogram_interval_bounds_w(
+            probabilities,
+            INTERVAL_QUANTILES[0],
+            INTERVAL_QUANTILES[1],
+            bin_width_w,
         )
-        high_kw = histogram_quantile_kw(
-            probabilities, INTERVAL_QUANTILES[1], bin_width_w
-        )
-        low_w = low_kw * 1000.0
-        high_w = high_kw * 1000.0
         self.coverage_sum += sum(
             1.0
             for value in actual_power_w
@@ -759,6 +837,8 @@ def _evaluate_mode(
     bin_width_w: float,
     weekday_other_weight: float,
     recency_mode: str,
+    recency_half_life_days: float,
+    trailing_bandwidth_c: Optional[float],
     temperature_bin_c: float,
     min_samples: int,
     current_history_days: int,
@@ -815,6 +895,7 @@ def _evaluate_mode(
                         bin_count=bin_count,
                         bandwidth_c=None,
                         recency_mode=recency_mode,
+                        recency_half_life_days=recency_half_life_days,
                     )
                     if baseline_candidate is None:
                         continue
@@ -838,6 +919,16 @@ def _evaluate_mode(
                         target_temp = sum(
                             item.temperature_c for item in items
                         ) / len(items)
+                        trailing_values = [
+                            item.trailing_temperature_c
+                            for item in items
+                            if item.trailing_temperature_c is not None
+                        ]
+                        target_trailing = (
+                            sum(trailing_values) / len(trailing_values)
+                            if trailing_values
+                            else None
+                        )
                         candidate = weighted_histogram(
                             by_regime_samples[slot],
                             target_day=day,
@@ -848,6 +939,9 @@ def _evaluate_mode(
                             bin_count=bin_count,
                             bandwidth_c=bandwidth,
                             recency_mode=recency_mode,
+                            recency_half_life_days=recency_half_life_days,
+                            target_trailing_temp=target_trailing,
+                            trailing_bandwidth_c=trailing_bandwidth_c,
                         )
                         if candidate is None:
                             continue
@@ -872,6 +966,12 @@ def _evaluate_mode(
                         "weekday_mode": "uniform",
                         "weekday_other_weight": None,
                         "recency_mode": recency_mode,
+                        "recency_half_life_days": (
+                            recency_half_life_days
+                            if recency_mode == "exp"
+                            else None
+                        ),
+                        "trailing_bandwidth_c": trailing_bandwidth_c,
                         "test_start": test_start.isoformat(),
                         "test_end": test_end.isoformat(),
                         **acc.row(),
@@ -895,6 +995,16 @@ def _evaluate_mode(
                             target_temp = sum(
                                 item.temperature_c for item in items
                             ) / len(items)
+                            trailing_values = [
+                                item.trailing_temperature_c
+                                for item in items
+                                if item.trailing_temperature_c is not None
+                            ]
+                            target_trailing = (
+                                sum(trailing_values) / len(trailing_values)
+                                if trailing_values
+                                else None
+                            )
                             candidate = mixed_weighted_histogram(
                                 by_regime_samples[slot],
                                 target_day=day,
@@ -907,6 +1017,9 @@ def _evaluate_mode(
                                 weekday_mode=weekday_mode,
                                 weekday_other_weight=weekday_other_weight,
                                 recency_mode=recency_mode,
+                                recency_half_life_days=recency_half_life_days,
+                                target_trailing_temp=target_trailing,
+                                trailing_bandwidth_c=trailing_bandwidth_c,
                             )
                             if candidate is None:
                                 continue
@@ -935,6 +1048,12 @@ def _evaluate_mode(
                                 else None
                             ),
                             "recency_mode": recency_mode,
+                            "recency_half_life_days": (
+                                recency_half_life_days
+                                if recency_mode == "exp"
+                                else None
+                            ),
+                            "trailing_bandwidth_c": trailing_bandwidth_c,
                             "test_start": test_start.isoformat(),
                             "test_end": test_end.isoformat(),
                             **acc.row(),
@@ -1055,12 +1174,33 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--recency-mode",
-        choices=("linear", "uniform"),
+        choices=("linear", "uniform", "exp"),
         default="linear",
         help=(
             "Within-window recency weighting: linear (newest weight 1 down "
-            "to 1/window) or uniform (default: linear)"
+            "to 1/window), uniform, or exp (half-life; default: linear)"
         ),
+    )
+    parser.add_argument(
+        "--recency-half-life-days",
+        type=float,
+        default=180.0,
+        help="Half-life for --recency-mode exp (default: 180 days)",
+    )
+    parser.add_argument(
+        "--trailing-hours",
+        type=int,
+        default=0,
+        help=(
+            "Add a kernel feature for the mean outdoor temperature over "
+            "this many preceding hours (0 disables; try 6 or 24)"
+        ),
+    )
+    parser.add_argument(
+        "--trailing-bandwidth-c",
+        type=float,
+        default=2.0,
+        help="Kernel bandwidth for the trailing-temperature feature",
     )
     parser.add_argument(
         "--temperature-bin-c",
@@ -1103,6 +1243,12 @@ def run(args: argparse.Namespace) -> dict:
         raise ValueError("bandwidths must be positive")
     if args.bin_width_w <= 0:
         raise ValueError("bin-width-w must be positive")
+    if args.recency_half_life_days <= 0:
+        raise ValueError("recency-half-life-days must be positive")
+    if args.trailing_hours < 0:
+        raise ValueError("trailing-hours must be non-negative")
+    if args.trailing_bandwidth_c <= 0:
+        raise ValueError("trailing-bandwidth-c must be positive")
     if not (0.0 <= args.weekday_other_weight <= 1.0):
         raise ValueError("weekday-other-weight must be between 0 and 1")
 
@@ -1120,6 +1266,7 @@ def run(args: argparse.Namespace) -> dict:
             dhw_windows=dhw_windows,
             legionella_windows=legionella_windows,
             sample_minutes=args.sample_minutes,
+            trailing_hours=args.trailing_hours,
         )
         if not observations:
             raise ValueError(
@@ -1143,6 +1290,12 @@ def run(args: argparse.Namespace) -> dict:
             bin_width_w=args.bin_width_w,
             weekday_other_weight=args.weekday_other_weight,
             recency_mode=args.recency_mode,
+            recency_half_life_days=args.recency_half_life_days,
+            trailing_bandwidth_c=(
+                args.trailing_bandwidth_c
+                if args.trailing_hours > 0
+                else None
+            ),
             temperature_bin_c=args.temperature_bin_c,
             min_samples=args.current_min_samples,
             current_history_days=args.current_history_days,
@@ -1178,6 +1331,17 @@ def run(args: argparse.Namespace) -> dict:
             "active_threshold_w": ACTIVE_THRESHOLD_W,
             "weekday_other_weight": args.weekday_other_weight,
             "recency_mode": args.recency_mode,
+            "recency_half_life_days": (
+                args.recency_half_life_days
+                if args.recency_mode == "exp"
+                else None
+            ),
+            "trailing_hours": args.trailing_hours,
+            "trailing_bandwidth_c": (
+                args.trailing_bandwidth_c
+                if args.trailing_hours > 0
+                else None
+            ),
             "dhw_windows": [window.label for window in dhw_windows],
             "legionella_windows": [
                 window.label for window in legionella_windows
