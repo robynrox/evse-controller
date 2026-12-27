@@ -258,23 +258,21 @@ forecast-diagnostic stack:
 6. Only after the model is stable, apply the DHW schedule change to `23:30`
    using effective-dated schedule config so historical labels remain valid.
 
-## 4. Open design decisions for confirmation
+## 4. Confirmed decisions
 
-1. **Data source priority**: prefer local `load_profile` history long-term
-   with Influx export used as a historical seed when enabled, or the reverse?
-   Recommendation: use Influx when enabled and available, otherwise local
-   profile; once local profile retention has >=365 days it can become the
-   primary site archive.
-2. **Schedule config UI/shape**: config-file effective-dated windows first,
-   or also expose schedule editing in the web config page at the same time?
-3. **Residual treatment**: confirm the preferred validation path for
-   combining heat-pump histograms with `residual_quantiles_kw` so we do not
-   double-count heat-pump uncertainty.
-4. **Calibration default**: enable slot active-probability calibration by
-   default (28-day or 14-day horizon) after more seasonal validation;
-   recommendation is to include the code path but leave it off until the
-   component backtest confirms the small CRPS gain carries into net-grid
-   skill.
-5. **No-schedule sites**: keep scalar fallback until user declares DHW
-   windows, or allow an unconfigured histogram space-only model with a
-   warning?  Recommendation: scalar fallback until windows are configured.
+1. **Data source priority**: accepted.  Use Influx when enabled and available
+   for long-window seeding, with local `load_profile` as the no-InfluxDB path
+   and eventual primary site archive.  Keep the source adapters behind a
+   replaceable interface so later removal of the InfluxDB code is isolated.
+2. **Schedule config**: accepted.  Add a separate **Heat-pump service
+   schedule** heading on the config page with effective-dated windows.
+3. **Residual treatment**: to be resolved by component validation before
+   enabling histogram control; avoid double-counting heat-pump uncertainty.
+4. **Calibration default**: accepted.  Include the code path but leave active
+   calibration off initially until the net-grid component backtest confirms
+   the CRPS gain carries through.
+5. **No-schedule sites**: accepted.  Keep scalar fallback until the user
+   declares DHW windows.
+6. **Diagnostics**: adjust the existing heat-pump diagnostics to reflect the
+   new predictor, including 25 W bins and the actual live histogram, rather
+   than inventing a forecast-conditioned histogram.

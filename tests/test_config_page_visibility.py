@@ -104,6 +104,16 @@ def test_wallbox_simulator_checkbox_and_settings_are_on_the_config_page(
     ).group(0)
 
 
+def test_heatpump_schedule_section_is_on_config_page(app):
+    body = _render(app, "iog_agile")
+
+    assert 'id="heatpump-schedule"' in body
+    assert "Heat-pump service schedule" in body
+    assert 'name="heatpump_schedule[dhw_windows]"' in body
+    assert 'name="heatpump_schedule[legionella_windows]"' in body
+    assert "effective date" in body
+
+
 def test_config_sections_have_checklist_anchors(app):
     body = _render(app, "iog_agile")
 

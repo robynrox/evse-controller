@@ -593,6 +593,21 @@ The fetch tool also accepts `--latitude`, `--longitude`, `--panel-azimuth`
 and `--panel-tilt` when running against a copied dataset without the
 production weather configuration.
 
+#### Heat-pump service schedule
+The optional `heatpump_schedule` config section (shown as its own heading on
+the config page) declares recurring local-time windows used by the
+heat-pump histogram forecast to separate hot-water loads from space heating:
+
+- `dhw_windows`: one `HH:MM-HH:MM` window per line, daily by default
+- `legionella_windows`: optional weekly windows such as `Fri 00:00-00:30`
+
+A line may begin with an effective date (`2026-12-27: 23:30-00:10`) so a
+schedule change does not relabel historical days; later dated entries replace
+earlier ones from that date. Daily windows may cross midnight. Weekly windows
+use their start weekday and may also cross midnight. Legionella takes
+precedence over daily DHW where the windows overlap, and space heating is the
+remaining time.
+
 #### Local weather observations
 Local sensors are optional and are used only for forecast evaluation and model
 fitting, never as a control input. Enable ingest in the config page, then POST

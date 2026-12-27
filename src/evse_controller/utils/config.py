@@ -366,6 +366,48 @@ class Config:
         ),
     )
 
+    @staticmethod
+    def _schedule_lines(value) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            raw_lines = value.splitlines()
+        elif isinstance(value, (list, tuple)):
+            raw_lines = [
+                line
+                for item in value
+                for line in str(item).splitlines()
+            ]
+        else:
+            return []
+        return [line.strip() for line in raw_lines if line.strip()]
+
+    def _heatpump_schedule_lines(self, key: str) -> list[str]:
+        return self._schedule_lines(
+            self.get(f"heatpump_schedule.{key}", [])
+        )
+
+    def _set_heatpump_schedule_lines(self, key: str, value) -> None:
+        self._set_config_value(
+            "heatpump_schedule", key, self._schedule_lines(value)
+        )
+
+    HEATPUMP_DHW_WINDOWS = property(
+        lambda self: self._heatpump_schedule_lines("dhw_windows"),
+        lambda self, value: self._set_heatpump_schedule_lines(
+            "dhw_windows", value
+        ),
+    )
+
+    HEATPUMP_LEGIONELLA_WINDOWS = property(
+        lambda self: self._heatpump_schedule_lines(
+            "legionella_windows"
+        ),
+        lambda self, value: self._set_heatpump_schedule_lines(
+            "legionella_windows", value
+        ),
+    )
+
     def _optional_weather_float(
         self, key: str, minimum: float, maximum: float
     ) -> Optional[float]:
@@ -2232,6 +2274,10 @@ class Config:
                 'fit_hour': self.LIVE_MODEL_FIT_HOUR,
                 'min_days': self.LIVE_MODEL_MIN_DAYS,
                 'history_days': self.LIVE_MODEL_HISTORY_DAYS,
+            },
+            'heatpump_schedule': {
+                'dhw_windows': self.HEATPUMP_DHW_WINDOWS,
+                'legionella_windows': self.HEATPUMP_LEGIONELLA_WINDOWS,
             },
             'local_weather': {
                 'enabled': self.LOCAL_WEATHER_ENABLED,

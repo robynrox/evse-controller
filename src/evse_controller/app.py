@@ -1495,6 +1495,38 @@ def config_page():
                 if key in request.form:
                     setattr(config, attribute, request.form.get(key))
 
+            # Optional heat-pump service schedule (effective-dated windows).
+            if (
+                "heatpump_schedule[dhw_windows]" in request.form
+                or "heatpump_schedule[legionella_windows]" in request.form
+            ):
+                dhw_lines = config._schedule_lines(
+                    request.form.get(
+                        "heatpump_schedule[dhw_windows]", ""
+                    )
+                )
+                legionella_lines = config._schedule_lines(
+                    request.form.get(
+                        "heatpump_schedule[legionella_windows]", ""
+                    )
+                )
+                try:
+                    from evse_controller.forecasting.heatpump_histogram import (
+                        HeatPumpSchedule,
+                    )
+
+                    HeatPumpSchedule.from_text(
+                        dhw_lines, legionella_lines
+                    )
+                except ValueError as exc:
+                    flash(
+                        f"Heat-pump schedule was not changed: {exc}",
+                        "error",
+                    )
+                    return redirect(url_for("config_page"))
+                config.HEATPUMP_DHW_WINDOWS = dhw_lines
+                config.HEATPUMP_LEGIONELLA_WINDOWS = legionella_lines
+
             # Optional local weather observations for evaluation and fitting.
             config.LOCAL_WEATHER_ENABLED = (
                 request.form.get('local_weather[enabled]') == 'on'
