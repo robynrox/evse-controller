@@ -64,6 +64,12 @@ SERIES = (
     ("dhi_wm2", "diffuse_radiation_wm2"),
     ("tilted_irradiance_wm2", "tilted_irradiance_wm2"),
     ("cloud_cover_pct", "cloud_cover_pct"),
+    ("cloud_cover_low_pct", "cloud_cover_low_pct"),
+    ("cloud_cover_mid_pct", "cloud_cover_mid_pct"),
+    ("cloud_cover_high_pct", "cloud_cover_high_pct"),
+    ("terrestrial_radiation_wm2", "terrestrial_radiation_wm2"),
+    ("sunshine_duration_s", "sunshine_duration_s"),
+    ("wind_speed_10m_kmh", "wind_speed_10m_kmh"),
 )
 
 

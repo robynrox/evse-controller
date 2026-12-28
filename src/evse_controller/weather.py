@@ -42,6 +42,12 @@ HOURLY_VARIABLES = (
     "diffuse_radiation",
     "global_tilted_irradiance",
     "cloud_cover",
+    "cloud_cover_low",
+    "cloud_cover_mid",
+    "cloud_cover_high",
+    "terrestrial_radiation",
+    "sunshine_duration",
+    "wind_speed_10m",
 )
 
 
@@ -60,6 +66,12 @@ class WeatherHour:
     diffuse_radiation_wm2: Optional[float]
     tilted_irradiance_wm2: Optional[float]
     cloud_cover_pct: Optional[float]
+    cloud_cover_low_pct: Optional[float] = None
+    cloud_cover_mid_pct: Optional[float] = None
+    cloud_cover_high_pct: Optional[float] = None
+    terrestrial_radiation_wm2: Optional[float] = None
+    sunshine_duration_s: Optional[float] = None
+    wind_speed_10m_kmh: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -139,6 +151,24 @@ def parse_weather_payload(
                     hourly, "global_tilted_irradiance", index
                 ),
                 cloud_cover_pct=_value_at(hourly, "cloud_cover", index),
+                cloud_cover_low_pct=_value_at(
+                    hourly, "cloud_cover_low", index
+                ),
+                cloud_cover_mid_pct=_value_at(
+                    hourly, "cloud_cover_mid", index
+                ),
+                cloud_cover_high_pct=_value_at(
+                    hourly, "cloud_cover_high", index
+                ),
+                terrestrial_radiation_wm2=_value_at(
+                    hourly, "terrestrial_radiation", index
+                ),
+                sunshine_duration_s=_value_at(
+                    hourly, "sunshine_duration", index
+                ),
+                wind_speed_10m_kmh=_value_at(
+                    hourly, "wind_speed_10m", index
+                ),
             )
         )
     return WeatherSnapshot(
@@ -176,6 +206,14 @@ def snapshot_to_payload(snapshot: WeatherSnapshot) -> dict:
                 "diffuse_radiation_wm2": hour.diffuse_radiation_wm2,
                 "tilted_irradiance_wm2": hour.tilted_irradiance_wm2,
                 "cloud_cover_pct": hour.cloud_cover_pct,
+                "cloud_cover_low_pct": hour.cloud_cover_low_pct,
+                "cloud_cover_mid_pct": hour.cloud_cover_mid_pct,
+                "cloud_cover_high_pct": hour.cloud_cover_high_pct,
+                "terrestrial_radiation_wm2": (
+                    hour.terrestrial_radiation_wm2
+                ),
+                "sunshine_duration_s": hour.sunshine_duration_s,
+                "wind_speed_10m_kmh": hour.wind_speed_10m_kmh,
             }
             for hour in snapshot.hours
         ],
@@ -199,6 +237,14 @@ def snapshot_from_payload(payload: dict) -> WeatherSnapshot:
                 diffuse_radiation_wm2=row.get("diffuse_radiation_wm2"),
                 tilted_irradiance_wm2=row.get("tilted_irradiance_wm2"),
                 cloud_cover_pct=row.get("cloud_cover_pct"),
+                cloud_cover_low_pct=row.get("cloud_cover_low_pct"),
+                cloud_cover_mid_pct=row.get("cloud_cover_mid_pct"),
+                cloud_cover_high_pct=row.get("cloud_cover_high_pct"),
+                terrestrial_radiation_wm2=row.get(
+                    "terrestrial_radiation_wm2"
+                ),
+                sunshine_duration_s=row.get("sunshine_duration_s"),
+                wind_speed_10m_kmh=row.get("wind_speed_10m_kmh"),
             )
         )
     return WeatherSnapshot(

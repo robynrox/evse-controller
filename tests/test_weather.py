@@ -66,6 +66,12 @@ def payload():
             "diffuse_radiation": [40.0, 60.0, 0.0],
             "global_tilted_irradiance": [150.0, 210.0, 0.0],
             "cloud_cover": [25.0, 20.0, 80.0],
+            "cloud_cover_low": [10.0, 5.0, 40.0],
+            "cloud_cover_mid": [5.0, 10.0, 20.0],
+            "cloud_cover_high": [20.0, 10.0, 50.0],
+            "terrestrial_radiation": [300.0, 350.0, 0.0],
+            "sunshine_duration": [1800.0, 2400.0, 0.0],
+            "wind_speed_10m": [12.0, 15.0, 8.0],
         },
     }
 
@@ -91,10 +97,20 @@ def test_fetch_parses_and_caches(configured, tmp_path):
     assert snapshot.hours[0].temperature_c == pytest.approx(10.0)
     assert snapshot.hours[1].tilted_irradiance_wm2 == pytest.approx(210.0)
     assert snapshot.hours_for_day(DAY)[0].cloud_cover_pct == pytest.approx(25)
+    assert snapshot.hours[0].cloud_cover_low_pct == pytest.approx(10.0)
+    assert snapshot.hours[0].cloud_cover_mid_pct == pytest.approx(5.0)
+    assert snapshot.hours[0].cloud_cover_high_pct == pytest.approx(20.0)
+    assert snapshot.hours[0].terrestrial_radiation_wm2 == pytest.approx(
+        300.0
+    )
+    assert snapshot.hours[0].sunshine_duration_s == pytest.approx(1800.0)
+    assert snapshot.hours[0].wind_speed_10m_kmh == pytest.approx(12.0)
 
     cached = client.load_cached()
     assert cached is not None
     assert cached.hours[1].shortwave_radiation_wm2 == pytest.approx(180.0)
+    assert cached.hours[1].cloud_cover_high_pct == pytest.approx(10.0)
+    assert cached.hours[1].terrestrial_radiation_wm2 == pytest.approx(350.0)
     assert cached.panel_tilt == pytest.approx(35.0)
     assert cached.panel_azimuth == pytest.approx(180.0)
 
@@ -158,6 +174,8 @@ def test_request_uses_open_meteo_south_zero_azimuth(configured, tmp_path):
     # Compass south (180°) becomes Open-Meteo's 0° south.
     assert params["azimuth"] == pytest.approx(0.0)
     assert "global_tilted_irradiance" in params["hourly"]
+    assert "terrestrial_radiation" in params["hourly"]
+    assert "cloud_cover_high" in params["hourly"]
 
 
 def test_compass_azimuth_is_converted(configured, tmp_path):

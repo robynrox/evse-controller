@@ -38,6 +38,8 @@ def _snapshot():
                 diffuse_radiation_wm2=40.0,
                 tilted_irradiance_wm2=150.0,
                 cloud_cover_pct=25.0,
+                cloud_cover_high_pct=10.0,
+                terrestrial_radiation_wm2=250.0,
             ),
             WeatherHour(
                 time=datetime(2026, 11, 7, 11, 0),
@@ -47,6 +49,8 @@ def _snapshot():
                 diffuse_radiation_wm2=60.0,
                 tilted_irradiance_wm2=210.0,
                 cloud_cover_pct=20.0,
+                cloud_cover_high_pct=5.0,
+                terrestrial_radiation_wm2=280.0,
             ),
         ),
     )
@@ -97,9 +101,15 @@ def test_csv_export_is_tidy_and_sorted(tmp_path):
     count = write_csv(tmp_path, DAY, DAY, str(output))
 
     rows = list(csv.DictReader(output.open()))
-    assert count == 12
+    assert count == 16
     assert rows[0]["timestamp"] == "2026-11-07T10:00:00"
-    assert rows[0]["series"] == "cloud_cover_pct"
+    assert rows[0]["series"] == "cloud_cover_high_pct"
+    cloud_row = next(
+        row for row in rows
+        if row["timestamp"] == "2026-11-07T10:00:00"
+        and row["series"] == "cloud_cover_pct"
+    )
+    assert cloud_row["value"] == "25.0"
     assert {row["series"] for row in rows} == {
         "temperature_c",
         "ghi_wm2",
@@ -107,4 +117,6 @@ def test_csv_export_is_tidy_and_sorted(tmp_path):
         "dhi_wm2",
         "tilted_irradiance_wm2",
         "cloud_cover_pct",
+        "cloud_cover_high_pct",
+        "terrestrial_radiation_wm2",
     }

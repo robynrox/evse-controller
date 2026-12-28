@@ -582,8 +582,10 @@ python -m evse_controller.tools.fetch_weather_history \
 Each day is cached as `data/state/weather_history/YYYY-MM-DD.json`, so
 rerunning a range only fetches the missing days. The output is tidy
 `timestamp,series,value` CSV with `temperature_c`, `ghi_wm2`, `dni_wm2`,
-`dhi_wm2`, `tilted_irradiance_wm2` and `cloud_cover_pct`, matching the shape
-of the InfluxDB range exporter. The archive fetch uses the same configured
+`dhi_wm2`, `tilted_irradiance_wm2`, `cloud_cover_pct`, the cloud-layer
+breakdown (`cloud_cover_low_pct`, `cloud_cover_mid_pct`,
+`cloud_cover_high_pct`), `terrestrial_radiation_wm2`, `sunshine_duration_s`
+and `wind_speed_10m_kmh`, matching the shape of the InfluxDB range exporter. The archive fetch uses the same configured
 latitude, longitude, panel azimuth and tilt as the live weather client.
 
 For a realistic forecast-skill test, fetch the archived forecast runs instead:
