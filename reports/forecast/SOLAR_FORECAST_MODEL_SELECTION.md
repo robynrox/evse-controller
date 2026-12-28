@@ -64,17 +64,34 @@ weather:
 Non-default historical-forecast caches use a model-named subdirectory so
 existing `best_match` caches are not mixed with new model data.
 
-## Direct/diffuse shading follow-up
+## Direct/diffuse shading model
 
-A follow-up experiment decomposed forecast irradiance into direct and diffuse
-tilted components from DNI/DHI/GHI instead of relying only on GTI:
+The follow-up direct/diffuse shading model decomposes forecast tilted
+irradiance into direct and diffuse components from DNI/DHI/GHI and the panel
+geometry, then fits a ridge-regularised sun-position shading factor for each
+component. The legacy scalar model is still fitted and stored alongside the
+component fields for fallback and rollback.
 
-- Computing tilted irradiance from components and using it in the scalar
-  shading model reduced day-1 LOMO MAE from 0.1353 to 0.1334 kW.
-- A ridge-regularised per-sun-position split (separate direct and diffuse
-  shading factors) reduced day-1 LOMO MAE to 0.1309 kW and day-2 to 0.1365 kW.
-- In a stricter expanding-history test (train only on earlier data), the split
-  model reduced combined day-1/day-2 MAE from 0.1732 to 0.1659 kW.
+Production implementation validation (three-model forecast blend, cached
+fixed-lead Previous Runs data):
 
-This is a promising next solar-model improvement, but it changes the model
-schema and training inputs and has not been enabled in production yet.
+- Leave-one-month-out day-1 solar MAE: `0.1353 → 0.1316 kW` (RMSE
+  `0.2902 → 0.2822`).
+- Leave-one-month-out day-2 solar MAE: `0.1408 → 0.1373 kW` (RMSE
+  `0.2991 → 0.2923`).
+- Expanding-history test (train only on earlier data, both leads):
+  combined MAE `0.1732 → 0.1666 kW` (RMSE `0.3431 → 0.3306`).
+
+Implementation:
+
+- Switch: `weather.solar_shading_model: scalar | direct_diffuse` (default
+  `scalar`; enable `direct_diffuse` to fit and use component shading).
+- DNI/GHI/DHI are carried through component records, live forecast weather,
+  forecast-skill replay, diagnostics, solar backtests, the daily model fit and
+  the solar forecast tool.
+- Missing component weather or panel geometry falls back to the legacy scalar
+  prediction slot by slot.
+- Component shading is gated at runtime in the live component loader,
+  forecast-skill page and diagnostics: disabling the switch returns to the
+  stored scalar model immediately; enabling it takes effect after the next
+  daily fit writes the component shading fields.

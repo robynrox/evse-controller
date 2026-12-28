@@ -762,6 +762,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._component_model_path = None
         self._component_model_mtime = None
         self._component_model_histogram_enabled = None
+        self._component_model_solar_shading_model = None
         self._learning_mode = self._resolve_learning_mode()
         self._mode_changed_at: Optional[datetime] = None
         self._hybrid_discharge_mode = (
@@ -2827,6 +2828,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             str(path),
             mtime_ns,
             bool(config.LIVE_MODEL_HISTOGRAM_ENABLED),
+            config.WEATHER_SOLAR_SHADING_MODEL,
         )
 
     def _live_component_model(self):
@@ -2846,22 +2848,30 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         except OSError:
             return None
         histogram_enabled = bool(config.LIVE_MODEL_HISTOGRAM_ENABLED)
+        solar_shading_model = config.WEATHER_SOLAR_SHADING_MODEL
         if (
             self._component_model is not None
             and self._component_model_path == path
             and self._component_model_mtime == mtime_ns
             and self._component_model_histogram_enabled
             == histogram_enabled
+            and self._component_model_solar_shading_model
+            == solar_shading_model
         ):
             return self._component_model
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
             self._component_model = ComponentLoadModel.from_dict(
-                payload, enable_histogram=histogram_enabled
+                payload,
+                enable_histogram=histogram_enabled,
+                solar_shading_model=solar_shading_model,
             )
             self._component_model_path = path
             self._component_model_mtime = mtime_ns
             self._component_model_histogram_enabled = histogram_enabled
+            self._component_model_solar_shading_model = (
+                solar_shading_model
+            )
         except (OSError, ValueError, TypeError, KeyError) as exc:
             warning(
                 "IOCTGO_AGILEOUT: Could not load the component model: "
@@ -2871,6 +2881,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             self._component_model_path = None
             self._component_model_mtime = None
             self._component_model_histogram_enabled = None
+            self._component_model_solar_shading_model = None
         return self._component_model
 
     @staticmethod
@@ -2883,6 +2894,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 getattr(hour, "time", None),
                 getattr(hour, "temperature_c", None),
                 getattr(hour, "tilted_irradiance_wm2", None),
+                getattr(
+                    hour, "direct_normal_irradiance_wm2", None
+                ),
+                getattr(hour, "shortwave_radiation_wm2", None),
+                getattr(hour, "diffuse_radiation_wm2", None),
             )
             for hour in (getattr(snapshot, "hours", ()) or ())
         )

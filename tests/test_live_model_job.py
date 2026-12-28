@@ -31,6 +31,7 @@ def _job(tmp_path, *, min_days=14, source="influx"):
         "panel_azimuth": 180.0,
         "panel_tilt": 35.0,
         "forecast_model": "ecmwf_aifs025_single",
+        "solar_shading_model": "direct_diffuse",
         "timezone": "Europe/London",
         "min_samples": 5,
         "min_gti": 100.0,
@@ -142,6 +143,7 @@ def test_worker_refreshes_the_observed_weather_archive(
     job = json.loads((job_dir / "job.json").read_text())
     assert job["archive_weather_error"] is None
     assert job["summary"]["forecast_model"] == "ecmwf_aifs025_single"
+    assert job["summary"]["solar_shading_model"] == "direct_diffuse"
 
 
 def test_worker_keeps_fitting_when_the_archive_refresh_fails(

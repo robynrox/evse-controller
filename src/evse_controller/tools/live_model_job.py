@@ -229,6 +229,12 @@ def run_job(job_dir: Path) -> int:
         job.get("forecast_model") or "best_match"
     ).strip() or "best_match"
     job["forecast_model"] = forecast_model
+    solar_shading_model = str(
+        job.get("solar_shading_model") or "scalar"
+    ).strip().lower()
+    if solar_shading_model not in ("scalar", "direct_diffuse"):
+        solar_shading_model = "scalar"
+    job["solar_shading_model"] = solar_shading_model
     solar_available = bool(job.get("solar_available", True))
     heatpump_available = bool(job.get("heatpump_available", True))
 
@@ -374,6 +380,9 @@ def run_job(job_dir: Path) -> int:
             ),
             latitude=float(job["latitude"]),
             longitude=float(job["longitude"]),
+            panel_azimuth=float(job["panel_azimuth"]),
+            panel_tilt=float(job["panel_tilt"]),
+            solar_shading_model=solar_shading_model,
             timezone=str(job["timezone"]),
             min_samples=int(job["min_samples"]),
             min_gti=float(job["min_gti"]),
@@ -391,6 +400,10 @@ def run_job(job_dir: Path) -> int:
         summary["model_path"] = str(model_path)
         summary["source"] = source
         summary["forecast_model"] = forecast_model
+        summary["solar_shading_model_requested"] = solar_shading_model
+        summary["solar_shading_model"] = summary.get(
+            "shading_model", solar_shading_model
+        )
         summary["measured_days"] = len(measured_days)
         summary["runtime_seconds"] = round(
             time.perf_counter() - started, 2

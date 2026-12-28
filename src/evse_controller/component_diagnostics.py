@@ -180,6 +180,9 @@ def _load_model() -> tuple[
                 ComponentLoadModel.from_dict(
                     payload,
                     enable_histogram=config.LIVE_MODEL_HISTOGRAM_ENABLED,
+                    solar_shading_model=(
+                        config.WEATHER_SOLAR_SHADING_MODEL
+                    ),
                 ),
                 str(path),
                 None,
@@ -347,12 +350,31 @@ def _model_prediction(
     *,
     quantile: str = "p50",
     trailing_temperature_c: Optional[float] = None,
+    dni_wm2: Optional[float] = None,
+    ghi_wm2: Optional[float] = None,
+    dhi_wm2: Optional[float] = None,
 ) -> Optional[float]:
     if component == "solar":
         if gti_wm2 is None:
             return None
         try:
-            return float(model.solar_model.predict(when, gti_wm2))
+            if (
+                dni_wm2 is None
+                or ghi_wm2 is None
+                or dhi_wm2 is None
+            ):
+                return float(
+                    model.solar_model.predict(when, gti_wm2)
+                )
+            return float(
+                model.solar_model.predict(
+                    when,
+                    gti_wm2,
+                    dni_wm2=dni_wm2,
+                    ghi_wm2=ghi_wm2,
+                    dhi_wm2=dhi_wm2,
+                )
+            )
         except Exception:
             return None
     if temperature_c is None:
@@ -452,6 +474,9 @@ def _forecast_cell(
     who = hour
     temperature = getattr(who, "temperature_c", None)
     gti = getattr(who, "tilted_irradiance_wm2", None)
+    dni = getattr(who, "direct_normal_irradiance_wm2", None)
+    ghi = getattr(who, "shortwave_radiation_wm2", None)
+    dhi = getattr(who, "diffuse_radiation_wm2", None)
     cloud = getattr(who, "cloud_cover_pct", None)
     trailing = None
     if (
@@ -472,6 +497,9 @@ def _forecast_cell(
             temperature,
             gti,
             trailing_temperature_c=trailing,
+            dni_wm2=dni,
+            ghi_wm2=ghi,
+            dhi_wm2=dhi,
         )
         if model is not None
         else None
@@ -486,6 +514,9 @@ def _forecast_cell(
             gti,
             quantile="p90",
             trailing_temperature_c=trailing,
+            dni_wm2=dni,
+            ghi_wm2=ghi,
+            dhi_wm2=dhi,
         )
     return ForecastPoint(
         target_lead_hours=target_lead,
@@ -624,11 +655,17 @@ def build_component_diagnostics(
     )
     temperature_table = weather.get("temperature_c") or {}
     gti_table = weather.get("tilted_irradiance_wm2") or {}
+    dni_table = weather.get("dni_wm2") or {}
+    ghi_table = weather.get("ghi_wm2") or {}
+    dhi_table = weather.get("dhi_wm2") or {}
     cloud_table = weather.get("cloud_cover_pct") or {}
     forecast_temperature = (
         forecast_weather.get("temperature_c") or {}
     )
     forecast_gti = forecast_weather.get("tilted_irradiance_wm2") or {}
+    forecast_dni = forecast_weather.get("dni_wm2") or {}
+    forecast_ghi = forecast_weather.get("ghi_wm2") or {}
+    forecast_dhi = forecast_weather.get("dhi_wm2") or {}
     replay_archive_days: set[date] = set()
     replay_forecast_days: set[date] = set()
     local_weather = _local_weather_by_hour(day, zone)
@@ -686,10 +723,17 @@ def build_component_diagnostics(
                     ) + timedelta(minutes=30 * slot_index)
                     hour_utc = _hour_utc(slot_start)
                     source = "archive"
+                    dni = ghi = dhi = None
                     if component == "solar":
                         gti = gti_table.get(hour_utc)
+                        dni = dni_table.get(hour_utc)
+                        ghi = ghi_table.get(hour_utc)
+                        dhi = dhi_table.get(hour_utc)
                         if gti is None:
                             gti = forecast_gti.get(hour_utc)
+                            dni = forecast_dni.get(hour_utc)
+                            ghi = forecast_ghi.get(hour_utc)
+                            dhi = forecast_dhi.get(hour_utc)
                             source = "forecast"
                         temperature = temperature_table.get(hour_utc)
                     else:
@@ -738,6 +782,9 @@ def build_component_diagnostics(
                             slot_start,
                             temperature,
                             gti,
+                            dni_wm2=dni,
+                            ghi_wm2=ghi,
+                            dhi_wm2=dhi,
                         )
                         if predicted is None:
                             continue

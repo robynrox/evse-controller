@@ -78,6 +78,9 @@ def build_samples(
         for hour, value in influx.get("solar", {}).items()
     }
     gti = weather.get("tilted_irradiance_wm2", {})
+    dni = weather.get("dni_wm2", {})
+    ghi = weather.get("ghi_wm2", {})
+    dhi = weather.get("dhi_wm2", {})
     samples = []
     for hour in sorted(set(solar) & set(gti)):
         if start is not None and hour.date() < start:
@@ -89,6 +92,9 @@ def build_samples(
                 when=hour,
                 gti_wm2=gti[hour],
                 actual_kw=solar[hour],
+                dni_wm2=dni.get(hour),
+                ghi_wm2=ghi.get(hour),
+                dhi_wm2=dhi.get(hour),
             )
         )
     return samples
@@ -106,6 +112,9 @@ def fit_and_evaluate(
     min_gti: float,
     pr_min_gti: float,
     output_dir: str | Path,
+    shading_model: str = "scalar",
+    panel_azimuth: Optional[float] = None,
+    panel_tilt: Optional[float] = None,
     quiet: bool = False,
 ) -> dict:
     if not samples:
@@ -132,13 +141,29 @@ def fit_and_evaluate(
         min_samples=min_samples,
         min_gti=min_gti,
         pr_min_gti=pr_min_gti,
+        shading_model=shading_model,
+        panel_azimuth=panel_azimuth,
+        panel_tilt=panel_tilt,
     )
 
     pairs = []
     baseline_pairs = []
     rows = []
     for sample in test:
-        predicted = model.predict(sample.when, sample.gti_wm2)
+        if (
+            sample.dni_wm2 is None
+            or sample.ghi_wm2 is None
+            or sample.dhi_wm2 is None
+        ):
+            predicted = model.predict(sample.when, sample.gti_wm2)
+        else:
+            predicted = model.predict(
+                sample.when,
+                sample.gti_wm2,
+                dni_wm2=sample.dni_wm2,
+                ghi_wm2=sample.ghi_wm2,
+                dhi_wm2=sample.dhi_wm2,
+            )
         dc = (
             kwp
             * sample.gti_wm2
@@ -202,6 +227,12 @@ def fit_and_evaluate(
         "test_start": test_start.isoformat(),
         "test_end": last.isoformat(),
         "shading_bins": len(model.shading),
+        "shading_model": model.shading_model,
+        "component_performance_ratio": (
+            model.component_performance_ratio
+        ),
+        "direct_shading_bins": len(model.direct_shading),
+        "diffuse_shading_bins": len(model.diffuse_shading),
         "model": _metrics(pairs),
         "no_shading_baseline": _metrics(baseline_pairs),
         "actual_mean_kw": round(
@@ -246,6 +277,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--longitude",
         type=float,
         default=config.WEATHER_LONGITUDE,
+    )
+    parser.add_argument(
+        "--panel-azimuth",
+        type=float,
+        default=config.WEATHER_PANEL_AZIMUTH,
+        help="Panel compass azimuth for direct/diffuse transposition",
+    )
+    parser.add_argument(
+        "--panel-tilt",
+        type=float,
+        default=config.WEATHER_PANEL_TILT,
+        help="Panel tilt for direct/diffuse transposition",
+    )
+    parser.add_argument(
+        "--shading-model",
+        choices=("scalar", "direct_diffuse"),
+        default=config.WEATHER_SOLAR_SHADING_MODEL,
     )
     parser.add_argument(
         "--timezone",
@@ -318,6 +366,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             min_gti=args.min_gti,
             pr_min_gti=args.pr_min_gti,
             output_dir=args.output_dir,
+            shading_model=args.shading_model,
+            panel_azimuth=args.panel_azimuth,
+            panel_tilt=args.panel_tilt,
             quiet=args.quiet,
         )
     except (OSError, ValueError) as error:

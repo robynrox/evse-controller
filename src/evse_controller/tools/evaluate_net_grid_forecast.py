@@ -72,6 +72,28 @@ class Record:
     solar_kw: float
     heat_kw: float
     baseload_kw: float
+    dni_wm2: Optional[float] = None
+    ghi_wm2: Optional[float] = None
+    dhi_wm2: Optional[float] = None
+
+
+def _solar_predict(
+    model: SolarModel,
+    when: datetime,
+    gti_wm2: float,
+    dni_wm2: Optional[float],
+    ghi_wm2: Optional[float],
+    dhi_wm2: Optional[float],
+) -> float:
+    if dni_wm2 is None or ghi_wm2 is None or dhi_wm2 is None:
+        return model.predict(when, gti_wm2)
+    return model.predict(
+        when,
+        gti_wm2,
+        dni_wm2=dni_wm2,
+        ghi_wm2=ghi_wm2,
+        dhi_wm2=dhi_wm2,
+    )
 
 
 @dataclass(frozen=True)
@@ -140,6 +162,9 @@ def build_records(
     heatpump = influx.get("heatpump", {})
     temperature = weather.get("temperature_c", {})
     gti = weather.get("tilted_irradiance_wm2", {})
+    dni = weather.get("dni_wm2", {})
+    ghi = weather.get("ghi_wm2", {})
+    dhi = weather.get("dhi_wm2", {})
     records = []
     for when in sorted(set(grid) & set(evse) & set(solar) & set(heatpump)):
         hour = when.replace(minute=0, second=0, microsecond=0)
@@ -163,6 +188,9 @@ def build_records(
                 solar_kw=solar_kw,
                 heat_kw=heat_kw,
                 baseload_kw=house_kw - heat_kw + solar_kw,
+                dni_wm2=dni.get(hour),
+                ghi_wm2=ghi.get(hour),
+                dhi_wm2=dhi.get(hour),
             )
         )
     return records
@@ -236,6 +264,9 @@ def build_records_from_daily_reports(
     weather, _ = load_weather(weather_path, local_zone)
     temperature = weather.get("temperature_c", {})
     gti = weather.get("tilted_irradiance_wm2", {})
+    dni = weather.get("dni_wm2", {})
+    ghi = weather.get("ghi_wm2", {})
+    dhi = weather.get("dhi_wm2", {})
     directory = Path(daily_report_dir).expanduser()
     records: list[Record] = []
     for path in sorted(directory.glob("*.json")):
@@ -314,6 +345,9 @@ def build_records_from_daily_reports(
                     solar_kw=solar_kw,
                     heat_kw=heat_kw,
                     baseload_kw=house_kw - heat_kw + solar_kw,
+                    dni_wm2=dni.get(hour),
+                    ghi_wm2=ghi.get(hour),
+                    dhi_wm2=dhi.get(hour),
                 )
             )
     return records
@@ -333,6 +367,9 @@ def fit_components(
     temperature_bin_c: float,
     solar_available: bool = True,
     heatpump_available: bool = True,
+    panel_azimuth: Optional[float] = None,
+    panel_tilt: Optional[float] = None,
+    solar_shading_model: str = "scalar",
 ) -> FittedComponents:
     """Fit the solar, heat-pump and baseload components on *records*."""
     if not records:
@@ -344,6 +381,9 @@ def fit_components(
                     when=record.when,
                     gti_wm2=record.gti_wm2,
                     actual_kw=record.solar_kw,
+                    dni_wm2=record.dni_wm2,
+                    ghi_wm2=record.ghi_wm2,
+                    dhi_wm2=record.dhi_wm2,
                 )
                 for record in records
             ],
@@ -354,6 +394,9 @@ def fit_components(
             min_samples=min_samples,
             min_gti=min_gti,
             pr_min_gti=pr_min_gti,
+            shading_model=solar_shading_model,
+            panel_azimuth=panel_azimuth,
+            panel_tilt=panel_tilt,
         )
     else:
         # A zero-PR model predicts no solar without needing daylight samples.
@@ -363,6 +406,8 @@ def fit_components(
             longitude=longitude,
             performance_ratio=0.0,
             inverter_limit_kw=inverter_limit_kw,
+            panel_azimuth=panel_azimuth,
+            panel_tilt=panel_tilt,
         )
     if heatpump_available:
         heat_model = fit_heatpump_model(
@@ -392,7 +437,14 @@ def fit_components(
     residuals = []
     non_heat_residuals = []
     for record in records:
-        solar_pred = solar_model.predict(record.when, record.gti_wm2)
+        solar_pred = _solar_predict(
+            solar_model,
+            record.when,
+            record.gti_wm2,
+            record.dni_wm2,
+            record.ghi_wm2,
+            record.dhi_wm2,
+        )
         heat_pred = (
             heat_model.predict(
                 record.when, record.temperature_c, quantile="p50"
@@ -484,6 +536,9 @@ def fit_and_evaluate(
     output_dir: str | Path,
     solar_available: bool = True,
     heatpump_available: bool = True,
+    panel_azimuth: Optional[float] = None,
+    panel_tilt: Optional[float] = None,
+    solar_shading_model: str = "scalar",
     quiet: bool = False,
 ) -> dict:
     if not records:
@@ -511,6 +566,9 @@ def fit_and_evaluate(
         temperature_bin_c=temperature_bin_c,
         solar_available=solar_available,
         heatpump_available=heatpump_available,
+        panel_azimuth=panel_azimuth,
+        panel_tilt=panel_tilt,
+        solar_shading_model=solar_shading_model,
     )
     solar_model = fitted.solar_model
     heat_model = fitted.heat_model
@@ -526,7 +584,14 @@ def fit_and_evaluate(
     heat_pairs = []
     rows = []
     for record in test:
-        solar_pred = solar_model.predict(record.when, record.gti_wm2)
+        solar_pred = _solar_predict(
+            solar_model,
+            record.when,
+            record.gti_wm2,
+            record.dni_wm2,
+            record.ghi_wm2,
+            record.dhi_wm2,
+        )
         heat_pred = (
             heat_model.predict(
                 record.when, record.temperature_c, quantile="p50"
@@ -610,6 +675,12 @@ def fit_and_evaluate(
         "heatpump_component": _metrics(heat_pairs),
         "performance_ratio": solar_model.performance_ratio,
         "shading_bins": len(solar_model.shading),
+        "shading_model": solar_model.shading_model,
+        "component_performance_ratio": (
+            solar_model.component_performance_ratio
+        ),
+        "direct_shading_bins": len(solar_model.direct_shading),
+        "diffuse_shading_bins": len(solar_model.diffuse_shading),
         "residual_quantiles_kw": residual_quantiles,
         "heatpump_temperature_bins": len(heat_model.bins),
         "heatpump_slot_profiles": len(heat_model.slot_profiles),
@@ -642,6 +713,9 @@ def fit_all(
     solar_available: bool = True,
     heatpump_available: bool = True,
     heatpump_histogram_model: Optional[dict] = None,
+    panel_azimuth: Optional[float] = None,
+    panel_tilt: Optional[float] = None,
+    solar_shading_model: str = "scalar",
     quiet: bool = False,
 ) -> dict:
     """Fit the component model on every record and write a live model."""
@@ -671,6 +745,9 @@ def fit_all(
         temperature_bin_c=temperature_bin_c,
         solar_available=solar_available,
         heatpump_available=heatpump_available,
+        panel_azimuth=panel_azimuth,
+        panel_tilt=panel_tilt,
+        solar_shading_model=solar_shading_model,
     )
     model = component_model_dict(
         fitted,
@@ -697,6 +774,16 @@ def fit_all(
         "model_path": str(path),
         "performance_ratio": fitted.solar_model.performance_ratio,
         "shading_bins": len(fitted.solar_model.shading),
+        "shading_model": fitted.solar_model.shading_model,
+        "component_performance_ratio": (
+            fitted.solar_model.component_performance_ratio
+        ),
+        "direct_shading_bins": len(
+            fitted.solar_model.direct_shading
+        ),
+        "diffuse_shading_bins": len(
+            fitted.solar_model.diffuse_shading
+        ),
         "residual_quantiles_kw": fitted.residual_quantiles,
         "heatpump_temperature_bins": len(fitted.heat_model.bins),
         "heatpump_slot_profiles": len(fitted.heat_model.slot_profiles),
@@ -726,6 +813,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--inverter-limit-kw", type=float, default=None)
     parser.add_argument("--latitude", type=float, default=config.WEATHER_LATITUDE)
     parser.add_argument("--longitude", type=float, default=config.WEATHER_LONGITUDE)
+    parser.add_argument(
+        "--panel-azimuth",
+        type=float,
+        default=config.WEATHER_PANEL_AZIMUTH,
+    )
+    parser.add_argument(
+        "--panel-tilt",
+        type=float,
+        default=config.WEATHER_PANEL_TILT,
+    )
+    parser.add_argument(
+        "--solar-shading-model",
+        choices=("scalar", "direct_diffuse"),
+        default=config.WEATHER_SOLAR_SHADING_MODEL,
+    )
     parser.add_argument("--timezone", default="Europe/London")
     parser.add_argument("--test-days", type=int, default=60)
     parser.add_argument(
@@ -810,6 +912,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 min_days=args.min_days,
                 solar_available=not args.no_solar,
                 heatpump_available=not args.no_heatpump,
+                panel_azimuth=args.panel_azimuth,
+                panel_tilt=args.panel_tilt,
+                solar_shading_model=args.solar_shading_model,
                 quiet=args.quiet,
             )
         else:
@@ -828,6 +933,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 output_dir=args.output_dir,
                 solar_available=not args.no_solar,
                 heatpump_available=not args.no_heatpump,
+                panel_azimuth=args.panel_azimuth,
+                panel_tilt=args.panel_tilt,
+                solar_shading_model=args.solar_shading_model,
                 quiet=args.quiet,
             )
     except (OSError, ValueError) as error:

@@ -246,11 +246,24 @@ def _component_value(
     gti_wm2: Optional[float],
     *,
     quantile: str = "p50",
+    dni_wm2: Optional[float] = None,
+    ghi_wm2: Optional[float] = None,
+    dhi_wm2: Optional[float] = None,
 ) -> Optional[float]:
     if component == "solar":
         if gti_wm2 is None:
             return None
-        return float(model.solar_model.predict(when, gti_wm2))
+        if dni_wm2 is None or ghi_wm2 is None or dhi_wm2 is None:
+            return float(model.solar_model.predict(when, gti_wm2))
+        return float(
+            model.solar_model.predict(
+                when,
+                gti_wm2,
+                dni_wm2=dni_wm2,
+                ghi_wm2=ghi_wm2,
+                dhi_wm2=dhi_wm2,
+            )
+        )
     if temperature_c is None:
         return None
     return float(
@@ -303,7 +316,10 @@ def build_day_skill(
     """Build the forecast-skill comparison for one local day."""
     path = Path(model_path or config.NET_GRID_MODEL_FILE)
     payload = json.loads(path.read_text(encoding="utf-8"))
-    model = ComponentLoadModel.from_dict(payload)
+    model = ComponentLoadModel.from_dict(
+        payload,
+        solar_shading_model=config.WEATHER_SOLAR_SHADING_MODEL,
+    )
     zone = ZoneInfo(model.timezone)
 
     forecast_weather = _weather_by_hour(
@@ -333,6 +349,15 @@ def build_day_skill(
         forecast_gti = (
             forecast_weather.get("tilted_irradiance_wm2") or {}
         ).get(hour)
+        forecast_dni = (
+            forecast_weather.get("dni_wm2") or {}
+        ).get(hour)
+        forecast_ghi = (
+            forecast_weather.get("ghi_wm2") or {}
+        ).get(hour)
+        forecast_dhi = (
+            forecast_weather.get("dhi_wm2") or {}
+        ).get(hour)
         local_temp, local_gti = local_weather.get(
             slot, (None, None)
         )
@@ -342,8 +367,18 @@ def build_day_skill(
         archive_gti = (
             archive_weather.get("tilted_irradiance_wm2") or {}
         ).get(hour)
+        archive_dni = (archive_weather.get("dni_wm2") or {}).get(hour)
+        archive_ghi = (archive_weather.get("ghi_wm2") or {}).get(hour)
+        archive_dhi = (archive_weather.get("dhi_wm2") or {}).get(hour)
         actual_temp = local_temp if local_temp is not None else archive_temp
-        actual_gti = local_gti if local_gti is not None else archive_gti
+        if local_gti is not None:
+            actual_gti = local_gti
+            actual_dni = actual_ghi = actual_dhi = None
+        else:
+            actual_gti = archive_gti
+            actual_dni = archive_dni
+            actual_ghi = archive_ghi
+            actual_dhi = archive_dhi
         if local_temp is not None or local_gti is not None:
             local_slots += 1
         source = (
@@ -366,10 +401,24 @@ def build_day_skill(
         )
 
         solar_forecast = _component_value(
-            model, "solar", start, forecast_temp, forecast_gti
+            model,
+            "solar",
+            start,
+            forecast_temp,
+            forecast_gti,
+            dni_wm2=forecast_dni,
+            ghi_wm2=forecast_ghi,
+            dhi_wm2=forecast_dhi,
         )
         solar_actual_weather = _component_value(
-            model, "solar", start, actual_temp, actual_gti
+            model,
+            "solar",
+            start,
+            actual_temp,
+            actual_gti,
+            dni_wm2=actual_dni,
+            ghi_wm2=actual_ghi,
+            dhi_wm2=actual_dhi,
         )
         heat_forecast = _component_value(
             model, "heatpump", start, forecast_temp, forecast_gti

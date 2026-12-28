@@ -194,6 +194,9 @@ class LiveModelFitScheduler:
             "panel_azimuth": config.WEATHER_PANEL_AZIMUTH,
             "panel_tilt": config.WEATHER_PANEL_TILT,
             "forecast_model": config.WEATHER_FORECAST_MODEL,
+            "solar_shading_model": (
+                config.WEATHER_SOLAR_SHADING_MODEL
+            ),
             "timezone": "Europe/London",
             "min_samples": 5,
             "min_gti": 100.0,

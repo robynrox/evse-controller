@@ -222,3 +222,51 @@ def test_daily_reports_require_solar_and_heat_series(tmp_path):
             solar_available=True,
             heatpump_available=True,
         )
+
+
+def test_fit_all_direct_diffuse_solar_shading(tmp_path):
+    base = datetime(2026, 6, 21, 12, 0, tzinfo=timezone.utc)
+    records = [
+        Record(
+            when=base + timedelta(days=index),
+            slot=24,
+            temperature_c=15.0 + index,
+            gti_wm2=500.0,
+            house_kw=0.5,
+            solar_kw=1.0,
+            heat_kw=0.1,
+            baseload_kw=1.4,
+            dni_wm2=700.0,
+            ghi_wm2=550.0,
+            dhi_wm2=120.0,
+        )
+        for index in range(8)
+    ]
+
+    summary = fit_all(
+        records,
+        kwp=4.7,
+        inverter_limit_kw=3.6,
+        latitude=51.5,
+        longitude=-3.2,
+        timezone="Europe/London",
+        min_samples=1,
+        min_gti=100.0,
+        pr_min_gti=700.0,
+        temperature_bin_c=2.0,
+        output_dir=tmp_path,
+        model_name="live_model.json",
+        panel_azimuth=180.0,
+        panel_tilt=35.0,
+        solar_shading_model="direct_diffuse",
+        quiet=True,
+    )
+
+    payload = json.loads((tmp_path / "live_model.json").read_text())
+    solar = payload["solar_model"]
+    assert summary["shading_model"] == "direct_diffuse"
+    assert solar["shading_model"] == "direct_diffuse"
+    assert solar["component_performance_ratio"] is not None
+    assert solar["direct_shading"]
+    assert solar["diffuse_shading"]
+    assert solar["shading"]

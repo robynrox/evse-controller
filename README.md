@@ -302,6 +302,7 @@ Python 3.12 and Poetry are only needed for the development/source path.
       array_kwp: 4.7                    # DC array size for the component forecast
       inverter_limit_kw: 3.6            # AC clipping cap; blank if not clipped
       forecast_model: best_match        # Open-Meteo model id, or comma-separated ids to average
+      solar_shading_model: scalar       # scalar or direct_diffuse
     live_model:                         # Optional daily live-model fit
       auto_enabled: true
       fit_hour: 3                       # earliest local hour
@@ -524,6 +525,7 @@ The optional `weather` section is used for reports, the live component forecast 
 - `array_kwp`: DC array size in kWp, used by the component solar forecast
 - `inverter_limit_kw`: Optional AC clipping cap in kW; leave blank if the array is never clipped
 - `forecast_model`: Optional Open-Meteo model id used for live and historical forecast weather (default `best_match`). A comma-separated list averages the named models' hourly values, for example `ecmwf_aifs025_single,ecmwf_ifs025,icon_seamless`. All models in a list must support the requested hourly variables. Non-default historical-forecast caches are kept in a model-named subdirectory.
+- `solar_shading_model`: Optional solar shading model, `scalar` (default) or `direct_diffuse`. `direct_diffuse` decomposes tilted irradiance from DNI/GHI/DHI and panel geometry and learns separate direct and diffuse sun-position shading factors. It falls back to the scalar model wherever component weather or panel geometry is unavailable. The fitted model keeps the legacy scalar fields, so disabling `direct_diffuse` takes effect immediately; enabling it takes effect after the next daily fit produces the component fields.
 
 #### Live model section
 The optional `live_model` section controls the daily automatic fit:

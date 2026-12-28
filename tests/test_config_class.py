@@ -1312,6 +1312,15 @@ class TestWeatherConfig:
         config.WEATHER_FORECAST_MODEL = "  "
         assert config.WEATHER_FORECAST_MODEL == "best_match"
 
+    def test_solar_shading_model_defaults_and_normalises(self):
+        config = self._config()
+
+        assert config.WEATHER_SOLAR_SHADING_MODEL == "scalar"
+        config.WEATHER_SOLAR_SHADING_MODEL = " DIRECT_DIFFUSE "
+        assert config.WEATHER_SOLAR_SHADING_MODEL == "direct_diffuse"
+        config.WEATHER_SOLAR_SHADING_MODEL = "unknown"
+        assert config.WEATHER_SOLAR_SHADING_MODEL == "scalar"
+
 
 class TestPriceTiers:
     """The preset carries windows; the six prices are normally the only edit."""

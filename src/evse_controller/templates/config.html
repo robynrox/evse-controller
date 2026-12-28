@@ -1724,6 +1724,24 @@
                 or <code>ecmwf_aifs025_single,ecmwf_ifs025,icon_seamless</code>).
             </small>
         </div>
+        <div class="form-group">
+            <label for="weather_solar_shading_model">Solar shading model:</label>
+            <select id="weather_solar_shading_model" name="weather[solar_shading_model]">
+                {% set shading_model = weather.get('solar_shading_model', 'scalar') %}
+                <option value="scalar" {% if shading_model != 'direct_diffuse' %}selected{% endif %}>
+                    Scalar (GTI with total shading mask)
+                </option>
+                <option value="direct_diffuse" {% if shading_model == 'direct_diffuse' %}selected{% endif %}>
+                    Direct/diffuse component shading
+                </option>
+            </select>
+            <small>
+                Direct/diffuse fits separate sun-position shading factors for
+                direct and diffuse tilted irradiance using forecast DNI, GHI
+                and DHI. It falls back to the scalar prediction where the
+                component fields are unavailable.
+            </small>
+        </div>
     </div>
 
     <div class="config-section" id="live-model-fit" data-config-group="integrations">

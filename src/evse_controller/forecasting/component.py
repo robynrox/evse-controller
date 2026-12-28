@@ -87,6 +87,7 @@ class ComponentLoadModel:
         payload: Mapping[str, Any],
         *,
         enable_histogram: Optional[bool] = None,
+        solar_shading_model: Optional[str] = None,
     ) -> "ComponentLoadModel":
         histogram_model = None
         histogram_error = None
@@ -113,14 +114,19 @@ class ComponentLoadModel:
                     "Component model: ignoring invalid heat-pump "
                     f"histogram model: {exc}"
                 )
+        solar_model = SolarModel.from_dict(
+            payload.get("solar_model") or {}
+        )
+        if solar_shading_model is not None:
+            selected_shading = str(solar_shading_model).strip().lower()
+            if selected_shading != "direct_diffuse":
+                solar_model.shading_model = "scalar"
         model = cls(
             baseload_profile_kw=payload.get("baseload_profile_kw") or {},
             baseload_overall_kw=float(
                 payload.get("baseload_overall_kw", 0.0)
             ),
-            solar_model=SolarModel.from_dict(
-                payload.get("solar_model") or {}
-            ),
+            solar_model=solar_model,
             heatpump_model=HeatPumpModel.from_dict(
                 payload.get("heatpump_model") or {}
             ),
@@ -212,19 +218,42 @@ class ComponentLoadModel:
                 )
         return tuple(sorted(combined.items()))
 
+    def _predict_solar(
+        self,
+        when: datetime,
+        gti_wm2: float,
+        dni_wm2: Optional[float] = None,
+        ghi_wm2: Optional[float] = None,
+        dhi_wm2: Optional[float] = None,
+    ) -> float:
+        if dni_wm2 is None or ghi_wm2 is None or dhi_wm2 is None:
+            return self.solar_model.predict(when, gti_wm2)
+        return self.solar_model.predict(
+            when,
+            gti_wm2,
+            dni_wm2=dni_wm2,
+            ghi_wm2=ghi_wm2,
+            dhi_wm2=dhi_wm2,
+        )
+
     def predict(
         self,
         when: datetime,
         temperature_c: float,
         gti_wm2: float,
         trailing_temperature_c: Optional[float] = None,
+        dni_wm2: Optional[float] = None,
+        ghi_wm2: Optional[float] = None,
+        dhi_wm2: Optional[float] = None,
     ) -> float:
         """Median/expected net-grid load in kW (positive import)."""
         slot = self._slot(when)
         baseload = self.baseload_profile_kw.get(
             slot, self.baseload_overall_kw
         )
-        solar = self.solar_model.predict(when, gti_wm2)
+        solar = self._predict_solar(
+            when, gti_wm2, dni_wm2, ghi_wm2, dhi_wm2
+        )
         if self.heatpump_histogram_model is not None:
             heat_samples = self._histogram_heat_samples(
                 when, temperature_c, trailing_temperature_c
@@ -269,13 +298,18 @@ class ComponentLoadModel:
         temperature_c: float,
         gti_wm2: float,
         trailing_temperature_c: Optional[float] = None,
+        dni_wm2: Optional[float] = None,
+        ghi_wm2: Optional[float] = None,
+        dhi_wm2: Optional[float] = None,
     ) -> tuple[tuple[float, float], ...]:
         """Net-grid load samples for the DP's expected-cost calculation."""
         slot = self._slot(when)
         baseload = self.baseload_profile_kw.get(
             slot, self.baseload_overall_kw
         )
-        solar = self.solar_model.predict(when, gti_wm2)
+        solar = self._predict_solar(
+            when, gti_wm2, dni_wm2, ghi_wm2, dhi_wm2
+        )
         if self.heatpump_histogram_model is not None:
             histogram_samples = self._histogram_samples(
                 when,
@@ -342,6 +376,20 @@ def _samples_for_when(
         raise MissingForecastWeather(
             "No forecast weather for " f"{local.isoformat()}"
         )
+    dni_wm2 = (weather.get("dni_wm2") or {}).get(hour)
+    ghi_wm2 = (weather.get("ghi_wm2") or {}).get(hour)
+    dhi_wm2 = (weather.get("dhi_wm2") or {}).get(hour)
+    component_kwargs = (
+        {
+            "dni_wm2": dni_wm2,
+            "ghi_wm2": ghi_wm2,
+            "dhi_wm2": dhi_wm2,
+        }
+        if dni_wm2 is not None
+        and ghi_wm2 is not None
+        and dhi_wm2 is not None
+        else {}
+    )
     uses_histogram = bool(getattr(model, "uses_histogram", False))
     if uses_histogram:
         trailing_temperature_c = None
@@ -368,10 +416,14 @@ def _samples_for_when(
             float(temperature_c),
             float(gti_wm2),
             trailing_temperature_c=trailing_temperature_c,
+            **component_kwargs,
         )
     else:
         samples = model.samples(
-            local, float(temperature_c), float(gti_wm2)
+            local,
+            float(temperature_c),
+            float(gti_wm2),
+            **component_kwargs,
         )
     total_weight = sum(weight for _, weight in samples)
     if total_weight <= 0:
@@ -450,6 +502,9 @@ def weather_from_snapshot(snapshot: Any) -> dict[str, dict[datetime, float]]:
     zone = ZoneInfo(str(getattr(snapshot, "timezone", "Europe/London")))
     temperature: dict[datetime, float] = {}
     gti: dict[datetime, float] = {}
+    dni: dict[datetime, float] = {}
+    ghi: dict[datetime, float] = {}
+    dhi: dict[datetime, float] = {}
     for hour in getattr(snapshot, "hours", ()):
         when = getattr(hour, "time", None)
         if when is None:
@@ -461,12 +516,23 @@ def weather_from_snapshot(snapshot: Any) -> dict[str, dict[datetime, float]]:
         )
         temperature_c = getattr(hour, "temperature_c", None)
         gti_wm2 = getattr(hour, "tilted_irradiance_wm2", None)
+        dni_wm2 = getattr(hour, "direct_normal_irradiance_wm2", None)
+        ghi_wm2 = getattr(hour, "shortwave_radiation_wm2", None)
+        dhi_wm2 = getattr(hour, "diffuse_radiation_wm2", None)
         if temperature_c is not None:
             temperature[utc] = float(temperature_c)
         if gti_wm2 is not None:
             gti[utc] = float(gti_wm2)
+        if dni_wm2 is not None:
+            dni[utc] = float(dni_wm2)
+        if ghi_wm2 is not None:
+            ghi[utc] = float(ghi_wm2)
+        if dhi_wm2 is not None:
+            dhi[utc] = float(dhi_wm2)
     return {
         "temperature_c": temperature,
         "tilted_irradiance_wm2": gti,
+        "dni_wm2": dni,
+        "ghi_wm2": ghi,
+        "dhi_wm2": dhi,
     }
-

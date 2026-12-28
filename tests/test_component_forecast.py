@@ -356,3 +356,98 @@ def test_weather_from_snapshot_converts_local_hours_to_utc():
         datetime(2026, 7, 1, 11, 0, tzinfo=timezone.utc)
     ] == pytest.approx(500.0)
     assert len(weather["temperature_c"]) == 2
+
+
+def test_component_passes_irradiance_components_to_solar_model():
+    class RecordingSolar:
+        def __init__(self):
+            self.calls = []
+
+        def predict(self, when, gti_wm2, **kwargs):
+            self.calls.append((when, gti_wm2, kwargs))
+            return 0.4
+
+    solar = RecordingSolar()
+    model = ComponentLoadModel(
+        baseload_profile_kw={0: 0.3},
+        baseload_overall_kw=0.3,
+        solar_model=solar,
+        heatpump_model=StubHeatPump(),
+        residual_quantiles_kw={"0.5": 0.0},
+        timezone="Europe/London",
+    )
+    hour = datetime(2026, 11, 7, 0, 0, tzinfo=timezone.utc)
+    weather = {
+        "temperature_c": {hour: 9.0},
+        "tilted_irradiance_wm2": {hour: 0.0},
+        "dni_wm2": {hour: 0.0},
+        "ghi_wm2": {hour: 0.0},
+        "dhi_wm2": {hour: 0.0},
+    }
+
+    updated = apply_component_load_to_run(_run(), model, weather)
+
+    assert updated["inputs"][0]["load_source"] == "component"
+    assert len(solar.calls) == 1
+    assert solar.calls[0][2] == {
+        "dni_wm2": 0.0,
+        "ghi_wm2": 0.0,
+        "dhi_wm2": 0.0,
+    }
+
+
+def test_weather_from_snapshot_includes_component_components():
+    class Hour:
+        time = datetime(2026, 7, 1, 12, 0)
+        temperature_c = 18.0
+        tilted_irradiance_wm2 = 500.0
+        direct_normal_irradiance_wm2 = 700.0
+        shortwave_radiation_wm2 = 550.0
+        diffuse_radiation_wm2 = 120.0
+
+    class Snapshot:
+        timezone = "Europe/London"
+        hours = (Hour(),)
+
+    weather = weather_from_snapshot(Snapshot())
+    hour_utc = datetime(2026, 7, 1, 11, 0, tzinfo=timezone.utc)
+
+    assert weather["dni_wm2"][hour_utc] == pytest.approx(700.0)
+    assert weather["ghi_wm2"][hour_utc] == pytest.approx(550.0)
+    assert weather["dhi_wm2"][hour_utc] == pytest.approx(120.0)
+
+
+def test_component_from_dict_can_disable_direct_diffuse_shading():
+    payload = {
+        "baseload_profile_kw": {"0": 0.3},
+        "baseload_overall_kw": 0.3,
+        "solar_model": {
+            "kwp": 4.7,
+            "latitude": 51.5,
+            "longitude": -3.2,
+            "performance_ratio": 0.8,
+            "shading_model": "direct_diffuse",
+            "panel_azimuth": 180.0,
+            "panel_tilt": 35.0,
+            "component_performance_ratio": 0.9,
+            "direct_shading": {"30,180": 0.5},
+            "diffuse_shading": {"30,180": 0.9},
+        },
+        "heatpump_model": {
+            "timezone": "Europe/London",
+            "bins": {},
+            "slot_profiles": {},
+            "overall": {"n": 0, "p50": 0.0, "p90": 0.0},
+        },
+        "residual_quantiles_kw": {"0.5": 0.0},
+    }
+
+    enabled = ComponentLoadModel.from_dict(
+        payload, solar_shading_model="direct_diffuse"
+    )
+    disabled = ComponentLoadModel.from_dict(
+        payload, solar_shading_model="scalar"
+    )
+
+    assert enabled.solar_model.uses_direct_diffuse
+    assert not disabled.solar_model.uses_direct_diffuse

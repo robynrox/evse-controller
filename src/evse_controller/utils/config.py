@@ -541,6 +541,26 @@ class Config:
         ),
     )
 
+    @staticmethod
+    def _normalise_solar_shading_model(value) -> str:
+        selected = str(value or "scalar").strip().lower()
+        return (
+            selected
+            if selected in ("scalar", "direct_diffuse")
+            else "scalar"
+        )
+
+    WEATHER_SOLAR_SHADING_MODEL = property(
+        lambda self: self._normalise_solar_shading_model(
+            self.get("weather.solar_shading_model", "scalar")
+        ),
+        lambda self, value: self._set_config_value(
+            "weather",
+            "solar_shading_model",
+            self._normalise_solar_shading_model(value),
+        ),
+    )
+
     def _load_config(self) -> Dict[str, Any]:
         """Load configuration from YAML file."""
         try:
@@ -2293,6 +2313,7 @@ class Config:
                 'array_kwp': self.WEATHER_ARRAY_KWP,
                 'inverter_limit_kw': self.WEATHER_INVERTER_LIMIT_KW,
                 'forecast_model': self.WEATHER_FORECAST_MODEL,
+                'solar_shading_model': self.WEATHER_SOLAR_SHADING_MODEL,
             },
             'live_model': {
                 'auto_enabled': self.LIVE_MODEL_AUTO_ENABLED,

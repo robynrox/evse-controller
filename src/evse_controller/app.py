@@ -1478,6 +1478,10 @@ def config_page():
                 ("array_kwp", "WEATHER_ARRAY_KWP"),
                 ("inverter_limit_kw", "WEATHER_INVERTER_LIMIT_KW"),
                 ("forecast_model", "WEATHER_FORECAST_MODEL"),
+                (
+                    "solar_shading_model",
+                    "WEATHER_SOLAR_SHADING_MODEL",
+                ),
             ):
                 key = f"weather[{field}]"
                 if key in request.form:

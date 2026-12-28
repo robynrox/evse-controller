@@ -4,6 +4,7 @@ from datetime import date, datetime
 import json
 import math
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -85,6 +86,9 @@ def _write_weather_csv(path: Path, days) -> None:
             [
                 f"{stamp},temperature_c,15.0",
                 f"{stamp},tilted_irradiance_wm2,500.0",
+                f"{stamp},dni_wm2,700.0",
+                f"{stamp},ghi_wm2,550.0",
+                f"{stamp},dhi_wm2,120.0",
                 f"{stamp},cloud_cover_pct,40.0",
             ]
         )
@@ -361,3 +365,73 @@ def test_diagnostics_explain_missing_model_and_snapshot_archive(
     assert noon.actual.available
     assert noon.replay.available is False
     assert noon.forecasts == {}
+
+
+def test_solar_diagnostics_uses_direct_diffuse_model(
+    tmp_path, monkeypatch
+):
+    from evse_controller.forecasting.solar import (
+        tilted_irradiance_components,
+    )
+
+    _setup_paths(tmp_path, monkeypatch)
+    model_path = tmp_path / "model.json"
+    payload = json.loads(model_path.read_text())
+    payload["solar_model"] = {
+        "kwp": 4.7,
+        "latitude": 51.5,
+        "longitude": -3.2,
+        "performance_ratio": 0.8,
+        "inverter_limit_kw": 3.6,
+        "shading": {},
+        "shading_model": "direct_diffuse",
+        "panel_azimuth": 180.0,
+        "panel_tilt": 35.0,
+        "component_performance_ratio": 1.0,
+        "direct_shading": {},
+        "diffuse_shading": {},
+    }
+    model_path.write_text(json.dumps(payload))
+    monkeypatch.setattr(
+        Config,
+        "WEATHER_SOLAR_SHADING_MODEL",
+        property(lambda self: "direct_diffuse"),
+    )
+
+    diag = build_component_diagnostics(
+        "solar", DAY, series_key="solar"
+    )
+
+    zone = ZoneInfo("Europe/London")
+    noon = next(item for item in diag.hours if item.hour == 12)
+    archive_direct, archive_diffuse = tilted_irradiance_components(
+        datetime(2026, 6, 30, 12, tzinfo=zone),
+        latitude=51.5,
+        longitude=-3.2,
+        panel_azimuth=180.0,
+        panel_tilt=35.0,
+        dni_wm2=700.0,
+        ghi_wm2=550.0,
+        dhi_wm2=120.0,
+    )
+    archive_expected = min(
+        3.6, 4.7 * (archive_direct + archive_diffuse) / 1000.0
+    )
+    replay_bin = _bin_index(diag, archive_expected)
+    assert noon.replay.probabilities[replay_bin] == pytest.approx(1.0)
+
+    point = noon.forecasts[24.0]
+    snapshot_direct, snapshot_diffuse = tilted_irradiance_components(
+        datetime(2026, 7, 1, 12, tzinfo=zone),
+        latitude=51.5,
+        longitude=-3.2,
+        panel_azimuth=180.0,
+        panel_tilt=35.0,
+        dni_wm2=365.0,
+        ghi_wm2=365.0,
+        dhi_wm2=0.0,
+    )
+    snapshot_expected = min(
+        3.6, 4.7 * (snapshot_direct + snapshot_diffuse) / 1000.0
+    )
+    assert point.predicted_kw == pytest.approx(snapshot_expected)
