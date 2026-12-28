@@ -294,6 +294,40 @@ def test_component_from_dict_falls_back_when_histogram_is_invalid():
     assert model.histogram_error
 
 
+def test_component_from_dict_enable_histogram_override():
+    from evse_controller.forecasting.heatpump_histogram import (
+        HeatPumpHistogramModel,
+    )
+
+    payload = {
+        "baseload_profile_kw": {"0": 0.3},
+        "baseload_overall_kw": 0.3,
+        "solar_model": {
+            "kwp": 4.7,
+            "latitude": 51.5,
+            "longitude": -3.2,
+            "performance_ratio": 0.8,
+        },
+        "heatpump_model": {
+            "timezone": "Europe/London",
+            "bins": {},
+            "slot_profiles": {},
+            "overall": {"n": 0, "p50": 0.0, "p90": 0.0},
+        },
+        "residual_quantiles_kw": {"0.5": 0.0},
+        "heatpump_histogram_model": HeatPumpHistogramModel(
+            timezone="Europe/London"
+        ).to_dict(),
+        "heatpump_histogram_enabled": True,
+    }
+    assert ComponentLoadModel.from_dict(payload).uses_histogram
+    assert not ComponentLoadModel.from_dict(
+        payload, enable_histogram=False
+    ).uses_histogram
+    payload["heatpump_histogram_enabled"] = False
+    assert not ComponentLoadModel.from_dict(payload).uses_histogram
+
+
 def test_weather_from_snapshot_converts_local_hours_to_utc():
     class Hour:
         def __init__(self, time, temperature, gti):

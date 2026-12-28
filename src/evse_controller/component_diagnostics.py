@@ -176,7 +176,14 @@ def _load_model() -> tuple[
             continue
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-            return ComponentLoadModel.from_dict(payload), str(path), None
+            return (
+                ComponentLoadModel.from_dict(
+                    payload,
+                    enable_histogram=config.LIVE_MODEL_HISTOGRAM_ENABLED,
+                ),
+                str(path),
+                None,
+            )
         except Exception as exc:
             errors.append(f"{path}: {exc}")
     if errors:

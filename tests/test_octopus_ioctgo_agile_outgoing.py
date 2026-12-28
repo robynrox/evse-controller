@@ -7567,6 +7567,70 @@ class TestShadowPlannerAndEstimator:
         assert tariff._live_component_model() is not None
         assert tariff._component_model_path == holdout
 
+    def test_live_component_model_honours_runtime_histogram_switch(
+        self, tmp_path, monkeypatch
+    ):
+        from evse_controller.forecasting.heatpump_histogram import (
+            HeatPumpHistogramModel,
+        )
+
+        live = tmp_path / "live_model.json"
+        payload = {
+            "timezone": "Europe/London",
+            "baseload_profile_kw": {"24": 0.3},
+            "baseload_overall_kw": 0.3,
+            "residual_quantiles_kw": {"0.5": 0.0},
+            "solar_model": {
+                "kwp": 4.7,
+                "latitude": 51.5,
+                "longitude": -3.2,
+                "performance_ratio": 0.8,
+                "inverter_limit_kw": 3.6,
+                "shading": {},
+            },
+            "heatpump_model": {
+                "timezone": "Europe/London",
+                "bins": {},
+                "slot_profiles": {},
+                "overall": {"n": 0, "p50": 0.0, "p90": 0.0},
+            },
+            "heatpump_histogram_model": HeatPumpHistogramModel(
+                timezone="Europe/London"
+            ).to_dict(),
+            "heatpump_histogram_enabled": True,
+        }
+        live.write_text(json.dumps(payload))
+        flag = {"enabled": True}
+        monkeypatch.setattr(
+            Config,
+            "LIVE_COMPONENT_MODEL_FILE",
+            property(lambda self: live),
+        )
+        monkeypatch.setattr(
+            Config,
+            "NET_GRID_MODEL_FILE",
+            property(lambda self: tmp_path / "missing.json"),
+        )
+        monkeypatch.setattr(
+            Config,
+            "LIVE_MODEL_HISTOGRAM_ENABLED",
+            property(lambda self: flag["enabled"]),
+        )
+        tariff = _build_tariff()
+
+        first = tariff._live_component_model()
+        assert first is not None and first.uses_histogram
+        signature = tariff._component_model_source_signature()
+
+        flag["enabled"] = False
+        second = tariff._live_component_model()
+        assert second is not None and not second.uses_histogram
+        assert tariff._component_model_source_signature() != signature
+
+        flag["enabled"] = True
+        third = tariff._live_component_model()
+        assert third is not None and third.uses_histogram
+
     def test_learning_preview_label_is_absent_when_preview_is_off(self):
         tariff = _build_tariff()
         tariff._learning_mode = "off"

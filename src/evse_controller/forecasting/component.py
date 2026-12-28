@@ -82,13 +82,27 @@ class ComponentLoadModel:
         return self.heatpump_histogram_model is not None
 
     @classmethod
-    def from_dict(cls, payload: Mapping[str, Any]) -> "ComponentLoadModel":
+    def from_dict(
+        cls,
+        payload: Mapping[str, Any],
+        *,
+        enable_histogram: Optional[bool] = None,
+    ) -> "ComponentLoadModel":
         histogram_model = None
         histogram_error = None
-        histogram_enabled = bool(
+        payload_enabled = bool(
             payload.get("heatpump_histogram_enabled", True)
         )
-        if histogram_enabled and payload.get("heatpump_histogram_model"):
+        histogram_enabled = (
+            payload_enabled
+            if enable_histogram is None
+            else bool(enable_histogram)
+        )
+        if (
+            histogram_enabled
+            and payload_enabled
+            and payload.get("heatpump_histogram_model")
+        ):
             try:
                 histogram_model = HeatPumpHistogramModel.from_dict(
                     payload.get("heatpump_histogram_model") or {}

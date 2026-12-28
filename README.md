@@ -536,7 +536,9 @@ and the job retries the next day.
 
 The optional **Use the heat-pump histogram predictor when available** switch
 (`live_model.heatpump_histogram_enabled`, default off) fits a sparse 25 W-bin
-heat-pump distribution model alongside the scalar fallback. It requires a
+heat-pump distribution model alongside the scalar fallback. It also gates the
+live component loader immediately, so unticking it falls back to the scalar
+predictor without waiting for the next daily fit. It requires a
 configured heat-pump schedule and enough local history; when fitted and
 enabled it replaces the scalar heat-pump point forecast in the component and
 DP input. The component combines the heat histogram with non-heat

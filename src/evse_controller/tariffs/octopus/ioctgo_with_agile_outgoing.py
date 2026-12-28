@@ -761,6 +761,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._component_model = None
         self._component_model_path = None
         self._component_model_mtime = None
+        self._component_model_histogram_enabled = None
         self._learning_mode = self._resolve_learning_mode()
         self._mode_changed_at: Optional[datetime] = None
         self._hybrid_discharge_mode = (
@@ -2822,7 +2823,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             mtime_ns = path.stat().st_mtime_ns
         except OSError:
             return None
-        return (str(path), mtime_ns)
+        return (
+            str(path),
+            mtime_ns,
+            bool(config.LIVE_MODEL_HISTOGRAM_ENABLED),
+        )
 
     def _live_component_model(self):
         """Load the live component model, falling back to the holdout model."""
@@ -2840,17 +2845,23 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             mtime_ns = path.stat().st_mtime_ns
         except OSError:
             return None
+        histogram_enabled = bool(config.LIVE_MODEL_HISTOGRAM_ENABLED)
         if (
             self._component_model is not None
             and self._component_model_path == path
             and self._component_model_mtime == mtime_ns
+            and self._component_model_histogram_enabled
+            == histogram_enabled
         ):
             return self._component_model
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-            self._component_model = ComponentLoadModel.from_dict(payload)
+            self._component_model = ComponentLoadModel.from_dict(
+                payload, enable_histogram=histogram_enabled
+            )
             self._component_model_path = path
             self._component_model_mtime = mtime_ns
+            self._component_model_histogram_enabled = histogram_enabled
         except (OSError, ValueError, TypeError, KeyError) as exc:
             warning(
                 "IOCTGO_AGILEOUT: Could not load the component model: "
@@ -2859,6 +2870,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             self._component_model = None
             self._component_model_path = None
             self._component_model_mtime = None
+            self._component_model_histogram_enabled = None
         return self._component_model
 
     @staticmethod
