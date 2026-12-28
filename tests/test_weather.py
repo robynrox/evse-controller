@@ -227,6 +227,88 @@ def test_unconfigured_client_refuses_to_fetch(monkeypatch, tmp_path):
     assert not (tmp_path / "weather.json").exists()
 
 
+def test_configured_forecast_model_is_requested_and_recorded(
+    configured, tmp_path, monkeypatch
+):
+    payload_without_model = payload()
+    payload_without_model.pop("model")
+    session = FakeSession(payload_without_model)
+    client = OpenMeteoClient(
+        session=session, cache_file=tmp_path / "weather.json"
+    )
+    monkeypatch.setattr(
+        configured, "WEATHER_FORECAST_MODEL", "ecmwf_aifs025_single"
+    )
+
+    snapshot = client.fetch(at=FETCHED)
+
+    assert session.calls[0][1]["models"] == "ecmwf_aifs025_single"
+    assert snapshot.model == "ecmwf_aifs025_single"
+    cached = client.load_cached()
+    assert cached is not None
+    assert cached.model == "ecmwf_aifs025_single"
+    assert client.latest(now=FETCHED + timedelta(minutes=30)) is not None
+
+
+def test_comma_separated_models_are_averaged(configured, tmp_path, monkeypatch):
+    multi_payload = {
+        "latitude": 51.5,
+        "longitude": -3.2,
+        "timezone": "Europe/London",
+        "hourly": {
+            "time": ["2026-11-07T10:00"],
+            "temperature_2m_ecmwf_aifs025_single": [10.0],
+            "temperature_2m_icon_seamless": [14.0],
+            "global_tilted_irradiance_ecmwf_aifs025_single": [100.0],
+            "global_tilted_irradiance_icon_seamless": [200.0],
+            "cloud_cover_ecmwf_aifs025_single": [20.0],
+            "cloud_cover_icon_seamless": [60.0],
+        },
+    }
+    session = FakeSession(multi_payload)
+    client = OpenMeteoClient(
+        session=session, cache_file=tmp_path / "weather.json"
+    )
+    monkeypatch.setattr(
+        configured,
+        "WEATHER_FORECAST_MODEL",
+        "icon_seamless, ecmwf_aifs025_single",
+    )
+
+    snapshot = client.fetch(at=FETCHED)
+
+    assert session.calls[0][1]["models"] == (
+        "ecmwf_aifs025_single,icon_seamless"
+    )
+    assert snapshot.model == "ecmwf_aifs025_single,icon_seamless"
+    hour = snapshot.hours[0]
+    assert hour.temperature_c == pytest.approx(12.0)
+    assert hour.tilted_irradiance_wm2 == pytest.approx(150.0)
+    assert hour.cloud_cover_pct == pytest.approx(40.0)
+    assert hour.shortwave_radiation_wm2 is None
+    latest = client.latest(now=FETCHED + timedelta(minutes=30))
+    assert latest is not None
+    assert latest.hours[0].temperature_c == pytest.approx(12.0)
+
+
+def test_latest_rejects_a_snapshot_from_another_forecast_model(
+    configured, tmp_path, monkeypatch
+):
+    session = FakeSession(payload())
+    client = OpenMeteoClient(
+        session=session, cache_file=tmp_path / "weather.json"
+    )
+    monkeypatch.setattr(configured, "WEATHER_FORECAST_MODEL", "best_match")
+    client.fetch(at=FETCHED)
+
+    monkeypatch.setattr(
+        configured, "WEATHER_FORECAST_MODEL", "ecmwf_aifs025_single"
+    )
+
+    assert client.latest(now=FETCHED + timedelta(minutes=30)) is None
+    assert client.load_cached() is not None
+
+
 def test_archive_client_chunks_and_deduplicates(configured):
     session = FakeSession(payload())
     client = OpenMeteoArchiveClient(session=session)
@@ -267,3 +349,20 @@ def test_historical_forecast_client_uses_its_own_endpoint(configured):
 
     assert session.calls[0][0] == OPEN_METEO_HISTORICAL_FORECAST_URL
     assert snapshot.source == "open-meteo-historical-forecast"
+    assert "models" not in session.calls[0][1]
+
+
+def test_historical_forecast_client_requests_selected_model(configured):
+    payload_without_model = payload()
+    payload_without_model.pop("model")
+    session = FakeSession(payload_without_model)
+    client = OpenMeteoHistoricalForecastClient(session=session)
+
+    snapshot = client.fetch_range(
+        date(2026, 11, 7),
+        date(2026, 11, 7),
+        model="ecmwf_aifs025_single",
+    )
+
+    assert session.calls[0][1]["models"] == "ecmwf_aifs025_single"
+    assert snapshot.model == "ecmwf_aifs025_single"

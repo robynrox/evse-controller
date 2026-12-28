@@ -193,6 +193,7 @@ class LiveModelFitScheduler:
             "longitude": config.WEATHER_LONGITUDE,
             "panel_azimuth": config.WEATHER_PANEL_AZIMUTH,
             "panel_tilt": config.WEATHER_PANEL_TILT,
+            "forecast_model": config.WEATHER_FORECAST_MODEL,
             "timezone": "Europe/London",
             "min_samples": 5,
             "min_gti": 100.0,

@@ -30,6 +30,7 @@ def _job(tmp_path, *, min_days=14, source="influx"):
         "longitude": -3.2,
         "panel_azimuth": 180.0,
         "panel_tilt": 35.0,
+        "forecast_model": "ecmwf_aifs025_single",
         "timezone": "Europe/London",
         "min_samples": 5,
         "min_gti": 100.0,
@@ -131,11 +132,16 @@ def test_worker_refreshes_the_observed_weather_archive(
     assert calls[0][calls[0].index("--source") + 1] == (
         "historical-forecast"
     )
+    assert calls[0][calls[0].index("--model") + 1] == (
+        "ecmwf_aifs025_single"
+    )
     archive_call = calls[1]
     assert archive_call[archive_call.index("--source") + 1] == "archive"
+    assert "--model" not in archive_call
     assert "--end" in archive_call
     job = json.loads((job_dir / "job.json").read_text())
     assert job["archive_weather_error"] is None
+    assert job["summary"]["forecast_model"] == "ecmwf_aifs025_single"
 
 
 def test_worker_keeps_fitting_when_the_archive_refresh_fails(

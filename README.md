@@ -301,6 +301,7 @@ Python 3.12 and Poetry are only needed for the development/source path.
       panel_tilt: 35                    # degrees from horizontal
       array_kwp: 4.7                    # DC array size for the component forecast
       inverter_limit_kw: 3.6            # AC clipping cap; blank if not clipped
+      forecast_model: best_match        # Open-Meteo model id, or comma-separated ids to average
     live_model:                         # Optional daily live-model fit
       auto_enabled: true
       fit_hour: 3                       # earliest local hour
@@ -522,6 +523,7 @@ The optional `weather` section is used for reports, the live component forecast 
 - `panel_tilt`: Panel tilt in degrees from horizontal (0° horizontal, 90° vertical)
 - `array_kwp`: DC array size in kWp, used by the component solar forecast
 - `inverter_limit_kw`: Optional AC clipping cap in kW; leave blank if the array is never clipped
+- `forecast_model`: Optional Open-Meteo model id used for live and historical forecast weather (default `best_match`). A comma-separated list averages the named models' hourly values, for example `ecmwf_aifs025_single,ecmwf_ifs025,icon_seamless`. All models in a list must support the requested hourly variables. Non-default historical-forecast caches are kept in a model-named subdirectory.
 
 #### Live model section
 The optional `live_model` section controls the daily automatic fit:
@@ -601,7 +603,10 @@ This uses Open-Meteo's Historical Forecast API, which stitches the first hours
 of successive forecast runs into a continuous series. It is the right archive
 for testing forecast-driven models, but it is not a fixed lead-time forecast;
 use the Previous Runs API later if we need to measure skill at 1–7 days ahead.
-Its per-day cache lives under `data/state/weather_forecast_history/`.
+By default it uses `weather.forecast_model` from config; pass `--model` (or
+`--forecast-model`) to override it. Its per-day cache lives under
+`data/state/weather_forecast_history/`, or a model-named subdirectory when a
+non-`best_match` model or multi-model average is selected.
 
 The fetch tool also accepts `--latitude`, `--longitude`, `--panel-azimuth`
 and `--panel-tilt` when running against a copied dataset without the

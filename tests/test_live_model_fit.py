@@ -28,6 +28,7 @@ def _patch_config(monkeypatch, tmp_path, **overrides):
         "WEATHER_LONGITUDE": -3.2,
         "WEATHER_PANEL_AZIMUTH": 180.0,
         "WEATHER_PANEL_TILT": 35.0,
+        "WEATHER_FORECAST_MODEL": "ecmwf_aifs025_single",
     }
     values.update(overrides)
     for name, value in values.items():
@@ -115,6 +116,7 @@ def test_spec_carries_the_configured_geometry(tmp_path, monkeypatch):
     assert spec["influx_path"].endswith("influx.csv.gz")
     assert spec["weather_path"].endswith("weather.csv.gz")
     assert spec["archive_weather_path"].endswith("weather_history.csv.gz")
+    assert spec["forecast_model"] == "ecmwf_aifs025_single"
     assert spec["model_path"].endswith("live_model.json")
 
 

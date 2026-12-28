@@ -6,7 +6,9 @@ from pathlib import Path
 
 import pytest
 
+from evse_controller.tools import fetch_weather_history as fetch_tool
 from evse_controller.tools.fetch_weather_history import (
+    _cache_matches,
     _groups,
     cache_path,
     day_snapshot,
@@ -15,13 +17,14 @@ from evse_controller.tools.fetch_weather_history import (
     write_cached,
     write_csv,
 )
+from evse_controller.utils.config import Config
 from evse_controller.weather import WeatherHour, WeatherSnapshot
 
 
 DAY = date(2026, 11, 7)
 
 
-def _snapshot():
+def _snapshot(model="best_match"):
     return WeatherSnapshot(
         fetched_at=datetime(2026, 11, 8, 12, 0),
         latitude=51.5,
@@ -29,6 +32,7 @@ def _snapshot():
         panel_azimuth=180.0,
         panel_tilt=35.0,
         timezone="Europe/London",
+        model=model,
         hours=(
             WeatherHour(
                 time=datetime(2026, 11, 7, 10, 0),
@@ -120,3 +124,109 @@ def test_csv_export_is_tidy_and_sorted(tmp_path):
         "cloud_cover_high_pct",
         "terrestrial_radiation_wm2",
     }
+
+
+def test_cache_matches_requested_model(tmp_path):
+    path = cache_path(tmp_path, DAY)
+    write_cached(path, day_snapshot(_snapshot("ecmwf_aifs025_single"), DAY))
+
+    assert _cache_matches(path, "ecmwf_aifs025_single")
+    assert not _cache_matches(path, "best_match")
+    assert _cache_matches(path, None)
+
+
+def test_historical_forecast_cli_uses_config_model_and_model_cache(
+    tmp_path, monkeypatch
+):
+    calls = []
+    forecast_cache = tmp_path / "forecast_history"
+
+    class FakeHistoricalClient:
+        def __init__(self, *, timeout):
+            self.timeout = timeout
+
+        def fetch_range(self, start, end, *, chunk_days=31, model=None):
+            calls.append((start, end, chunk_days, model))
+            return _snapshot(model or "best_match")
+
+    monkeypatch.setattr(
+        Config,
+        "WEATHER_FORECAST_HISTORY_DIR",
+        property(lambda self: forecast_cache),
+    )
+    monkeypatch.setattr(
+        Config,
+        "WEATHER_FORECAST_MODEL",
+        property(lambda self: "ecmwf_aifs025_single"),
+    )
+    monkeypatch.setattr(
+        fetch_tool,
+        "OpenMeteoHistoricalForecastClient",
+        FakeHistoricalClient,
+    )
+
+    code = fetch_tool.main(
+        [
+            "--source",
+            "historical-forecast",
+            "--start",
+            DAY.isoformat(),
+            "--end",
+            DAY.isoformat(),
+            "--output",
+            str(tmp_path / "weather.csv"),
+            "--quiet",
+        ]
+    )
+
+    assert code == 0
+    assert calls == [(DAY, DAY, 31, "ecmwf_aifs025_single")]
+    cached = read_cached(
+        cache_path(forecast_cache / "ecmwf_aifs025_single", DAY)
+    )
+    assert cached is not None
+    assert cached.model == "ecmwf_aifs025_single"
+
+
+def test_historical_forecast_cli_model_can_be_overridden(
+    tmp_path, monkeypatch
+):
+    calls = []
+
+    class FakeHistoricalClient:
+        def __init__(self, *, timeout):
+            self.timeout = timeout
+
+        def fetch_range(self, start, end, *, chunk_days=31, model=None):
+            calls.append(model)
+            return _snapshot(model or "best_match")
+
+    monkeypatch.setattr(
+        Config,
+        "WEATHER_FORECAST_HISTORY_DIR",
+        property(lambda self: tmp_path / "forecast_history"),
+    )
+    monkeypatch.setattr(
+        fetch_tool,
+        "OpenMeteoHistoricalForecastClient",
+        FakeHistoricalClient,
+    )
+
+    code = fetch_tool.main(
+        [
+            "--source",
+            "historical-forecast",
+            "--model",
+            "icon_seamless",
+            "--start",
+            DAY.isoformat(),
+            "--end",
+            DAY.isoformat(),
+            "--output",
+            str(tmp_path / "weather.csv"),
+            "--quiet",
+        ]
+    )
+
+    assert code == 0
+    assert calls == ["icon_seamless"]

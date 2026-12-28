@@ -529,6 +529,18 @@ class Config:
         )
     )
 
+    WEATHER_FORECAST_MODEL = property(
+        lambda self: str(
+            self.get("weather.forecast_model", "best_match")
+            or "best_match"
+        ).strip(),
+        lambda self, value: self._set_config_value(
+            "weather",
+            "forecast_model",
+            str(value or "best_match").strip() or "best_match",
+        ),
+    )
+
     def _load_config(self) -> Dict[str, Any]:
         """Load configuration from YAML file."""
         try:
@@ -2280,6 +2292,7 @@ class Config:
                 'panel_tilt': self.WEATHER_PANEL_TILT,
                 'array_kwp': self.WEATHER_ARRAY_KWP,
                 'inverter_limit_kw': self.WEATHER_INVERTER_LIMIT_KW,
+                'forecast_model': self.WEATHER_FORECAST_MODEL,
             },
             'live_model': {
                 'auto_enabled': self.LIVE_MODEL_AUTO_ENABLED,

@@ -42,6 +42,7 @@ from evse_controller.weather import (
     WeatherHour,
     WeatherNotConfigured,
     WeatherSnapshot,
+    normalise_forecast_model,
     snapshot_from_payload,
     snapshot_to_payload,
 )
@@ -120,6 +121,15 @@ def read_cached(path: Path) -> Optional[WeatherSnapshot]:
     except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
         return None
     return snapshot if snapshot.hours else None
+
+
+def _cache_matches(path: Path, model: Optional[str]) -> bool:
+    snapshot = read_cached(path)
+    if snapshot is None:
+        return False
+    if model is None:
+        return True
+    return snapshot.model == model
 
 
 def write_cached(path: Path, snapshot: WeatherSnapshot) -> None:
@@ -258,6 +268,16 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--model",
+        "--forecast-model",
+        dest="forecast_model",
+        default=None,
+        help=(
+            "Open-Meteo forecast model for historical-forecast "
+            "(default: weather.forecast_model from config, or best_match)"
+        ),
+    )
+    parser.add_argument(
         "--cache-dir",
         default=None,
         help="Per-day JSON cache directory (source-specific default)",
@@ -318,10 +338,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"error: {error}", file=sys.stderr)
         return 2
 
+    model: Optional[str] = None
     if args.source == "historical-forecast":
         default_cache = config.WEATHER_FORECAST_HISTORY_DIR
         default_output = FORECAST_DEFAULT_OUTPUT
         client_class = OpenMeteoHistoricalForecastClient
+        model = normalise_forecast_model(
+            args.forecast_model
+            if args.forecast_model is not None
+            else config.WEATHER_FORECAST_MODEL
+        )
+        if model != "best_match":
+            default_cache = Path(default_cache) / model
     else:
         default_cache = config.WEATHER_HISTORY_DIR
         default_output = "data/analysis/weather_history.csv.gz"
@@ -333,7 +361,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     missing = [
         day
         for day in days
-        if args.force or read_cached(cache_path(directory, day)) is None
+        if args.force or not _cache_matches(
+            cache_path(directory, day), model
+        )
     ]
     if not args.quiet:
         print(
@@ -352,10 +382,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     f"Fetching {group_start}..{group_end}",
                     file=sys.stderr,
                 )
+            fetch_options = {
+                "chunk_days": max(1, int(args.chunk_days)),
+            }
+            if model is not None:
+                fetch_options["model"] = model
             snapshot = client.fetch_range(
                 group_start,
                 group_end,
-                chunk_days=max(1, int(args.chunk_days)),
+                **fetch_options,
             )
             for day in day_range(group_start, group_end):
                 part = day_snapshot(snapshot, day)

@@ -225,6 +225,10 @@ def run_job(job_dir: Path) -> int:
     start = today - timedelta(days=int(job["history_days"]))
     source = str(job.get("source") or "influx")
     job["source"] = source
+    forecast_model = str(
+        job.get("forecast_model") or "best_match"
+    ).strip() or "best_match"
+    job["forecast_model"] = forecast_model
     solar_available = bool(job.get("solar_available", True))
     heatpump_available = bool(job.get("heatpump_available", True))
 
@@ -252,6 +256,8 @@ def run_job(job_dir: Path) -> int:
                 str(job["panel_azimuth"]),
                 "--panel-tilt",
                 str(job["panel_tilt"]),
+                "--model",
+                forecast_model,
                 "--output",
                 str(weather_tmp),
                 "--quiet",
@@ -384,6 +390,7 @@ def run_job(job_dir: Path) -> int:
         os.replace(model_tmp, model_path)
         summary["model_path"] = str(model_path)
         summary["source"] = source
+        summary["forecast_model"] = forecast_model
         summary["measured_days"] = len(measured_days)
         summary["runtime_seconds"] = round(
             time.perf_counter() - started, 2

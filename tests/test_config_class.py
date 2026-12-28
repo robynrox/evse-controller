@@ -1303,6 +1303,15 @@ class TestWeatherConfig:
         assert config.WEATHER_PANEL_TILT is None
         assert config.WEATHER_CONFIGURED is False
 
+    def test_forecast_model_defaults_and_round_trips(self):
+        config = self._config()
+
+        assert config.WEATHER_FORECAST_MODEL == "best_match"
+        config.WEATHER_FORECAST_MODEL = " ecmwf_aifs025_single "
+        assert config.WEATHER_FORECAST_MODEL == "ecmwf_aifs025_single"
+        config.WEATHER_FORECAST_MODEL = "  "
+        assert config.WEATHER_FORECAST_MODEL == "best_match"
+
 
 class TestPriceTiers:
     """The preset carries windows; the six prices are normally the only edit."""

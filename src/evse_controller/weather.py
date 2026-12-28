@@ -112,11 +112,52 @@ def _api_azimuth(compass_azimuth: float) -> float:
     return value
 
 
-def _value_at(hourly: dict, key: str, index: int) -> Optional[float]:
-    values = hourly.get(key)
-    if not isinstance(values, list) or index >= len(values):
+def normalise_forecast_model(value: Any) -> str:
+    """Return a canonical comma-separated Open-Meteo model specification."""
+    names = sorted(
+        {
+            part.strip()
+            for part in str(value or "").split(",")
+            if part.strip()
+        }
+    )
+    return ",".join(names) if names else "best_match"
+
+
+def _model_names(value: Optional[str]) -> tuple[str, ...]:
+    return tuple(
+        part
+        for part in normalise_forecast_model(value).split(",")
+        if part
+    )
+
+
+def _value_at(
+    hourly: dict,
+    key: str,
+    index: int,
+    models: tuple[str, ...] = (),
+) -> Optional[float]:
+    names = []
+    if len(models) > 1:
+        names.extend(f"{key}_{model}" for model in models)
+    else:
+        names.append(key)
+        if models:
+            names.append(f"{key}_{models[0]}")
+    values = []
+    for name in names:
+        series = hourly.get(name)
+        if not isinstance(series, list) or index >= len(series):
+            continue
+        value = _optional_float(series[index])
+        if value is not None:
+            values.append(value)
+    if not values:
         return None
-    return _optional_float(values[index])
+    if len(models) > 1:
+        return sum(values) / len(values)
+    return values[0]
 
 
 def parse_weather_payload(
@@ -124,9 +165,14 @@ def parse_weather_payload(
     *,
     fetched_at: Optional[datetime] = None,
     source: str = "open-meteo",
+    model: Optional[str] = None,
 ) -> WeatherSnapshot:
     """Normalise an Open-Meteo forecast or archive payload."""
     hourly = payload.get("hourly") or {}
+    if model is None:
+        model = str(payload.get("model") or "best_match")
+    resolved_model = normalise_forecast_model(model)
+    models = _model_names(resolved_model)
     times = hourly.get("time") or []
     rows = []
     for index, text in enumerate(times):
@@ -137,37 +183,41 @@ def parse_weather_payload(
         rows.append(
             WeatherHour(
                 time=when,
-                temperature_c=_value_at(hourly, "temperature_2m", index),
+                temperature_c=_value_at(
+                    hourly, "temperature_2m", index, models
+                ),
                 shortwave_radiation_wm2=_value_at(
-                    hourly, "shortwave_radiation", index
+                    hourly, "shortwave_radiation", index, models
                 ),
                 direct_normal_irradiance_wm2=_value_at(
-                    hourly, "direct_normal_irradiance", index
+                    hourly, "direct_normal_irradiance", index, models
                 ),
                 diffuse_radiation_wm2=_value_at(
-                    hourly, "diffuse_radiation", index
+                    hourly, "diffuse_radiation", index, models
                 ),
                 tilted_irradiance_wm2=_value_at(
-                    hourly, "global_tilted_irradiance", index
+                    hourly, "global_tilted_irradiance", index, models
                 ),
-                cloud_cover_pct=_value_at(hourly, "cloud_cover", index),
+                cloud_cover_pct=_value_at(
+                    hourly, "cloud_cover", index, models
+                ),
                 cloud_cover_low_pct=_value_at(
-                    hourly, "cloud_cover_low", index
+                    hourly, "cloud_cover_low", index, models
                 ),
                 cloud_cover_mid_pct=_value_at(
-                    hourly, "cloud_cover_mid", index
+                    hourly, "cloud_cover_mid", index, models
                 ),
                 cloud_cover_high_pct=_value_at(
-                    hourly, "cloud_cover_high", index
+                    hourly, "cloud_cover_high", index, models
                 ),
                 terrestrial_radiation_wm2=_value_at(
-                    hourly, "terrestrial_radiation", index
+                    hourly, "terrestrial_radiation", index, models
                 ),
                 sunshine_duration_s=_value_at(
-                    hourly, "sunshine_duration", index
+                    hourly, "sunshine_duration", index, models
                 ),
                 wind_speed_10m_kmh=_value_at(
-                    hourly, "wind_speed_10m", index
+                    hourly, "wind_speed_10m", index, models
                 ),
             )
         )
@@ -180,7 +230,7 @@ def parse_weather_payload(
         timezone=str(payload.get("timezone", "")),
         hours=tuple(rows),
         source=source,
-        model=str(payload.get("model", "best_match")),
+        model=resolved_model,
     )
 
 
@@ -386,6 +436,7 @@ class OpenMeteoClient:
         past_days: int = 1,
         forecast_days: int = 3,
         at: Optional[datetime] = None,
+        model: Optional[str] = None,
     ) -> WeatherSnapshot:
         if not self.configured:
             raise WeatherNotConfigured(
@@ -402,12 +453,15 @@ class OpenMeteoClient:
             "forecast_days": max(1, int(forecast_days)),
             "timezone": "auto",
         }
+        selected_model = self._resolve_model(model)
+        if selected_model != "best_match":
+            params["models"] = selected_model
         response = self._session.get(
             OPEN_METEO_URL, params=params, timeout=self.timeout
         )
         response.raise_for_status()
         payload = response.json()
-        snapshot = self._parse(payload, at=at)
+        snapshot = self._parse(payload, at=at, model=selected_model)
         self._write_cache(snapshot)
         try:
             forecast_archive.record(snapshot)
@@ -432,6 +486,12 @@ class OpenMeteoClient:
             warning(f"WEATHER: Ignoring malformed cache {path}: {exc}")
             return None
 
+    @staticmethod
+    def _resolve_model(model: Optional[str] = None) -> str:
+        if model is None:
+            model = getattr(config, "WEATHER_FORECAST_MODEL", "best_match")
+        return normalise_forecast_model(model)
+
     def latest(
         self,
         *,
@@ -440,6 +500,8 @@ class OpenMeteoClient:
     ) -> Optional[WeatherSnapshot]:
         snapshot = self.load_cached()
         if snapshot is None:
+            return None
+        if snapshot.model != self._resolve_model():
             return None
         max_age = self.max_age_hours if max_age_hours is None else max_age_hours
         now = now or datetime.now()
@@ -461,10 +523,17 @@ class OpenMeteoClient:
     # -- parsing and cache ---------------------------------------------
 
     def _parse(
-        self, payload: dict, *, at: Optional[datetime] = None
+        self,
+        payload: dict,
+        *,
+        at: Optional[datetime] = None,
+        model: Optional[str] = None,
     ) -> WeatherSnapshot:
         return parse_weather_payload(
-            payload, fetched_at=at, source="open-meteo"
+            payload,
+            fetched_at=at,
+            source="open-meteo",
+            model=model,
         )
 
     def _write_cache(self, snapshot: WeatherSnapshot) -> None:
@@ -504,6 +573,7 @@ class OpenMeteoArchiveClient:
         end: date,
         *,
         chunk_days: int = 31,
+        model: Optional[str] = None,
     ) -> WeatherSnapshot:
         """Fetch *start*..*end* inclusive, in bounded API requests."""
         if not self.configured:
@@ -518,6 +588,9 @@ class OpenMeteoArchiveClient:
 
         hours: dict[datetime, WeatherHour] = {}
         first_payload: Optional[dict] = None
+        selected_model = (
+            "" if model is None else normalise_forecast_model(model)
+        )
         cursor = start
         while cursor <= end:
             chunk_end = min(
@@ -533,6 +606,8 @@ class OpenMeteoArchiveClient:
                 "end_date": chunk_end.isoformat(),
                 "timezone": "auto",
             }
+            if selected_model and selected_model != "best_match":
+                params["models"] = selected_model
             response = self._session.get(
                 self.url,
                 params=params,
@@ -543,7 +618,9 @@ class OpenMeteoArchiveClient:
             if first_payload is None:
                 first_payload = payload
             snapshot = parse_weather_payload(
-                payload, source=self.source
+                payload,
+                source=self.source,
+                model=selected_model or None,
             )
             for hour in snapshot.hours:
                 hours[hour.time] = hour
@@ -559,7 +636,10 @@ class OpenMeteoArchiveClient:
             timezone=str(payload.get("timezone", "")),
             hours=tuple(hours[key] for key in sorted(hours)),
             source=self.source,
-            model=str(payload.get("model", "best_match")),
+            model=str(
+                selected_model or payload.get("model") or "best_match"
+            ).strip()
+            or "best_match",
         )
 
 
