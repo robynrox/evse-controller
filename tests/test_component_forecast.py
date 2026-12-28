@@ -49,7 +49,10 @@ class FailingHeatPump:
 
 
 def _histogram_model(
-    histogram=None, residual_mode="none", histogram_enabled=True
+    histogram=None,
+    residual_mode="none",
+    histogram_enabled=True,
+    non_heat_residuals=None,
 ):
     return ComponentLoadModel(
         baseload_profile_kw={0: 0.3},
@@ -64,6 +67,7 @@ def _histogram_model(
             "0.5": 0.05,
             "0.9": 0.2,
         },
+        non_heat_residual_quantiles_kw=non_heat_residuals or {},
         timezone="Europe/London",
     )
 
@@ -225,6 +229,23 @@ def test_histogram_residual_modes_and_disabled_fallback():
     assert [weight for _, weight in disabled_samples] == pytest.approx(
         [1 / 3, 1 / 3, 1 / 3]
     )
+
+
+def test_histogram_non_heat_residual_mode_uses_separate_residuals():
+    when = datetime(2026, 11, 7, 0, 0, tzinfo=timezone.utc)
+    model = _histogram_model(
+        residual_mode="non_heat",
+        non_heat_residuals={
+            "0.1": -0.02,
+            "0.5": 0.0,
+            "0.9": 0.04,
+        },
+    )
+    samples = model.samples(when, 9.0, 0.0)
+    assert [kw for kw, _ in samples] == pytest.approx(
+        [-0.12, -0.10, -0.06, 0.38, 0.40, 0.44]
+    )
+    assert sum(weight for _, weight in samples) == pytest.approx(1.0)
 
 
 def test_component_apply_computes_trailing_temperature_from_weather():

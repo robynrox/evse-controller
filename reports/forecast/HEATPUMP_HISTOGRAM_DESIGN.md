@@ -175,16 +175,18 @@ Update `src/evse_controller/forecasting/component.py`:
   2. add deterministic baseload and subtract deterministic solar;
   3. combine with residual uncertainty in a way that does not double-count
      the heat-pump variance.
-- **Residual convolution must be resolved by validation before enabling.**
-  The existing `residual_quantiles_kw` were fitted around the scalar
-  heat-pump P50 and already include heat-pump error.  Convolving the new
-  heat histogram with those residuals would overstate spread.  Preferred
-  approach: refit residual quantiles against a component prediction whose
-  heat term is the histogram mean, and validate net-grid distribution
-  calibration; compare (a) histogram + refitted residuals, (b) histogram
-  with deterministic residual median only, and (c) a discounted residual
-  spread.  Choose the scheme with the best net-grid CRPS/calibration and no
-  regression in DP shadow cost.
+- **Residual convolution is resolved as `non_heat`.**  The existing
+  `residual_quantiles_kw` are fitted around the scalar heat-pump P50 and
+  include heat-pump error, so convolving them with the histogram would
+  double-count heat-pump variance.  `fit_components` now also computes
+  `non_heat_residual_quantiles_kw` from
+  `baseload_kw - solar_kw` against the baseload profile and solar model.
+  The default histogram residual mode is `non_heat`: convolve the heat
+  histogram with those non-heat residuals.  Component holdout checks on the
+  copied production data showed this gives equal/better net-grid CRPS than
+  the scalar model and covers the expected range without counting heat
+  variance twice.  `convolve` (old total residuals), `median` and `none`
+  remain available for comparison.
 - Keep `load_samples` weighted samples on the 25 W grid.  Merge equal/shifted
   bins from residual combination and bound the sample count if needed;
   preserve tails rather than collapsing to a mean.  The DP already consumes

@@ -539,8 +539,10 @@ The optional **Use the heat-pump histogram predictor when available** switch
 heat-pump distribution model alongside the scalar fallback. It requires a
 configured heat-pump schedule and enough local history; when fitted and
 enabled it replaces the scalar heat-pump point forecast in the component and
-DP input. A histogram fit failure is recorded in the job summary and leaves
-the scalar model and any previous live model usable.
+DP input. The component combines the heat histogram with non-heat
+(baseload/solar) residual quantiles by default so heat-pump variance is not
+double-counted. A histogram fit failure is recorded in the job summary and
+leaves the scalar model and any previous live model usable.
 
 When configured, the controller fetches and caches the Open-Meteo series
 automatically in the background. It checks about every ten minutes, refreshes

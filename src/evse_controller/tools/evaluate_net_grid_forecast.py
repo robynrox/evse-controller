@@ -32,7 +32,7 @@ import json
 import math
 import statistics
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional, Sequence
@@ -83,6 +83,9 @@ class FittedComponents:
     house_profile: dict[int, float]
     house_overall: float
     residual_quantiles: dict[str, float]
+    non_heat_residual_quantiles: dict[str, float] = field(
+        default_factory=dict
+    )
 
 
 def _percentile(values: Sequence[float], fraction: float) -> float:
@@ -387,6 +390,7 @@ def fit_components(
         records, lambda record: record.house_kw
     )
     residuals = []
+    non_heat_residuals = []
     for record in records:
         solar_pred = solar_model.predict(record.when, record.gti_wm2)
         heat_pred = (
@@ -402,8 +406,16 @@ def fit_components(
             record.house_kw
             - (baseload_pred + heat_pred - solar_pred)
         )
+        non_heat_residuals.append(
+            (record.baseload_kw - record.solar_kw)
+            - (baseload_pred - solar_pred)
+        )
     residual_quantiles = {
         str(fraction): _percentile(residuals, fraction)
+        for fraction in (0.1, 0.3, 0.5, 0.7, 0.9)
+    }
+    non_heat_residual_quantiles = {
+        str(fraction): _percentile(non_heat_residuals, fraction)
         for fraction in (0.1, 0.3, 0.5, 0.7, 0.9)
     }
     return FittedComponents(
@@ -414,6 +426,7 @@ def fit_components(
         house_profile=house_profile,
         house_overall=house_overall,
         residual_quantiles=residual_quantiles,
+        non_heat_residual_quantiles=non_heat_residual_quantiles,
     )
 
 
@@ -439,6 +452,9 @@ def component_model_dict(
         },
         "baseload_overall_kw": fitted.baseload_overall,
         "residual_quantiles_kw": fitted.residual_quantiles,
+        "non_heat_residual_quantiles_kw": (
+            fitted.non_heat_residual_quantiles
+        ),
         "training_end": training_end,
         "test_start": test_start,
         "fit_mode": fit_mode,
@@ -448,7 +464,7 @@ def component_model_dict(
     if heatpump_histogram_model is not None:
         payload["heatpump_histogram_model"] = heatpump_histogram_model
         payload["heatpump_histogram_enabled"] = True
-        payload["heatpump_histogram_residual_mode"] = "none"
+        payload["heatpump_histogram_residual_mode"] = "non_heat"
     return payload
 
 

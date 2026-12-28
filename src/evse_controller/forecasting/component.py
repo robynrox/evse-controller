@@ -37,7 +37,10 @@ class ComponentLoadModel:
             HeatPumpHistogramModel
         ] = None,
         histogram_enabled: bool = True,
-        histogram_residual_mode: str = "none",
+        histogram_residual_mode: str = "non_heat",
+        non_heat_residual_quantiles_kw: Optional[
+            Mapping[str, float]
+        ] = None,
     ):
         self.baseload_profile_kw = {
             int(slot): float(value)
@@ -50,14 +53,22 @@ class ComponentLoadModel:
             str(key): float(value)
             for key, value in residual_quantiles_kw.items()
         }
+        self.non_heat_residual_quantiles_kw = {
+            str(key): float(value)
+            for key, value in (
+                non_heat_residual_quantiles_kw or {}
+            ).items()
+        }
         self.timezone = timezone
         if histogram_residual_mode not in (
             "none",
             "median",
             "convolve",
+            "non_heat",
         ):
             raise ValueError(
-                "histogram_residual_mode must be none, median or convolve"
+                "histogram_residual_mode must be none, median, "
+                "convolve or non_heat"
             )
         self.histogram_enabled = bool(histogram_enabled)
         self.heatpump_histogram_model = (
@@ -102,11 +113,16 @@ class ComponentLoadModel:
             residual_quantiles_kw=(
                 payload.get("residual_quantiles_kw") or {}
             ),
+            non_heat_residual_quantiles_kw=(
+                payload.get("non_heat_residual_quantiles_kw") or {}
+            ),
             timezone=str(payload.get("timezone", "Europe/London")),
             heatpump_histogram_model=histogram_model,
             histogram_enabled=histogram_enabled,
             histogram_residual_mode=str(
-                payload.get("heatpump_histogram_residual_mode", "none")
+                payload.get(
+                    "heatpump_histogram_residual_mode", "non_heat"
+                )
             ),
         )
         model.histogram_error = histogram_error
@@ -164,7 +180,13 @@ class ComponentLoadModel:
                 (shift + kw + median, weight)
                 for kw, weight in heat_samples
             )
-        residuals = list(self.residual_quantiles_kw.values()) or [0.0]
+        if self.histogram_residual_mode == "non_heat":
+            residual_map = self.non_heat_residual_quantiles_kw
+        else:
+            residual_map = self.residual_quantiles_kw
+        residuals = list(residual_map.values()) or list(
+            self.residual_quantiles_kw.values()
+        ) or [0.0]
         residual_weight = 1.0 / len(residuals)
         combined: dict[float, float] = {}
         for kw, weight in heat_samples:
@@ -194,7 +216,10 @@ class ComponentLoadModel:
                 when, temperature_c, trailing_temperature_c
             )
             if heat_samples:
-                if self.histogram_residual_mode == "convolve":
+                if self.histogram_residual_mode in (
+                    "convolve",
+                    "non_heat",
+                ):
                     samples = self._histogram_samples(
                         when,
                         temperature_c,
