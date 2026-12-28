@@ -604,7 +604,7 @@ python -m evse_controller.tools.fetch_weather_history \
 This uses Open-Meteo's Historical Forecast API, which stitches the first hours
 of successive forecast runs into a continuous series. It is the right archive
 for testing forecast-driven models, but it is not a fixed lead-time forecast;
-use the Previous Runs API later if we need to measure skill at 1–7 days ahead.
+use the Previous Runs comparison tool below for day-ahead/day-2 skill.
 By default it uses `weather.forecast_model` from config; pass `--model` (or
 `--forecast-model`) to override it. Its per-day cache lives under
 `data/state/weather_forecast_history/`, or a model-named subdirectory when a
@@ -613,6 +613,26 @@ non-`best_match` model or multi-model average is selected.
 The fetch tool also accepts `--latitude`, `--longitude`, `--panel-azimuth`
 and `--panel-tilt` when running against a copied dataset without the
 production weather configuration.
+
+To compare fixed-lead forecast models and multi-model blends:
+
+```bash
+python -m evse_controller.tools.compare_solar_forecast_models \
+    --candidate best_match \
+    --candidate ecmwf_aifs025_single \
+    --candidate ecmwf_aifs025_single+ecmwf_ifs025+icon_seamless \
+    --output-dir data/analysis/solar_forecast_model_comparison
+```
+
+It fetches Open-Meteo Previous Runs hourly forecasts for each model, caches
+one JSON file per model under `data/state/weather_previous_runs/`, and
+evaluates each candidate or `+` blend against `weather_history.csv.gz` and
+the InfluxDB solar series (`influx_analysis.csv.gz`). Calibration is
+leave-one-month-out and uses the selected `weather.solar_shading_model`
+(`scalar` or `direct_diffuse`). It writes `summary.json` and
+`evaluation.csv`; use `--leads 1,2`, `--start`/`--end`, `--refresh` and the
+usual geometry/array flags as needed. The default candidates cover
+`best_match`, the key ECMWF/ICON models and their three-model blend.
 
 #### Heat-pump service schedule
 The optional `heatpump_schedule` config section (shown as its own heading on

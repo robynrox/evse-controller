@@ -64,6 +64,24 @@ weather:
 Non-default historical-forecast caches use a model-named subdirectory so
 existing `best_match` caches are not mixed with new model data.
 
+Reproduce or extend the fixed-lead comparison with the committed tool:
+
+```bash
+python -m evse_controller.tools.compare_solar_forecast_models \
+    --candidate best_match \
+    --candidate ecmwf_aifs025_single \
+    --candidate ecmwf_aifs025_single+ecmwf_ifs025+icon_seamless \
+    --output-dir data/analysis/solar_forecast_model_comparison
+```
+
+It fetches/caches Previous Runs forecasts under
+`data/state/weather_previous_runs/`, evaluates leave-one-month-out
+calibration with either solar shading model, and writes `summary.json` and
+`evaluation.csv`. The tool calibrates on the same fixed-lead data it
+evaluates rather than on near-analysis historical-forecast fields, so its
+absolute MAE can differ slightly from the production-mirroring table above;
+the candidate ranking agrees.
+
 ## Direct/diffuse shading model
 
 The follow-up direct/diffuse shading model decomposes forecast tilted

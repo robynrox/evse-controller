@@ -226,6 +226,12 @@ class Config:
         return get_data_dir() / "state" / "weather_forecast_history"
 
     @property
+    def WEATHER_PREVIOUS_RUNS_DIR(self):
+        """Per-model cached fixed-lead Open-Meteo previous-runs forecasts."""
+        self._ensure_initialized()
+        return get_data_dir() / "state" / "weather_previous_runs"
+
+    @property
     def WEATHER_FORECAST_SNAPSHOT_DIR(self):
         """Live Open-Meteo forecast snapshots archived with fetch times."""
         self._ensure_initialized()

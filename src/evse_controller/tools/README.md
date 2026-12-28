@@ -10,6 +10,20 @@ This directory contains standalone utility scripts for the EVSE controller proje
 - **Dependencies**: Requires additional dependencies (see `octopus_intelligent_fetcher_requirements.txt`)
 - **Documentation**: See `OCTOPUS_FETCHER_README.md` in the project root for detailed usage instructions
 
+### Solar Forecast Model Comparison
+- **File**: `compare_solar_forecast_models.py`
+- **Purpose**: Fetches fixed-lead Open-Meteo Previous Runs forecasts, compares
+  single models and `+` blends against observed irradiance and measured solar
+  output using leave-one-month-out calibration, and writes `summary.json` and
+  `evaluation.csv`
+- **Usage**:
+  ```bash
+  python -m evse_controller.tools.compare_solar_forecast_models \
+      --candidate best_match \
+      --candidate ecmwf_aifs025_single+ecmwf_ifs025+icon_seamless \
+      --output-dir data/analysis/solar_forecast_model_comparison
+  ```
+
 ### InfluxDB Export Tool
 - **File**: `export_influxdb.py`
 - **Purpose**: Exports power logging data from InfluxDB to compressed CSV and JSON files

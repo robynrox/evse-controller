@@ -1321,6 +1321,13 @@ class TestWeatherConfig:
         config.WEATHER_SOLAR_SHADING_MODEL = "unknown"
         assert config.WEATHER_SOLAR_SHADING_MODEL == "scalar"
 
+    def test_previous_runs_cache_directory_is_configured(self):
+        config = self._config()
+
+        assert config.WEATHER_PREVIOUS_RUNS_DIR.name == (
+            "weather_previous_runs"
+        )
+
 
 class TestPriceTiers:
     """The preset carries windows; the six prices are normally the only edit."""
