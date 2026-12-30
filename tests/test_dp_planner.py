@@ -165,17 +165,36 @@ def test_policy_only_uses_integer_currents_within_the_wallbox_limit(limit):
     policy = p.policy(slots, 50.0)
     options = p.options(policy, 0, 100)
 
-    charge = [
-        option.current_a for option in options if option.kind == "charge"
+    charge_options = [
+        option for option in options if option.kind == "charge"
     ]
+    charge = [option.current_a for option in charge_options]
     discharge = [
         option.current_a
         for option in options
         if option.kind == "discharge"
     ]
 
+    # Pure charging is full current with integer stop targets, not a set of
+    # intermediate fixed-current arcs.
+    assert charge
+    assert set(charge) == {float(limit)}
+    stop_targets = sorted(
+        option.stop_soc_percent
+        for option in charge_options
+        if option.stop_soc_percent is not None
+    )
+    assert stop_targets
+    assert all(target.is_integer() for target in stop_targets)
+    assert stop_targets == list(
+        range(51, 51 + len(stop_targets))
+    )
+    assert any(
+        option.stop_soc_percent is None for option in charge_options
+    )
+    assert len(charge_options) < limit
+
     expected = [float(value) for value in range(3, limit + 1)]
-    assert sorted(charge) == expected
     assert sorted(discharge) == expected
     assert all(value.is_integer() for value in charge + discharge)
 
@@ -308,32 +327,78 @@ def test_fixed_templates_are_unique_per_soc_step():
     assert len(keys) == len(set(keys))
 
 
-def test_fixed_charge_dedupe_keeps_the_highest_current_per_soc_step():
-    p = DpPlanner(
-        capacity_kwh=44.25,
-        soc_step_percent=0.1,
-        min_current_a=3.0,
-        target_soc_percent=90.0,
-    )
-    templates = [
-        template
-        for template in p._plan_templates(
-            slot(0, max_charge=16.0, max_discharge=16.0)
-        )
-        if template.kind == "charge"
-    ]
-    charge_by_steps = {
-        template.delta_steps: template.current_a
-        for template in templates
-    }
+def test_pure_charge_arcs_use_full_current_and_integer_stop_targets():
+    p = planner()  # 10 A max, 36 kWh, LinearModel at 0.9 efficiency
+    slots = [slot(0, import_p=10.0, export_p=50.0, load_kw=0.0)]
+    policy = p.policy(slots, 50.0)
+    options = p.options(policy, 0, 100)
+    charges = [option for option in options if option.kind == "charge"]
 
-    # 15 A and 16 A both round to 3.1%; keep 16 A because it delivers more
-    # actual energy at no worse charging efficiency.  Likewise 14 A over 13 A
-    # for the 3.0% step.
-    assert charge_by_steps[31] == pytest.approx(16.0)
-    assert charge_by_steps[30] == pytest.approx(14.0)
-    assert 15.0 not in charge_by_steps.values()
-    assert 13.0 not in charge_by_steps.values()
+    # 10 A adds 3.0% in half an hour, so the pure charge options are stop at
+    # 51%, stop at 52%, or the full-slot charge to 53%.
+    assert [option.stop_soc_percent for option in charges] == [
+        51.0,
+        52.0,
+        None,
+    ]
+    assert all(option.current_a == pytest.approx(10.0) for option in charges)
+    by_stop = {option.stop_soc_percent: option for option in charges}
+    assert by_stop[51.0].soc_after == pytest.approx(51.0)
+    assert by_stop[52.0].soc_after == pytest.approx(52.0)
+    assert by_stop[None].soc_after == pytest.approx(53.0)
+    # Partial-slot energy and cost scale with the amount added.
+    assert by_stop[51.0].immediate_cost_p == pytest.approx(
+        by_stop[None].immediate_cost_p / 3.0
+    )
+    assert by_stop[52.0].immediate_cost_p == pytest.approx(
+        2.0 * by_stop[None].immediate_cost_p / 3.0
+    )
+    assert by_stop[51.0].charge_fraction == pytest.approx(1.0 / 3.0)
+    assert by_stop[52.0].charge_fraction == pytest.approx(2.0 / 3.0)
+    assert by_stop[None].charge_fraction == pytest.approx(1.0)
+
+
+def test_pure_charge_arcs_stop_at_the_charge_cap_near_full():
+    p = planner(target_soc_percent=None)
+    slots = [slot(0, import_p=10.0, export_p=0.0, load_kw=0.0)]
+    policy = p.policy(slots, 96.0)
+    charge_options = [
+        option
+        for option in p.options(policy, 0, 192)
+        if option.kind == "charge"
+    ]
+    stop = {option.stop_soc_percent: option for option in charge_options}
+    assert 97.0 in stop
+    assert stop[97.0].soc_after == pytest.approx(97.0)
+    assert stop[97.0].current_a == pytest.approx(10.0)
+    # The full-slot arc would cross the cap and is rejected; the 97% target
+    # remains reachable as a partial-slot charge.
+    assert None not in stop
+
+
+def test_charge_targets_do_not_grid_charge_into_free_solar_headroom():
+    p = planner(
+        target_soc_percent=None,
+        charge_cap_percent=97.0,
+        terminal_energy_value_p_per_kwh=30.0,
+    )
+    slots = [slot(0, import_p=5.0, export_p=0.0, load_kw=0.5, max_charge=16.0)]
+    for index in range(1, 5):
+        slots.append(
+            slot(
+                index,
+                import_p=5.0,
+                export_p=0.0,
+                load_kw=-3.0,
+                max_charge=16.0,
+            )
+        )
+
+    result = p.plan(slots, 92.0)
+
+    assert result.final_soc == pytest.approx(97.0)
+    assert result.actions[0].kind != "charge"
+    assert any(action.kind == "follow_solar" for action in result.actions)
 
 
 class _UnprunedPlanner(DpPlanner):

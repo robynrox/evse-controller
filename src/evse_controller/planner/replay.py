@@ -129,6 +129,8 @@ def action_to_dict(action: PlannerAction) -> dict:
         "current_max_a": action.current_max_a,
         "follow": action.follow,
         "horizon_index": action.horizon_index,
+        "stop_soc_percent": action.stop_soc_percent,
+        "charge_fraction": round(action.charge_fraction, 4),
     }
 
 

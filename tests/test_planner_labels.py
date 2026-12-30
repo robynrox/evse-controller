@@ -6,6 +6,17 @@ from evse_controller.planner.labels import action_label
 def test_fixed_actions_show_the_integer_current():
     assert action_label({"kind": "charge", "current_a": 11.0}) == "Charge 11A"
     assert (
+        action_label(
+            {
+                "kind": "charge",
+                "current_a": 16.0,
+                "commanded_current_a": 16,
+                "stop_soc_percent": 90.0,
+            }
+        )
+        == "Charge 16A to 90%"
+    )
+    assert (
         action_label({"kind": "discharge", "current_a": -7.0})
         == "Discharge 7A"
     )

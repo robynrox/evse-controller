@@ -4,7 +4,7 @@ The planner works on half-hour slots and an integer grid of SoC states.  For
 each slot it evaluates three action classes:
 
 * idle;
-* charge at an integer commanded current;
+* charge at full current, optionally stopping at an integer SoC target;
 * discharge at an integer commanded current.
 
 The AC power and efficiency at each current come from the measured
@@ -132,6 +132,11 @@ class PlannerAction:
     follow: bool = False
     floor_current_a: Optional[float] = None
     horizon_index: int = -1
+    #: For a pure charge arc, the integer SoC at which to stop charging.
+    #: ``None`` charges for the whole slot.
+    stop_soc_percent: Optional[float] = None
+    #: Fraction of the half-hour slot spent charging (1.0 for a full slot).
+    charge_fraction: float = 1.0
 
     @property
     def commanded_current_a(self) -> Optional[int]:
@@ -182,6 +187,8 @@ class PolicyOption:
     feasible: bool = True
     reason: str = ""
     comfort_cost_p: float = 0.0
+    stop_soc_percent: Optional[float] = None
+    charge_fraction: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -241,6 +248,10 @@ class _ActionTemplate:
     follow: bool = False
     floor_current_a: Optional[float] = None
     gate_w: Optional[float] = None
+    #: For a pure charge arc, the integer SoC at which charging stops.
+    stop_soc_percent: Optional[float] = None
+    #: Fraction of the half-hour slot spent charging (1.0 for a full slot).
+    charge_fraction: float = 1.0
     #: SoC steps lost or gained outside the Wallbox action in this slot.
     exogenous_steps: int = 0
 
@@ -273,6 +284,7 @@ class DpPlanner:
         hybrid_penalty_p: float = 0.0,
         hybrid_unconditional: bool = False,
         fixed_discharge_max_only: bool = False,
+        charge_to_integer_targets: bool = True,
         soft_soc_floor_percent: Optional[float] = None,
         soft_soc_ceiling_percent: Optional[float] = None,
         soft_soc_low_penalty_p_per_percent: float = 0.0,
@@ -361,6 +373,12 @@ class DpPlanner:
         # for controlled export candidates but create near-tied duplicates of
         # floor-follow actions and cannot represent sub-slot load spikes.
         self.fixed_discharge_max_only = bool(fixed_discharge_max_only)
+        # Pure grid charging uses full current and can stop at an integer SoC.
+        # Intermediate fixed charge currents are replaced by those stop
+        # targets; solar and bidirectional follow arcs remain separate.
+        self.charge_to_integer_targets = bool(charge_to_integer_targets)
+        self._charge_to_slot_cache: dict = {}
+        self._charge_to_state_cache: dict = {}
         if soft_soc_floor_percent is not None and not (
             0.0 <= float(soft_soc_floor_percent) <= 100.0
         ):
@@ -465,8 +483,8 @@ class DpPlanner:
             for state, base_cost in enumerate(dp):
                 if not math.isfinite(base_cost):
                     continue
-                for template in self._templates_for_state_cached(
-                    templates, state, lower, upper, state_cache
+                for template in self._state_candidates_cached(
+                    templates, slot, state, lower, upper, state_cache
                 ):
                     next_state = self._feasible_next_state(
                         state, template
@@ -672,8 +690,9 @@ class DpPlanner:
                 best_template = None
                 best_next = None
                 state_reachable = False
-                for template in self._templates_for_state_cached(
-                    templates, state, lower, upper, state_cache
+                for template in self._state_candidates_cached(
+                    templates, horizon[index], state, lower, upper,
+                    state_cache,
                 ):
                     next_state = self._feasible_next_state(
                         state, template
@@ -746,8 +765,9 @@ class DpPlanner:
                             self._state_band_thresholds(surety_templates)
                         )
                     candidates = []
-                    for candidate in self._templates_for_state_cached(
+                    for candidate in self._state_candidates_cached(
                         surety_templates,
+                        horizon[index],
                         state,
                         surety_lower,
                         surety_upper,
@@ -822,11 +842,14 @@ class DpPlanner:
                     follow=template.follow,
                     floor_current_a=template.floor_current_a,
                     gate_w=template.gate_w,
+                    stop_soc_percent=template.stop_soc_percent,
+                    charge_fraction=template.charge_fraction,
                 )
 
                 mode_best: dict[str, float] = {}
-                for candidate in self._templates_for_state_cached(
-                    templates, state, lower, upper, state_cache
+                for candidate in self._state_candidates_cached(
+                    templates, horizon[index], state, lower, upper,
+                    state_cache,
                 ):
                     candidate_next = self._feasible_next_state(
                         state, candidate
@@ -908,6 +931,8 @@ class DpPlanner:
                         follow=template.follow,
                         floor_current_a=template.floor_current_a,
                         horizon_index=slot.horizon_index,
+                        stop_soc_percent=template.stop_soc_percent,
+                        charge_fraction=template.charge_fraction,
                     )
                 )
                 state = next_state
@@ -955,9 +980,13 @@ class DpPlanner:
             return ()
         if not (0 <= state_index <= self._state_count):
             return ()
-        templates = self._templates_for_state(
-            self._action_templates(policy.slots[slot_index]),
-            state_index,
+        slot = policy.slots[slot_index]
+        raw_templates = self._action_templates(slot)
+        base_templates = self._templates_for_state(
+            raw_templates, state_index
+        )
+        templates = self._with_charge_to(
+            raw_templates, slot, state_index, base_templates
         )
         options = []
         for template in templates:
@@ -993,6 +1022,8 @@ class DpPlanner:
                     follow=template.follow,
                     floor_current_a=template.floor_current_a,
                     gate_w=template.gate_w,
+                    stop_soc_percent=template.stop_soc_percent,
+                    charge_fraction=template.charge_fraction,
                 )
             )
         options.sort(key=lambda option: option.policy_cost_p)
@@ -1419,6 +1450,165 @@ class DpPlanner:
             cache[key] = cached
         return cached
 
+    def _state_candidates_cached(
+        self,
+        templates: list[_ActionTemplate],
+        slot: PlannerSlot,
+        state: int,
+        lower: tuple[float, ...],
+        upper: tuple[float, ...],
+        cache: dict,
+    ) -> list[_ActionTemplate]:
+        base = self._templates_for_state_cached(
+            templates, state, lower, upper, cache
+        )
+        return self._with_charge_to(templates, slot, state, base)
+
+    def max_charge_gain_percent(self, slot: PlannerSlot) -> float:
+        """Full-slot SoC gain at the maximum commandable charge current."""
+        currents = self._currents(slot.max_charge_current_a)
+        if not currents:
+            return 0.0
+        template = self._template_for_current(
+            slot, float(currents[-1]), charge=True
+        )
+        return max(0.0, template.delta_soc)
+
+    def _charge_to_slot_context(self, slot: PlannerSlot):
+        """Cached per-slot constants for stop-at-SoC charge arcs."""
+        if slot in self._charge_to_slot_cache:
+            return self._charge_to_slot_cache[slot]
+        context = None
+        if slot.forced is None:
+            currents = self._currents(slot.max_charge_current_a)
+            if currents:
+                max_template = self._template_for_current(
+                    slot, float(currents[-1]), charge=True
+                )
+                if (
+                    max_template.delta_steps > 0
+                    and max_template.stored_kwh > 0
+                ):
+                    samples = slot.load_samples or (
+                        (slot.load_kw, 1.0),
+                    )
+                    ac_kw = float(max_template.ac_power_kw)
+                    idle_cost = sum(
+                        weight * self._grid_energy_cost_at(
+                            slot, load_kw, 0.0
+                        )
+                        for load_kw, weight in samples
+                    )
+                    incremental_cost = sum(
+                        weight * (
+                            self._grid_energy_cost_at(
+                                slot, load_kw, ac_kw
+                            )
+                            - self._grid_energy_cost_at(
+                                slot, load_kw, 0.0
+                            )
+                        )
+                        for load_kw, weight in samples
+                    )
+                    context = (
+                        max_template,
+                        idle_cost,
+                        incremental_cost,
+                    )
+        self._charge_to_slot_cache[slot] = context
+        return context
+
+    def _charge_to_extras(
+        self, slot: PlannerSlot, state: int
+    ) -> list[_ActionTemplate]:
+        """Cached stop-at-integer-SoC charge arcs for one slot/state."""
+        key = (slot, state)
+        if key in self._charge_to_state_cache:
+            extras = self._charge_to_state_cache[key]
+        else:
+            context = self._charge_to_slot_context(slot)
+            extras: list[_ActionTemplate] = []
+            if context is not None:
+                max_template, idle_cost, incremental_cost = context
+                state_soc = state * self.soc_step_percent
+                if state_soc < self.charge_cap_percent - 1e-9 and not (
+                    self.max_charge_below_percent is not None
+                    and state_soc < self.max_charge_below_percent - 1e-9
+                ):
+                    max_reachable = (
+                        state_soc + max_template.delta_soc
+                    )
+                    first = int(math.floor(state_soc + 1e-9)) + 1
+                    last = min(
+                        int(self.charge_cap_percent + 1e-9),
+                        int(math.ceil(max_reachable - 1e-9)) - 1,
+                    )
+                    for target in range(first, last + 1):
+                        target_state = self._clamp_state(
+                            int(round(target / self.soc_step_percent))
+                        )
+                        if target_state <= state:
+                            continue
+                        delta_soc = (
+                            target_state * self.soc_step_percent
+                            - state_soc
+                        )
+                        if delta_soc <= 1e-9:
+                            continue
+                        stored_kwh = (
+                            delta_soc / 100.0 * self.capacity_kwh
+                        )
+                        fraction = (
+                            stored_kwh / max_template.stored_kwh
+                        )
+                        if fraction <= 1e-9:
+                            continue
+                        fraction = min(1.0, fraction)
+                        cost_p = (
+                            idle_cost
+                            + fraction * incremental_cost
+                            + self.degradation_p_per_kwh * stored_kwh
+                        )
+                        extras.append(
+                            _ActionTemplate(
+                                kind="charge",
+                                current_a=max_template.current_a,
+                                ac_power_kw=max_template.ac_power_kw,
+                                stored_kwh=stored_kwh,
+                                delta_soc=delta_soc,
+                                delta_steps=target_state - state,
+                                cost_p=cost_p,
+                                session=slot.session,
+                                stop_soc_percent=float(target),
+                                charge_fraction=fraction,
+                            )
+                        )
+            self._charge_to_state_cache[key] = extras
+        return extras
+
+    def _with_charge_to(
+        self,
+        templates: list[_ActionTemplate],
+        slot: PlannerSlot,
+        state: int,
+        base: list[_ActionTemplate],
+    ) -> list[_ActionTemplate]:
+        """Add stop-at-integer-SoC full-current charge arcs for one state.
+
+        The arc charges at the slot's maximum current and stops once the
+        target SoC is reached, possibly part-way through the slot.  Cost and
+        stored energy are scaled by the fraction of the slot needed; the
+        remaining part is idle.  A full-slot max-current arc is kept
+        separately so a slot is never left partly unused merely because the
+        next integer target is beyond its reach.
+        """
+        if not self.charge_to_integer_targets or slot.forced is not None:
+            return base
+        if not any(template.kind == "charge" for template in base):
+            return base
+        extras = self._charge_to_extras(slot, state)
+        return base + extras if extras else base
+
     def _templates_for_state(
         self,
         templates: list[_ActionTemplate],
@@ -1825,7 +2015,12 @@ class DpPlanner:
         rounded to the state grid, exactly as the executor sees it.
         """
         templates: list[_ActionTemplate] = []
-        for current in self._currents(slot.max_charge_current_a):
+        charge_currents = self._currents(slot.max_charge_current_a)
+        if self.charge_to_integer_targets and charge_currents:
+            # Full-slot charging is the only fixed charge arc; partial charge
+            # targets are generated per state by _with_charge_to().
+            charge_currents = [charge_currents[-1]]
+        for current in charge_currents:
             templates.append(
                 self._template_for_current(
                     slot, float(current), charge=True
@@ -1982,8 +2177,8 @@ class DpPlanner:
             lower, upper = self._state_band_thresholds(templates)
             state_cache: dict = {}
             candidates = []
-            for template in self._templates_for_state_cached(
-                templates, state, lower, upper, state_cache
+            for template in self._state_candidates_cached(
+                templates, slot, state, lower, upper, state_cache
             ):
                 next_state = self._feasible_next_state(state, template)
                 if next_state is None:
@@ -2025,6 +2220,8 @@ class DpPlanner:
                     follow=best_template.follow,
                     floor_current_a=best_template.floor_current_a,
                     horizon_index=slot.horizon_index,
+                    stop_soc_percent=best_template.stop_soc_percent,
+                    charge_fraction=best_template.charge_fraction,
                 )
             )
             total_cost += best_template.cost_p
@@ -2066,6 +2263,8 @@ class DpPlanner:
                     follow=template.follow,
                     floor_current_a=template.floor_current_a,
                     horizon_index=slots[index].horizon_index,
+                    stop_soc_percent=template.stop_soc_percent,
+                    charge_fraction=template.charge_fraction,
                 )
             )
             state = previous

@@ -124,6 +124,9 @@ def _build_planner(params: dict) -> DpPlanner:
         fixed_discharge_max_only=bool(
             params.get("fixed_discharge_max_only", False)
         ),
+        charge_to_integer_targets=bool(
+            params.get("charge_to_integer_targets", True)
+        ),
         soft_soc_floor_percent=(
             None if soft_floor is None else float(soft_floor)
         ),

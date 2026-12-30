@@ -751,6 +751,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._dp_plan_revision = 0
         self._dp_control_context = None
         self._dp_requirements_signature = None
+        self._dp_slot_stop_reached = False
         self._last_dp_blocked = False
         self._last_live_override = None
         self._follow_gate_voltage = 240.0
@@ -1166,6 +1167,44 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             return max(0, int(commanded))
         return max(0, int(round(float(action.get("current_a") or 0.0))))
 
+    @staticmethod
+    def _dp_charge_stop_target(
+        action: Mapping[str, Any]
+    ) -> Optional[float]:
+        """Integer SoC stop target for a pure charge arc, if it has one."""
+        if str(action.get("kind") or "") != "charge":
+            return None
+        try:
+            target = float(action.get("stop_soc_percent"))
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(target) or not 0.0 <= target <= 100.0:
+            return None
+        return target
+
+    def _dp_charge_target_reached(
+        self,
+        state,
+        action: Mapping[str, Any],
+    ) -> bool:
+        """Whether the validated BMS SoC has reached a charge stop target.
+
+        The planner uses the smooth estimator for its transition maths, but
+        the physical stop guard uses the BMS report, matching the hard charge
+        cap and discharge floor guards.
+        """
+        target = self._dp_charge_stop_target(action)
+        if target is None:
+            return False
+        battery = getattr(state, "battery_level", -1)
+        try:
+            battery_value = float(battery)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(battery_value) or battery_value < 0.0:
+            return False
+        return battery_value >= target - 1e-9
+
     def _dp_action_range(
         self, action: Mapping[str, Any]
     ) -> tuple[int, int]:
@@ -1182,11 +1221,17 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             return ControlState.DORMANT, None, None, "DP: Idle"
         if kind == "charge":
             amps = self._dp_action_amps(action)
+            stop_soc = self._dp_charge_stop_target(action)
+            reason = (
+                f"DP: Charge {amps}A to {stop_soc:.0f}%"
+                if stop_soc is not None
+                else f"DP: Charge {amps}A"
+            )
             return (
                 ControlState.CHARGE,
                 amps,
                 amps,
-                f"DP: Charge {amps}A",
+                reason,
             )
         if kind == "discharge":
             amps = self._dp_action_amps(action)
@@ -1253,6 +1298,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._dp_slot_key = None
         self._dp_slot_action = None
         self._dp_slot_plan_revision = None
+        self._dp_slot_stop_reached = False
 
     def note_control_event(self, reason: str = "") -> None:
         """Invalidate the committed DP action after an external control change."""
@@ -1360,6 +1406,12 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                         "follow": option.follow,
                         "floor_current_a": option.floor_current_a,
                         "gate_w": option.gate_w,
+                        "stop_soc_percent": getattr(
+                            option, "stop_soc_percent", None
+                        ),
+                        "charge_fraction": getattr(
+                            option, "charge_fraction", 1.0
+                        ),
                     }
 
         action = self._dp_action_for_slot(
@@ -1397,6 +1449,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             self._dp_slot_key = slot_key
             self._dp_slot_action = dict(action)
             self._dp_slot_plan_revision = revision
+            self._dp_slot_stop_reached = False
         self._last_dp_action = dict(action)
         return self._dp_action_control(action)
 
@@ -1832,6 +1885,13 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         if self._dp_control_enabled:
             if self._last_live_override is not None:
                 return f"Live: {self._last_live_override.reason}"
+            if self._dp_slot_stop_reached:
+                target = self._dp_charge_stop_target(
+                    self._dp_slot_action or {}
+                )
+                if target is not None:
+                    return f"DP: Charge stopped at {target:.0f}%"
+                return "DP: Charge stopped at SoC target"
             if self._last_dp_blocked:
                 if self._dp_slot_action is not None:
                     return "DP action stopped by SoC guard"
@@ -2824,6 +2884,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             bool(action.get("follow")),
             rounded(action.get("floor_current_a")),
             rounded(action.get("gate_w")),
+            rounded(action.get("stop_soc_percent")),
             readiness_phase,
         )
         if key == getattr(self, "_last_live_action_key", None):
@@ -2839,6 +2900,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             "follow": bool(action.get("follow")),
             "floor_current_a": rounded(action.get("floor_current_a")),
             "gate_w": rounded(action.get("gate_w")),
+            "stop_soc_percent": rounded(action.get("stop_soc_percent")),
             "soc": soc,
             "target_soc": target_soc,
             "readiness_phase": readiness_phase,
@@ -3971,6 +4033,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             "fixed_discharge_max_only": (
                 self._hybrid_discharge_mode == "aggressive"
             ),
+            "charge_to_integer_targets": True,
             "soft_soc_enabled": bool(config.SOFT_SOC_ENABLED),
             # Record the configured band even when the penalty is disabled,
             # so an off run can be measured against the same band.
@@ -4057,6 +4120,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     "follow": action.follow,
                     "floor_current_a": action.floor_current_a,
                     "horizon_index": action.horizon_index,
+                    "stop_soc_percent": action.stop_soc_percent,
+                    "charge_fraction": round(
+                        action.charge_fraction, 4
+                    ),
                 }
                 for action in result.actions
             ],
@@ -10905,6 +10972,31 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             self._last_dp_blocked = True
             return result
         action = self._last_dp_action
+        if self._dp_slot_stop_reached:
+            target = self._dp_charge_stop_target(
+                self._dp_slot_action or {}
+            )
+            self._last_dp_action = None
+            reason = (
+                f"DP: Charge stopped at {target:.0f}%"
+                if target is not None
+                else "DP: Charge stopped at SoC target"
+            )
+            return ControlState.DORMANT, None, None, reason
+        if action and self._dp_charge_target_reached(state, action):
+            target = self._dp_charge_stop_target(action)
+            self._dp_slot_stop_reached = True
+            self._last_dp_action = None
+            debug(
+                "IOCTGO_AGILEOUT: DP charge reached stop target "
+                f"{target:.0f}% (BMS {getattr(state, 'battery_level', -1)})"
+            )
+            return (
+                ControlState.DORMANT,
+                None,
+                None,
+                f"DP: Charge stopped at {target:.0f}%",
+            )
         if action and self._dp_action_blocked(state, action):
             debug(
                 "IOCTGO_AGILEOUT: DP action blocked by the SoC guard; "

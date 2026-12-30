@@ -74,7 +74,9 @@ def _min_current_magnitude(*values) -> Optional[float]:
     return min(positive) if positive else None
 
 
-def _fmt_action_current(kind, value, minimum=None, maximum=None) -> str:
+def _fmt_action_current(
+    kind, value, minimum=None, maximum=None, stop_soc=None
+) -> str:
     if kind in (
         "follow_house_conservative",
         "follow_house_aggressive",
@@ -89,7 +91,10 @@ def _fmt_action_current(kind, value, minimum=None, maximum=None) -> str:
         if minimum < 0 < maximum:
             return f"{minimum:+.0f}…{maximum:+.0f} A"
         return f"{minimum:.0f}–{maximum:.0f} A"
-    return _fmt_current(value)
+    current = _fmt_current(value)
+    if kind == "charge" and stop_soc is not None:
+        return f"{current} → {float(stop_soc):.0f}%"
+    return current
 
 
 def _mode_label(kind: Optional[str]) -> str:
@@ -400,6 +405,9 @@ def _build_context(run: dict) -> RunContext:
             ),
             fixed_discharge_max_only=bool(
                 params.get("fixed_discharge_max_only", False)
+            ),
+            charge_to_integer_targets=bool(
+                params.get("charge_to_integer_targets", True)
             ),
             soft_soc_floor_percent=soft_floor,
             soft_soc_ceiling_percent=soft_ceiling,
@@ -713,6 +721,9 @@ def _path_rows(ctx: RunContext) -> list[dict]:
                     "current_max_a": _number(
                         action.get("current_max_a")
                     ),
+                    "stop_soc_percent": _number(
+                        action.get("stop_soc_percent")
+                    ),
                     "import_p": slot.import_p,
                     "export_p": slot.export_p,
                     "import_price_known": slot.import_price_known,
@@ -744,6 +755,9 @@ def _path_rows(ctx: RunContext) -> list[dict]:
                 "current_a": action.current_a,
                 "current_min_a": action.current_min_a,
                 "current_max_a": action.current_max_a,
+                "stop_soc_percent": getattr(
+                    action, "stop_soc_percent", None
+                ),
                 "import_p": slot.import_p,
                 "export_p": slot.export_p,
                 "import_price_known": slot.import_price_known,
@@ -779,10 +793,20 @@ def _selected_slot(ctx: RunContext, requested: Optional[str]) -> int:
     return 0
 
 
-def _mode_color(kind: str, current: float, max_current: float) -> str:
+def _mode_color(
+    kind: str,
+    current: float,
+    max_current: float,
+    *,
+    charge_fraction: Optional[float] = None,
+) -> str:
     strength = 0.35
     if max_current > 0:
         strength = max(0.35, min(1.0, abs(current) / max_current))
+    if kind == "charge" and charge_fraction is not None:
+        # Pure charging now uses full current and an optional integer stop
+        # target, so shade by the amount of energy added instead of current.
+        strength = max(0.15, min(1.0, float(charge_fraction)))
     if (kind or "").startswith("follow_bidirectional"):
         # These arcs span both directions; use the full colour even when the
         # weighted average current is near zero.
@@ -832,10 +856,18 @@ def _advantage_color(advantage: Optional[float], reachable: bool) -> str:
     return "#%02x%02x%02x" % rgb
 
 
-def _current_color(kind: str, current: float, max_current: float) -> str:
+def _current_color(
+    kind: str,
+    current: float,
+    max_current: float,
+    *,
+    charge_fraction: Optional[float] = None,
+) -> str:
     if kind == "idle":
         return "#e6e9ed"
     strength = max(0.0, min(1.0, abs(current) / max(max_current, 1.0)))
+    if kind == "charge" and charge_fraction is not None:
+        strength = max(0.15, min(1.0, float(charge_fraction)))
     if (kind or "").startswith("follow_bidirectional"):
         strength = 1.0
     if kind == "charge":
@@ -981,6 +1013,25 @@ def _heatmap(ctx: RunContext, states, view: str) -> str:
                 fill = "#f1f3f5"
                 title = f"{slot.start.strftime('%H:%M')} · {soc:.1f}% · no action"
             else:
+                charge_fraction = None
+                if action.kind == "charge":
+                    stored_fraction = _number(
+                        getattr(action, "charge_fraction", None)
+                    )
+                    if stored_fraction is not None:
+                        charge_fraction = max(
+                            0.0, min(1.0, stored_fraction)
+                        )
+                    else:
+                        max_gain = ctx.planner.max_charge_gain_percent(slot)
+                        if max_gain > 0:
+                            added = max(
+                                0.0, action.soc_after - cell.soc_percent
+                            )
+                            charge_fraction = max(
+                                0.0, min(1.0, added / max_gain)
+                            )
+                stop_soc = getattr(action, "stop_soc_percent", None)
                 if view == "advantage":
                     fill = _advantage_color(
                         cell.advantage_p, cell.target_reachable
@@ -992,6 +1043,7 @@ def _heatmap(ctx: RunContext, states, view: str) -> str:
                         ctx.max_charge_a
                         if action.kind in ("charge", "follow_solar")
                         else ctx.max_discharge_a,
+                        charge_fraction=charge_fraction,
                     )
                 else:
                     fill = _mode_color(
@@ -1000,6 +1052,7 @@ def _heatmap(ctx: RunContext, states, view: str) -> str:
                         ctx.max_charge_a
                         if action.kind in ("charge", "follow_solar")
                         else ctx.max_discharge_a,
+                        charge_fraction=charge_fraction,
                     )
                 if slot.forced:
                     fill = {
@@ -1015,10 +1068,22 @@ def _heatmap(ctx: RunContext, states, view: str) -> str:
                 target = (
                     "" if cell.target_reachable else " · target unreachable"
                 )
+                stop_text = ""
+                if stop_soc is not None:
+                    added = max(
+                        0.0, action.soc_after - cell.soc_percent
+                    )
+                    minutes = (
+                        f" ({charge_fraction * 30:.0f} min)"
+                        if charge_fraction is not None
+                        else ""
+                    )
+                    stop_text = f" · +{added:.1f}%{minutes}"
                 title = (
                     f"{slot.start.strftime('%H:%M')} · {soc:.1f}% · "
                     f"{_mode_label(action.kind)} "
-                    f"{_fmt_action_current(action.kind, action.current_a, action.current_min_a, action.current_max_a)} · "
+                    f"{_fmt_action_current(action.kind, action.current_a, action.current_min_a, action.current_max_a, stop_soc)}"
+                    f"{stop_text} · "
                     f"immediate {action.immediate_cost_p:.1f}p · "
                     f"future {action.future_cost_p:.1f}p · "
                     f"total {action.total_cost_p:.1f}p · "
@@ -1219,6 +1284,11 @@ def _bands(ctx: RunContext, slot_index: int, states) -> list[dict]:
         key = (
             action.kind if action else "none",
             round(action.current_a, 2) if action else None,
+            (
+                None
+                if action is None or action.stop_soc_percent is None
+                else round(action.stop_soc_percent, 2)
+            ),
             cell.target_reachable,
         )
         if key != current_key:
@@ -1444,7 +1514,7 @@ def _why_text(ctx, slot_index, cell, options) -> str:
     return (
         f"At {slot.start.strftime('%H:%M')} and {cell.soc_percent:.1f}% SoC, "
         f"{_mode_label(best.kind)} at "
-        f"{_fmt_action_current(best.kind, best.current_a, best.current_min_a, best.current_max_a)} "
+        f"{_fmt_action_current(best.kind, best.current_a, best.current_min_a, best.current_max_a, getattr(best, 'stop_soc_percent', None))} "
         f"is best: {comparison}. Import is "
         f"{_fmt_price(slot.import_p, known=slot.import_price_known, unit='p/kWh')}, "
         f"export is "

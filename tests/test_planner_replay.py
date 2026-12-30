@@ -1,5 +1,6 @@
 """Tests for the rolling re-solve replay."""
 
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
@@ -8,6 +9,7 @@ import pytest
 from evse_controller.planner.dp import PlannerAction, PlannerSlot
 from evse_controller.planner.replay import (
     RollingCancelled,
+    action_to_dict,
     apply_soc_delta,
     clear_away_estimate_from,
     disconnected_slots,
@@ -82,6 +84,19 @@ def _run(slot, soc=50.0):
             }
         ],
     }
+
+
+def test_action_to_dict_keeps_the_charge_stop_target():
+    action = replace(
+        _action(0, 50.0),
+        stop_soc_percent=90.0,
+        charge_fraction=0.4,
+    )
+
+    payload = action_to_dict(action)
+
+    assert payload["stop_soc_percent"] == 90.0
+    assert payload["charge_fraction"] == pytest.approx(0.4)
 
 
 def test_rolling_replans_every_slot_and_carries_soc_forward():

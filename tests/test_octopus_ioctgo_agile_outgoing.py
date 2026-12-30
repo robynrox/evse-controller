@@ -8347,6 +8347,110 @@ class TestShadowPlannerAndEstimator:
             == "DP action stopped by SoC guard"
         )
 
+    def test_dp_charge_stop_target_uses_bms_and_latches_until_invalidation(
+        self, tmp_path, monkeypatch
+    ):
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        with patch.object(
+            IOctGoWithAgileOutgoingTariff, "_fetch_rates_async"
+        ):
+            tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_hist")
+        tariff.set_time_functions(datetime_func=lambda: fixed)
+        today = fixed.date()
+        option = SimpleNamespace(
+            kind="charge",
+            current_a=16.0,
+            current_min_a=16.0,
+            current_max_a=16.0,
+            follow=False,
+            floor_current_a=None,
+            gate_w=None,
+            stop_soc_percent=90.0,
+            charge_fraction=0.5,
+        )
+        cells = tuple(
+            SimpleNamespace(action=option)
+            for _ in range(
+                int(round(100 / tariff._soc_step_percent())) + 1
+            )
+        )
+        tariff._live_policy_cells = {(today, 24): cells}
+        tariff._last_shadow_slot = 24
+        tariff._last_shadow_run = {
+            "day": today.isoformat(),
+            "slot": 24,
+            "actions": [
+                {
+                    "slot": 24,
+                    "kind": "charge",
+                    "current_a": 16.0,
+                    "commanded_current_a": 16,
+                    "stop_soc_percent": 90.0,
+                }
+            ],
+            "inputs": [{"slot": 24}],
+        }
+        tariff._soc_estimator = SimpleNamespace(soc_percent=85.0)
+        monkeypatch.setattr(
+            tariff,
+            "_update_soc_estimator",
+            lambda state, now: tariff._soc_estimator,
+        )
+        monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
+
+        charging = tariff.get_control_state(
+            create_test_state(88), 12 * 60
+        )
+        assert charging[0] == ControlState.CHARGE
+        assert charging[1] == 16
+        assert charging[2] == 16
+        assert charging[3] == "DP: Charge 16A to 90%"
+        assert tariff._last_dp_action["stop_soc_percent"] == 90.0
+        assert tariff._last_dp_action["charge_fraction"] == 0.5
+        assert tariff.learning_preview_label() == "DP: Charge 16A to 90%"
+
+        # The BMS, not the estimator, decides when the target is reached.
+        stopped = tariff.get_control_state(
+            create_test_state(90), 12 * 60
+        )
+        assert stopped[0] == ControlState.DORMANT
+        assert stopped[1] is None
+        assert stopped[2] is None
+        assert stopped[3] == "DP: Charge stopped at 90%"
+        assert tariff._last_dp_action is None
+        assert (
+            tariff.learning_preview_label()
+            == "DP: Charge stopped at 90%"
+        )
+
+        # BMS jitter below the target does not restart within the same slot.
+        held = tariff.get_control_state(
+            create_test_state(89), 12 * 60
+        )
+        assert held[0] == ControlState.DORMANT
+        assert held[3] == "DP: Charge stopped at 90%"
+
+        # A new solve clears the latch; the stop check still uses BMS 88
+        # even though the estimator is now above the target.
+        tariff._soc_estimator.soc_percent = 95.0
+        tariff._dp_plan_revision += 1
+        restarted = tariff.get_control_state(
+            create_test_state(88), 12 * 60
+        )
+        assert restarted[0] == ControlState.CHARGE
+        assert restarted[3] == "DP: Charge 16A to 90%"
+
     def test_control_comp_uses_the_component_run(self, tmp_path, monkeypatch):
         monkeypatch.setattr(
             IOctGoWithAgileOutgoingTariff,

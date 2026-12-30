@@ -330,6 +330,11 @@ def simulate_run(
             and export_p is not None
         ):
             plan_kw = _number(action.get("ac_power_kw")) or 0.0
+            if (action.get("kind") == "charge"
+                    and action.get("stop_soc_percent") is not None):
+                fraction = _number(action.get("charge_fraction"))
+                if fraction is not None:
+                    plan_kw *= max(0.0, min(1.0, fraction))
             if disconnected_slots and slot in disconnected_slots:
                 # The car was not connected, so no plan action could run.
                 plan_kw = 0.0

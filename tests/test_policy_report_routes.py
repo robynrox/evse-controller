@@ -16,6 +16,7 @@ from evse_controller.web.policy_report_routes import (
     _fmt_gate,
     _fmt_price,
     _hedge_note,
+    _mode_color,
     _path_rows,
     _sample_lookup,
     register_policy_report_routes,
@@ -46,6 +47,7 @@ def test_path_rows_include_soc_decision_prices_and_value():
     assert row["export_price_known"] is True
     assert row["value_p"] == 0.0
     assert row["comfort_p"] == 0.0
+    assert row["stop_soc_percent"] is None
 
 
 def test_unknown_price_shows_question_mark_and_known_zero_stays_zero(tmp_path):
@@ -212,6 +214,54 @@ def test_follow_arcs_show_the_starting_current_only():
         == "-3…+6 A"
     )
     assert _fmt_action_current("charge", 7.0, 7.0, 7.0) == "7 A"
+    assert (
+        _fmt_action_current("charge", 16.0, 16.0, 16.0, 90.0)
+        == "16 A → 90%"
+    )
+
+
+def test_charge_shading_uses_energy_fraction_not_current():
+    full = _mode_color(
+        "charge", 16.0, 16.0, charge_fraction=1.0
+    )
+    small = _mode_color(
+        "charge", 16.0, 16.0, charge_fraction=0.1
+    )
+
+    assert full != small
+    # Faint top-up is lighter than a full-slot charge at the same current.
+    assert sum(int(full[i : i + 2], 16) for i in (1, 3, 5)) < sum(
+        int(small[i : i + 2], 16) for i in (1, 3, 5)
+    )
+
+
+def test_page_renders_charge_stop_targets_and_supports_them(tmp_path):
+    run = _run(with_params=True)
+    run["actions"][0].update(
+        {
+            "kind": "charge",
+            "current_a": 16.0,
+            "commanded_current_a": 16,
+            "stop_soc_percent": 60.0,
+            "soc_after": 60.0,
+        }
+    )
+    store = PlannerHistory(tmp_path / "stop-target")
+    store.record_run(DAY, run)
+    app = Flask(__name__, template_folder=str(TEMPLATES))
+    register_policy_report_routes(app, history=store)
+    app.config.update(TESTING=True)
+
+    response = app.test_client().get(
+        f"/reports/policy?date={DAY.isoformat()}"
+    )
+
+    assert response.status_code == 200
+    body = response.get_data(as_text=True)
+    assert "Stops at" in body
+    assert "16 A → 60%" in body
+    assert "charge, small top-up" in body
+    assert "charge, full-slot / large top-up" in body
 
 
 def test_page_renders_policy_map_and_tables(client):

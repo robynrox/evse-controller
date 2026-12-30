@@ -505,7 +505,7 @@
                             {{ mode_label(row.kind) }}
                         </td>
                         <td>
-                            {{ fmt_action_current(row.kind, row.current_a, row.current_min_a, row.current_max_a) }}
+                            {{ fmt_action_current(row.kind, row.current_a, row.current_min_a, row.current_max_a, row.stop_soc_percent) }}
                         </td>
                         <td>{{ fmt_pct(row.soc_after) }}</td>
                         <td>{% if row.import_price_known %}{{ '%.2f'|format(row.import_p) }}p{% else %}?{% endif %}</td>
@@ -528,8 +528,8 @@
 
         <h2>Policy surface</h2>
         <div class="legend-bar">
-            <span><span class="swatch" style="background:#cfe3f7"></span>charge, low current</span>
-            <span><span class="swatch" style="background:#0b5cad"></span>charge, high current</span>
+            <span><span class="swatch" style="background:#cfe3f7"></span>charge, small top-up</span>
+            <span><span class="swatch" style="background:#0b5cad"></span>charge, full-slot / large top-up</span>
             <span><span class="swatch" style="background:#e6e9ed"></span>idle</span>
             <span><span class="swatch" style="background:#fbe0d0"></span>discharge, low current</span>
             <span><span class="swatch" style="background:#d84315"></span>discharge, high current</span>
@@ -547,10 +547,12 @@
         <p style="font-size:12px;color:#777;margin:0 0 12px;">
             Near-tie cells are within 1p of the next-best mode. The exact
             current there is not economically meaningful; a small forecast
-            change can flip it. This policy models fixed half-hour currents
-            plus follow arcs. Where a bidirectional follow arc fits from this
-            starting SoC it replaces the separate house-follow and solar-follow
-            arcs; those return as fallbacks when it cannot fit.
+            change can flip it. Pure charging uses full current and may stop
+            at an integer SoC target; the blue shade shows the amount of
+            energy added, not the current. Discharge currents, forced arcs and
+            follow arcs are also shown. Where a bidirectional follow arc fits
+            from this starting SoC it replaces the separate house-follow and
+            solar-follow arcs; those return as fallbacks when it cannot fit.
         </p>
         <div class="panel chart-panel">
             <button type="button" class="chart-zoom-button" data-chart-zoom>Zoom</button>
@@ -617,7 +619,7 @@
                             </td>
                             <td>
                                 {% if band.action %}
-                                    {{ fmt_action_current(band.action.kind, band.action.current_a, band.action.current_min_a, band.action.current_max_a) }}
+                                    {{ fmt_action_current(band.action.kind, band.action.current_a, band.action.current_min_a, band.action.current_max_a, band.action.stop_soc_percent) }}
                                 {% else %}—{% endif %}
                             </td>
                             <td>{{ fmt_pence(band.action.immediate_cost_p) if band.action else '—' }}</td>
@@ -660,6 +662,7 @@
                     <tr>
                         <th>Option</th>
                         <th>Current</th>
+                        <th>Stops at</th>
                         <th>Gate</th>
                         <th>AC kW</th>
                         <th>Immediate</th>
@@ -675,6 +678,13 @@
                         <tr>
                             <td class="action-{{ option.kind }}">{{ mode_label(option.kind) }}</td>
                             <td>{{ fmt_action_current(option.kind, option.current_a, option.current_min_a, option.current_max_a) }}</td>
+                            <td>
+                                {% if option.stop_soc_percent is not none %}
+                                    {{ '%.0f'|format(option.stop_soc_percent) }}%
+                                {% elif option.kind == 'charge' %}
+                                    slot end
+                                {% else %}—{% endif %}
+                            </td>
                             <td>{{ fmt_gate(option.gate_w) }}</td>
                             <td>{{ '%.2f'|format(option.ac_power_kw) }}</td>
                             <td>{{ fmt_pence(option.immediate_cost_p) }}</td>

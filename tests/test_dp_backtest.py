@@ -104,6 +104,23 @@ def test_replays_house_load_and_frozen_prices():
     assert result.end_soc == pytest.approx(61.0)
 
 
+def test_partial_charge_uses_the_recorded_slot_fraction():
+    run = _run()
+    run["actions"][0].update(
+        {
+            "stop_soc_percent": 61.0,
+            "charge_fraction": 0.25,
+        }
+    )
+
+    result = simulate_run(DAY, run, _snapshot(), _samples())
+
+    # Slot 0: 1 kW house + 2 kW * 0.25 = 1.5 kW over half an hour.
+    row = result.rows[0]
+    assert row.dp_import_kwh == pytest.approx(0.75)
+    assert row.dp_cost_gbp == pytest.approx(0.15)
+
+
 def _slot_outcome(slot, soc_after):
     return SlotOutcome(
         slot=slot,
