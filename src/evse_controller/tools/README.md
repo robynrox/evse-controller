@@ -24,6 +24,30 @@ This directory contains standalone utility scripts for the EVSE controller proje
       --output-dir data/analysis/solar_forecast_model_comparison
   ```
 
+### Agile Price History Cache
+- **File**: `fetch_agile_history.py`
+- **Purpose**: Downloads and caches historical Octopus Agile import and
+  Agile Outgoing export half-hour rates by DNO region, with pagination,
+  incremental updates, local-day JSON cache files and a coverage manifest
+- **Usage**:
+  ```bash
+  PYTHONPATH=src python3 -m evse_controller.tools.fetch_agile_history \
+      --series both --regions all --start 2024-01-01
+  ```
+
+### Agile Price Predictor Comparison
+- **File**: `compare_agile_price_predictors.py`
+- **Purpose**: Walk-forward comparison of previous-day, rolling median/trimmed
+  mean, EWMA/IIR, weekly-lag blends, shrunken weekday and custom FIR-weight
+  predictors over an Agile history cache; writes `summary.json` and
+  `evaluation.csv`
+- **Usage**:
+  ```bash
+  PYTHONPATH=src python3 -m evse_controller.tools.compare_agile_price_predictors \
+      --cache-dir data/analysis/agile_price_history \
+      --series both --regions all
+  ```
+
 ### InfluxDB Export Tool
 - **File**: `export_influxdb.py`
 - **Purpose**: Exports power logging data from InfluxDB to compressed CSV and JSON files
