@@ -1,9 +1,12 @@
+import json
 import threading
 import queue
 import time
 import traceback
 from dataclasses import replace
-from typing import Optional
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Optional
 from pyModbusTCP.client import ModbusClient
 from evse_controller.drivers.evse.async_interface import EvseThreadInterface, EvseAsyncState, EvseCommand, EvseCommandData
 from evse_controller.utils.logging_config import debug, info, warning, error, critical
@@ -72,7 +75,8 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
     def __init__(self, host: str, modbus_client=None, poll_interval: float = 1.0,
                  wallbox_username: str = None, wallbox_password: str = None, 
                  wallbox_serial: str = None, wallbox_api_client=None,
-                 time_scale: float = 1.0):
+                 time_scale: float = 1.0,
+                 standby_state_path: Optional[Path | str] = None):
         if WallboxThread._instance is not None:
             raise RuntimeError("WallboxThread is a singleton. Use get_instance() instead")
         threading.Thread.__init__(self)
@@ -125,6 +129,21 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
         # rebooting or a one-poll transition.  Require two consecutive reads
         # before publishing DISCONNECTED; a real unplug lasts longer than that.
         self._disconnected_streak = 0
+
+        # Unexpected standby recovery.  Expected Wallbox boot transitions pass
+        # through STANDBY (raw 7) for only a few seconds; a longer stay means
+        # the charger has latched and needs a reboot.
+        self.STANDBY_RECOVERY_DELAY_SECONDS = 15.0
+        self.STANDBY_AUTO_RESET_COOLDOWN_SECONDS = 24 * 60 * 60.0
+        self.STANDBY_EVENT_RETENTION_SECONDS = 48 * 60 * 60.0
+        self._standby_state_path_override = (
+            Path(standby_state_path) if standby_state_path else None
+        )
+        self._standby_lock = threading.Lock()
+        self._standby_candidate_started_at: Optional[float] = None
+        self._standby_events: list[dict] = []
+        self._standby_last_auto_reset_at: Optional[float] = None
+        self._load_standby_recovery_state()
 
         # A single lost Modbus transaction should not abort the whole poll.
         # pyModbusTCP closes the socket on a transport error and reopens it on
@@ -385,12 +404,157 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
         not stall the main loop.  The restart label starts immediately and is
         cleared if the request fails.
         """
-        started = self._restart_started_at
+        return self._launch_wallbox_reset(purpose="manual")
+
+    # -- Unexpected standby recovery ------------------------------------
+
+    @property
+    def _standby_state_path(self) -> Path:
+        if self._standby_state_path_override is not None:
+            return self._standby_state_path_override
+        return Path(config.WALLBOX_STANDBY_RECOVERY_FILE)
+
+    def _load_standby_recovery_state(self) -> None:
+        path = self._standby_state_path
+        if not path.exists():
+            return
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            warning(f"WALLBOX ignoring invalid standby recovery state: {exc}")
+            return
+        if not isinstance(payload, dict):
+            return
+        last_auto = payload.get("last_auto_reset_at")
+        try:
+            self._standby_last_auto_reset_at = (
+                None if last_auto is None else float(last_auto)
+            )
+        except (TypeError, ValueError):
+            self._standby_last_auto_reset_at = None
+        events = []
+        now = time.time()
+        for item in payload.get("events") or []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                started_at = float(item["started_at"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            resolved_raw = item.get("resolved_at")
+            try:
+                resolved_at = (
+                    None
+                    if resolved_raw is None
+                    else float(resolved_raw)
+                )
+            except (TypeError, ValueError):
+                resolved_at = None
+            if (
+                resolved_at is not None
+                and started_at
+                < now - self.STANDBY_EVENT_RETENTION_SECONDS
+            ):
+                continue
+            event = dict(item)
+            event["started_at"] = started_at
+            event["resolved_at"] = resolved_at
+            for timestamp_key in (
+                "detected_at",
+                "reset_requested_at",
+                "manual_required_at",
+            ):
+                raw = event.get(timestamp_key)
+                if raw is None:
+                    event[timestamp_key] = None
+                    continue
+                try:
+                    event[timestamp_key] = float(raw)
+                except (TypeError, ValueError):
+                    event[timestamp_key] = None
+            events.append(event)
+        self._standby_events = events
+
+    def _save_standby_recovery_state(self) -> None:
+        path = self._standby_state_path
+        with self._standby_lock:
+            events = [dict(event) for event in self._standby_events]
+            last_auto = self._standby_last_auto_reset_at
+        payload = {
+            "version": 1,
+            "last_auto_reset_at": last_auto,
+            "events": events,
+        }
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_suffix(path.suffix + ".tmp")
+            temporary.write_text(
+                json.dumps(payload, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            temporary.replace(path)
+        except OSError as exc:
+            warning(
+                f"WALLBOX could not save standby recovery state: {exc}"
+            )
+
+    @staticmethod
+    def _iso_timestamp(value: Optional[float]) -> Optional[str]:
+        if value is None:
+            return None
+        try:
+            return datetime.fromtimestamp(float(value)).astimezone().isoformat()
+        except (OverflowError, OSError, TypeError, ValueError):
+            return None
+
+    def _resolve_standby_events(self, now: float) -> None:
+        changed = False
+        with self._standby_lock:
+            for event in self._standby_events:
+                if event.get("resolved_at") is None:
+                    event["resolved_at"] = now
+                    changed = True
+        if changed:
+            self._save_standby_recovery_state()
+
+    def _mark_standby_manual_required(
+        self,
+        event: dict,
+        now: float,
+        reason: str,
+    ) -> None:
+        with self._standby_lock:
+            if event.get("action") == "manual_required":
+                return
+            event["action"] = "manual_required"
+            event["manual_required_at"] = now
+            event["reset_error"] = reason
+        self._save_standby_recovery_state()
+        warning(
+            "WALLBOX unexpected standby needs manual intervention: "
+            f"{reason}"
+        )
+
+    def _launch_wallbox_reset(
+        self,
+        *,
+        purpose: str,
+        on_failure: Optional[Callable[[str], None]] = None,
+    ) -> bool:
+        now = time.time()
+        with self._state_lock:
+            started = self._restart_started_at
         if (
             started is not None
-            and time.time() - started < self.RESTART_TIMEOUT_SECONDS
+            and now - started < self.RESTART_TIMEOUT_SECONDS
         ):
-            warning("A Wallbox reset is already in progress")
+            if purpose == "manual":
+                warning("A Wallbox reset is already in progress")
+            else:
+                warning(
+                    "WALLBOX automatic standby reset skipped: another "
+                    "reset is already in progress"
+                )
             return False
         if not all(
             [
@@ -399,9 +563,16 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
                 self._wallbox_serial,
             ]
         ):
-            error(
-                "Cannot reset via API - missing credentials or serial number"
-            )
+            if purpose == "manual":
+                error(
+                    "Cannot reset via API - missing credentials or serial "
+                    "number"
+                )
+            else:
+                error(
+                    "Cannot automatically reset unexpected standby - "
+                    "missing Wallbox credentials or serial number"
+                )
             return False
 
         self._start_restart()
@@ -414,18 +585,236 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
                         self._wallbox_password,
                     )
                 self._wallbox_api_client.authenticate()
-                self._wallbox_api_client.restartCharger(self._wallbox_serial)
-                info("Manual Wallbox reset command sent successfully")
+                self._wallbox_api_client.restartCharger(
+                    self._wallbox_serial
+                )
+                if purpose == "manual":
+                    info("Manual Wallbox reset command sent successfully")
+                else:
+                    info(
+                        "Automatic Wallbox reset command sent successfully "
+                        "after unexpected standby"
+                    )
             except Exception as exc:
                 self._finish_restart()
-                error(f"Failed to reset charger via API: {exc}")
+                if purpose == "manual":
+                    error(f"Failed to reset charger via API: {exc}")
+                else:
+                    error(
+                        "Automatic Wallbox reset after unexpected standby "
+                        f"failed: {exc}"
+                    )
+                if on_failure is not None:
+                    try:
+                        on_failure(str(exc))
+                    except Exception as callback_exc:
+                        warning(
+                            "WALLBOX standby reset failure callback "
+                            f"failed: {callback_exc}"
+                        )
 
         threading.Thread(
             target=_run_reset,
-            name="ManualWallboxReset",
+            name=(
+                "ManualWallboxReset"
+                if purpose == "manual"
+                else "StandbyWallboxReset"
+            ),
             daemon=True,
         ).start()
         return True
+
+    def _handle_standby_recovery(self, now: Optional[float] = None) -> None:
+        """Trigger at most one automatic reset per 24 hours on stuck STANDBY.
+
+        Normal boot transitions through raw state 7 last 2-6 seconds in the
+        site logs, so a standby lasting ``STANDBY_RECOVERY_DELAY_SECONDS`` is
+        unexpected.  A second unexpected standby within 24 hours is recorded
+        for manual intervention and is not auto-reset.
+        """
+        now = time.time() if now is None else float(now)
+        with self._state_lock:
+            state = self._state.evse_state
+            restart_started = self._restart_started_at
+        restart_active = (
+            restart_started is not None
+            and now - restart_started < self.RESTART_TIMEOUT_SECONDS
+        )
+        if restart_active:
+            with self._state_lock:
+                self._standby_candidate_started_at = None
+            return
+        if state != EvseState.STANDBY:
+            with self._state_lock:
+                self._standby_candidate_started_at = None
+            self._resolve_standby_events(now)
+            return
+
+        with self._state_lock:
+            if self._standby_candidate_started_at is None:
+                self._standby_candidate_started_at = now
+            started_at = self._standby_candidate_started_at
+        if now - started_at < self.STANDBY_RECOVERY_DELAY_SECONDS:
+            return
+
+        event = None
+        needs_save = False
+        with self._standby_lock:
+            unresolved = next(
+                (
+                    item
+                    for item in self._standby_events
+                    if item.get("resolved_at") is None
+                ),
+                None,
+            )
+            if unresolved is not None:
+                if unresolved.get("action") == "auto_reset":
+                    # A reboot was requested, but the charger is still in
+                    # STANDBY after it finished.  Do not count this as a new
+                    # instance; the automatic reset has already been spent.
+                    unresolved["action"] = "manual_required"
+                    unresolved["manual_required_at"] = now
+                    unresolved["reset_error"] = (
+                        "Wallbox remained in standby after automatic reset"
+                    )
+                    event = unresolved
+                    needs_save = True
+            else:
+                cooldown = self.STANDBY_AUTO_RESET_COOLDOWN_SECONDS
+                last_auto = self._standby_last_auto_reset_at
+                auto_available = (
+                    last_auto is None or now - last_auto >= cooldown
+                )
+                event = {
+                    "started_at": started_at,
+                    "detected_at": now,
+                    "action": (
+                        "auto_reset"
+                        if auto_available
+                        else "manual_required"
+                    ),
+                    "reset_requested_at": None,
+                    "manual_required_at": (
+                        None if auto_available else now
+                    ),
+                    "resolved_at": None,
+                    "reset_error": None,
+                }
+                if auto_available:
+                    self._standby_last_auto_reset_at = now
+                self._standby_events.append(event)
+                needs_save = True
+        if not needs_save or event is None:
+            return
+        self._save_standby_recovery_state()
+
+        if event["action"] == "auto_reset":
+            warning(
+                "WALLBOX unexpected STANDBY for "
+                f"{max(0.0, now - started_at):.1f}s; requesting automatic "
+                "reset (maximum once per 24 hours)"
+            )
+            requested = self._launch_wallbox_reset(
+                purpose="standby",
+                on_failure=lambda error: self._mark_standby_manual_required(
+                    event, time.time(), f"automatic reset failed: {error}"
+                ),
+            )
+            if requested:
+                with self._standby_lock:
+                    event["reset_requested_at"] = time.time()
+                self._save_standby_recovery_state()
+            else:
+                self._mark_standby_manual_required(
+                    event,
+                    time.time(),
+                    "automatic reset could not be started",
+                )
+            return
+        warning(
+            "WALLBOX unexpected STANDBY at "
+            f"{self._iso_timestamp(started_at)}; automatic reset already "
+            "used within the last 24 hours - manual intervention required"
+        )
+
+    def standby_recovery_status(
+        self, now: Optional[float] = None
+    ) -> dict:
+        """Dashboard-safe status for unexpected standby recovery."""
+        now = time.time() if now is None else float(now)
+        with self._standby_lock:
+            events = [dict(item) for item in self._standby_events]
+            last_auto = self._standby_last_auto_reset_at
+        local_today = datetime.fromtimestamp(now).astimezone().date()
+
+        def local_day(value: float):
+            return datetime.fromtimestamp(value).astimezone().date()
+
+        display_events = [
+            event
+            for event in events
+            if event.get("resolved_at") is None
+            or local_day(event["started_at"]) == local_today
+        ]
+        display_events.sort(key=lambda item: item["started_at"])
+        unresolved = [
+            event
+            for event in events
+            if event.get("resolved_at") is None
+        ]
+        manual_required = any(
+            event.get("action") == "manual_required"
+            for event in unresolved
+        )
+        auto_available = (
+            last_auto is None
+            or now - last_auto >= self.STANDBY_AUTO_RESET_COOLDOWN_SECONDS
+        )
+        latest = display_events[-1] if display_events else None
+        return {
+            "occurred": bool(display_events),
+            "occurred_today": any(
+                local_day(event["started_at"]) == local_today
+                for event in events
+            ),
+            "started_at": (
+                self._iso_timestamp(latest["started_at"])
+                if latest is not None
+                else None
+            ),
+            "resolved_at": (
+                self._iso_timestamp(latest.get("resolved_at"))
+                if latest is not None
+                else None
+            ),
+            "active": bool(unresolved),
+            "manual_intervention_required": manual_required,
+            "auto_reset_available": auto_available,
+            "last_auto_reset_at": self._iso_timestamp(last_auto),
+            "events": [
+                {
+                    "started_at": self._iso_timestamp(
+                        event["started_at"]
+                    ),
+                    "detected_at": self._iso_timestamp(
+                        event.get("detected_at")
+                    ),
+                    "resolved_at": self._iso_timestamp(
+                        event.get("resolved_at")
+                    ),
+                    "action": event.get("action"),
+                    "reset_requested_at": self._iso_timestamp(
+                        event.get("reset_requested_at")
+                    ),
+                    "manual_required_at": self._iso_timestamp(
+                        event.get("manual_required_at")
+                    ),
+                    "reset_error": event.get("reset_error"),
+                }
+                for event in display_events
+            ],
+        }
 
     def _handle_comms_failure(self):
         """Handle communication failure by attempting to reset via Wallbox API"""
@@ -872,6 +1261,8 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
                     >= self.RESTART_MIN_SECONDS
                 ):
                     self._finish_restart()
+
+            self._handle_standby_recovery()
 
             if previous_errors:
                 info(

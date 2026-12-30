@@ -2191,6 +2191,7 @@ def get_extended_status():
             config.SHELLY_SECONDARY_URL,
         ),
         'transition': evseController.get_transition_status(),
+        'wallbox_standby': evseController.get_wallbox_standby_status(),
     })
 
 @app.route('/api/tariff/dashboard_html', methods=['GET'])

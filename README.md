@@ -951,6 +951,18 @@ in the configuration page to replace them with the text abbreviations. On
 desktop the real-time measurements panel sizes to its content and grows
 leftwards from its right-hand anchor rather than clipping long values.
 
+A Wallbox that stays in raw `STANDBY` (7) for 15 seconds or more is treated as
+an unexpected standby and is automatically reset, at most once in any 24-hour
+window. Normal boot transitions through `STANDBY` last only a few seconds
+(2–6 s in the site logs), so the 15-second window avoids resetting an expected
+boot transition. The budget and recent events are persisted in
+`data/state/wallbox_standby_recovery.json` across restarts. A second
+unexpected standby within 24 hours does not auto-reset; the charger requires
+manual intervention. The dashboard shows an amber caution when an unexpected
+standby occurred today, with its start time and automatic-reset/recovery
+status, and turns it red with **manual intervention required** if the
+24-hour automatic reset has already been used.
+
 ##### IOCTGO_AGILEOUT dashboard
 
 The tariff dashboard shows a compact decision line above the 48-slot Agile

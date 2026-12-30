@@ -133,6 +133,17 @@ def isolated_live_forecast_inputs(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def isolated_wallbox_standby_recovery(tmp_path, monkeypatch):
+    """Keep unexpected-standby reset state out of the copied data directory."""
+    monkeypatch.setattr(
+        Config,
+        "WALLBOX_STANDBY_RECOVERY_FILE",
+        property(lambda self: tmp_path / "wallbox_standby_recovery.json"),
+    )
+    yield
+
+
+@pytest.fixture(autouse=True)
 def isolated_tariff_state(tmp_path, monkeypatch):
     """Keep a live tariff state file out of unit tests.
 

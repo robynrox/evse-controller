@@ -1000,6 +1000,17 @@ class EvseController(PowerMonitorObserver):
             "source": latest.get("source", ""),
         }
 
+    def get_wallbox_standby_status(self):
+        """Dashboard caution status for unexpected Wallbox standby recovery."""
+        getter = getattr(self.evse, "standby_recovery_status", None)
+        if not callable(getter):
+            return None
+        try:
+            return getter()
+        except Exception as exc:
+            debug(f"Could not read Wallbox standby recovery status: {exc}")
+            return None
+
     def get_wallbox_state_label(self) -> str:
         """The Wallbox State row, with timed switch/reboot labels.
 

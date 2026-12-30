@@ -137,3 +137,11 @@ def test_setup_checklist_is_hidden_when_complete():
     body = _render(setup_checklist=[], setup_incomplete=False)
 
     assert "Finish setting up your controller" not in body
+
+
+def test_dashboard_has_unexpected_wallbox_standby_caution():
+    body = _render()
+
+    assert 'id="wallbox-standby-caution"' in body
+    assert "renderWallboxStandby(data.wallbox_standby)" in body
+    assert "manual intervention required" in body

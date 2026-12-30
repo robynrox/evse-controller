@@ -1328,6 +1328,13 @@ class TestWeatherConfig:
             "weather_previous_runs"
         )
 
+    def test_wallbox_standby_recovery_file_is_configured(self):
+        config = self._config()
+
+        assert config.WALLBOX_STANDBY_RECOVERY_FILE.name == (
+            "wallbox_standby_recovery.json"
+        )
+
 
 class TestPriceTiers:
     """The preset carries windows; the six prices are normally the only edit."""

@@ -208,6 +208,12 @@ class Config:
         return get_data_dir() / "state" / "battery_telemetry"
 
     @property
+    def WALLBOX_STANDBY_RECOVERY_FILE(self):
+        """Persisted unexpected-standby recovery events and reset budget."""
+        self._ensure_initialized()
+        return get_data_dir() / "state" / "wallbox_standby_recovery.json"
+
+    @property
     def WEATHER_CACHE_FILE(self):
         """Cached Open-Meteo snapshot, or absent until the first fetch."""
         self._ensure_initialized()

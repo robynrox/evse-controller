@@ -363,6 +363,8 @@
                         class="idle-ocpp-cancel">Cancel switch</button>
             </div>
         </div>
+        <div id="wallbox-standby-caution"
+             class="wallbox-standby-caution" role="status" hidden></div>
         <div class="mode-selector" id="learning-mode-selector"
              role="group" aria-label="Control mode">
             <span class="mode-label">Control</span>
@@ -764,6 +766,23 @@
     .transition-status.active {
         color: #b45309;
         font-weight: 600;
+    }
+
+    .wallbox-standby-caution {
+        margin: 8px 0 12px;
+        padding: 10px 12px;
+        border: 1px solid #e6c36a;
+        border-radius: 6px;
+        background: #fff4d6;
+        color: #6b4a00;
+        font-size: 13px;
+        font-weight: 600;
+    }
+
+    .wallbox-standby-caution.manual {
+        border-color: #d9534f;
+        background: #fdecea;
+        color: #7a1f1a;
     }
     
     @media (min-width: 801px) {
@@ -1401,6 +1420,68 @@
                 : 'Last transition finished';
         }
 
+        function formatCautionTime(value) {
+            if (!value) {
+                return '—';
+            }
+            const date = new Date(value);
+            if (Number.isNaN(date.getTime())) {
+                return '—';
+            }
+            return date.toLocaleTimeString(undefined, {
+                hour: '2-digit',
+                minute: '2-digit'
+            });
+        }
+
+        function renderWallboxStandby(caution) {
+            const element = document.getElementById(
+                'wallbox-standby-caution'
+            );
+            if (!element) {
+                return;
+            }
+            if (!caution || !caution.occurred || !caution.started_at) {
+                element.hidden = true;
+                element.textContent = '';
+                element.classList.remove('manual');
+                return;
+            }
+            const events = Array.isArray(caution.events)
+                ? caution.events
+                : [];
+            const latest = events.length ? events[events.length - 1] : null;
+            let text = 'Unexpected Wallbox standby at ' +
+                formatCautionTime(caution.started_at || (latest && latest.started_at));
+            if (caution.manual_intervention_required) {
+                text += ' — manual intervention required';
+                if (caution.last_auto_reset_at) {
+                    text += ' (automatic reset already used at ' +
+                        formatCautionTime(caution.last_auto_reset_at) + ')';
+                }
+            } else if (latest && latest.resolved_at) {
+                text += ' — recovered at ' +
+                    formatCautionTime(latest.resolved_at);
+                if (latest.action === 'auto_reset') {
+                    text += ' after automatic reset';
+                } else if (latest.action === 'manual_required') {
+                    text += ' after manual intervention';
+                }
+            } else if (latest && latest.action === 'auto_reset') {
+                text += ' — automatic reset requested';
+            } else if (caution.active) {
+                text += ' — monitoring';
+            }
+            if (latest && latest.reset_error) {
+                text += ' (' + latest.reset_error + ')';
+            }
+            element.textContent = text;
+            element.classList.toggle(
+                'manual', !!caution.manual_intervention_required
+            );
+            element.hidden = false;
+        }
+
         const modeSelector = document.getElementById('learning-mode-selector');
         const modeStatus = document.getElementById('mode-status');
         const modeButtons = modeSelector
@@ -1660,6 +1741,7 @@
 
                 renderLinkHealth(data.poll_health);
                 renderTransitionStatus(data.transition);
+                renderWallboxStandby(data.wallbox_standby);
                 renderIdleOcpp(data.idle_ocpp);
 
                 // Update measurements display if available
