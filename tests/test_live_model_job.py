@@ -20,6 +20,9 @@ def _job(tmp_path, *, min_days=14, source="influx"):
         "history_days": 400,
         "source": source,
         "daily_report_dir": str(tmp_path / "daily"),
+        "battery_telemetry_dir": str(tmp_path / "battery_telemetry"),
+        "vehicle_models_dir": str(tmp_path / "vehicle_models"),
+        "vehicles_file": str(tmp_path / "vehicles.json"),
         "influx_path": str(tmp_path / "influx.csv.gz"),
         "weather_path": str(tmp_path / "weather.csv.gz"),
         "archive_weather_path": str(tmp_path / "weather_history.csv.gz"),
@@ -110,6 +113,119 @@ def test_worker_writes_the_live_model(tmp_path, monkeypatch):
     assert (tmp_path / "influx.csv.gz").exists()
     assert (tmp_path / "weather.csv.gz").exists()
     assert (tmp_path / "weather_history.csv.gz").exists()
+    assert job["summary"]["vehicle_model_fit"]["status"] == "skipped"
+
+
+def test_worker_survives_a_vehicle_model_fit_failure(
+    tmp_path, monkeypatch
+):
+    _patch_tools(monkeypatch, days=14)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("vehicle fit failed")
+
+    monkeypatch.setattr(live_model_job, "_fit_vehicle_model", boom)
+    job_dir, code = _run(tmp_path, _job(tmp_path))
+
+    assert code == 0
+    job = json.loads((job_dir / "job.json").read_text())
+    assert job["status"] == "complete"
+    fit = job["summary"]["vehicle_model_fit"]
+    assert fit["status"] == "failed"
+    assert "vehicle fit failed" in fit["error"]
+    assert (tmp_path / "live_model.json").exists()
+
+
+def test_vehicle_model_fit_is_incremental_and_persisted(
+    tmp_path, monkeypatch
+):
+    from evse_controller import vehicle_model_fit as vmf
+    from evse_controller.vehicle_profiles import VehicleProfileStore
+
+    profile = VehicleProfileStore(
+        tmp_path / "vehicles.json"
+    ).current_profile()
+    observations = [
+        vmf.DayObservations(
+            day=date(2026, 12, 20),
+            transitions=(
+                vmf.TransitionObservation(
+                    day=date(2026, 12, 20),
+                    start_soc=50,
+                    end_soc=51,
+                    direction="charge",
+                    energy_wh=450.0,
+                    ac_energy_wh=510.0,
+                    duration_s=1800.0,
+                    current_a=6.0,
+                ),
+            ),
+            segments=(
+                vmf.SegmentObservation(
+                    day=date(2026, 12, 20),
+                    direction="charge",
+                    current_a=6.0,
+                    efficiency=0.88,
+                    ac_power_kw=1.45,
+                    duration_s=1800.0,
+                ),
+            ),
+        ),
+        vmf.DayObservations(
+            day=date(2026, 12, 21),
+            transitions=(
+                vmf.TransitionObservation(
+                    day=date(2026, 12, 21),
+                    start_soc=51,
+                    end_soc=52,
+                    direction="charge",
+                    energy_wh=455.0,
+                    ac_energy_wh=515.0,
+                    duration_s=1800.0,
+                    current_a=6.0,
+                ),
+            ),
+            segments=(
+                vmf.SegmentObservation(
+                    day=date(2026, 12, 21),
+                    direction="charge",
+                    current_a=6.0,
+                    efficiency=0.88,
+                    ac_power_kw=1.45,
+                    duration_s=1800.0,
+                ),
+            ),
+        ),
+    ]
+    monkeypatch.setattr(
+        vmf,
+        "load_telemetry_days",
+        lambda directory, profile, **kwargs: list(observations),
+    )
+    job = _job(tmp_path)
+
+    status = live_model_job._fit_vehicle_model(
+        job, today=date(2026, 12, 22)
+    )
+
+    assert status["status"] == "complete"
+    assert status["vehicle_id"] == profile.get("id", "legacy")
+    assert status["days_processed"] == 2
+    assert status["last_processed_day"] == "2026-12-21"
+    store = vmf.VehicleModelStore(tmp_path / "vehicle_models")
+    state = store.load(status["vehicle_id"])
+    assert state["last_processed_day"] == "2026-12-21"
+    validation_count = len(state["validation_days"])
+    assert validation_count == 2
+
+    again = live_model_job._fit_vehicle_model(
+        job, today=date(2026, 12, 22)
+    )
+
+    assert again["status"] == "skipped"
+    assert again["last_processed_day"] == "2026-12-21"
+    reloaded = store.load(status["vehicle_id"])
+    assert len(reloaded["validation_days"]) == validation_count
 
 
 def test_worker_refreshes_the_observed_weather_archive(

@@ -205,6 +205,105 @@ def _refresh_observed_weather_archive(
         return f"{type(exc).__name__}: {exc}"
 
 
+def _fit_vehicle_model(job: dict, today: Optional[date] = None) -> dict:
+    """Incrementally fit the active vehicle's SoC/energy model.
+
+    Battery telemetry is independent of the solar/heat-pump history, so a
+    failure here is reported in the job summary without failing the component
+    model update.
+    """
+    if not bool(job.get("vehicle_model_fit_enabled", True)):
+        return {"status": "disabled"}
+    from evse_controller.utils.config import config
+    from evse_controller.vehicle_model_fit import (
+        VehicleModelStore,
+        initial_model_from_profile,
+        last_processed_day,
+        load_telemetry_days,
+        new_model_state,
+        process_day,
+    )
+    from evse_controller.vehicle_profiles import VehicleProfileStore
+
+    telemetry_dir = Path(
+        job.get("battery_telemetry_dir")
+        or config.BATTERY_TELEMETRY_DIR
+    ).expanduser()
+    models_dir = Path(
+        job.get("vehicle_models_dir")
+        or config.VEHICLE_MODELS_DIR
+    ).expanduser()
+    vehicles_file = job.get("vehicles_file") or config.VEHICLE_PROFILES_FILE
+    profile_store = VehicleProfileStore(Path(vehicles_file).expanduser())
+    profile = profile_store.current_profile()
+    vehicle_id = str(profile.get("id") or "legacy")
+    store = VehicleModelStore(models_dir)
+    state = store.load(vehicle_id)
+    if not isinstance(state, dict) or not isinstance(
+        state.get("active"), dict
+    ):
+        state = new_model_state(profile)
+    elif not isinstance(state.get("candidate"), dict):
+        state["candidate"] = initial_model_from_profile(profile)
+    state["vehicle_id"] = vehicle_id
+
+    if today is None:
+        local_zone = ZoneInfo(str(job.get("timezone", "Europe/London")))
+        today = datetime.now(local_zone).date()
+    end_day = today - timedelta(days=1)
+    days = load_telemetry_days(
+        telemetry_dir,
+        profile,
+        end_day=end_day,
+    )
+    previous_day = last_processed_day(state)
+    new_days = [
+        day
+        for day in days
+        if previous_day is None or day.day > previous_day
+    ]
+    if not new_days:
+        return {
+            "status": "skipped",
+            "vehicle_id": vehicle_id,
+            "reason": "no new complete battery telemetry days",
+            "days_available": len(days),
+            "last_processed_day": (
+                previous_day.isoformat() if previous_day else None
+            ),
+        }
+
+    events = []
+    for day in new_days:
+        state, result = process_day(state, profile, day)
+        events.append(result)
+    store.save(state)
+    last_day = last_processed_day(state)
+    return {
+        "status": "complete",
+        "vehicle_id": vehicle_id,
+        "days_available": len(days),
+        "days_processed": len(new_days),
+        "transitions": sum(len(day.transitions) for day in new_days),
+        "segments": sum(len(day.segments) for day in new_days),
+        "candidate_updates": int(state.get("updates", 0)),
+        "last_fit_day": state.get("last_fit_day"),
+        "last_processed_day": (
+            last_day.isoformat() if last_day else None
+        ),
+        "promotions": len(state.get("promotions") or []),
+        "promoted_days": [
+            event.get("day")
+            for event in events
+            if event.get("promoted")
+        ],
+        "active_capacity_wh_per_percent": list(
+            (state.get("active") or {}).get("capacity_wh_per_percent")
+            or []
+        ),
+    }
+
+
 def run_job(job_dir: Path) -> int:
     job_path = job_dir / JOB_FILE
     job = _read_json(job_path)
@@ -397,6 +496,15 @@ def run_job(job_dir: Path) -> int:
             quiet=True,
         )
         os.replace(model_tmp, model_path)
+        try:
+            vehicle_status = _fit_vehicle_model(
+                job, datetime.now(local_zone).date()
+            )
+        except Exception as exc:
+            vehicle_status = {
+                "status": "failed",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
         summary["model_path"] = str(model_path)
         summary["source"] = source
         summary["forecast_model"] = forecast_model
@@ -409,6 +517,7 @@ def run_job(job_dir: Path) -> int:
             time.perf_counter() - started, 2
         )
         summary["heatpump_histogram"] = histogram_status
+        summary["vehicle_model_fit"] = vehicle_status
         job["status"] = "complete"
         job["finished_at"] = datetime.now(timezone.utc).isoformat()
         job["summary"] = summary

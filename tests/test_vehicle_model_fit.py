@@ -20,6 +20,7 @@ from evse_controller.vehicle_model_fit import (
     extract_day_observations,
     fit_daily_model,
     initial_model_from_profile,
+    last_processed_day,
     metrics_from_scores,
     new_model_state,
     process_day,
@@ -94,6 +95,23 @@ def _synthetic_day(day, ground_truth, *, socs=range(20, 40), currents=(6.0, 10.0
         transitions=tuple(transitions),
         segments=tuple(segments),
     )
+
+
+def test_last_processed_day_falls_back_to_existing_state_fields():
+    assert last_processed_day({}) is None
+    assert last_processed_day(
+        {
+            "last_fit_day": "2026-12-20",
+            "validation_days": [
+                {"day": "2026-12-21"},
+                {"day": "2026-12-19"},
+            ],
+            "promotions": [{"day": "2026-12-18"}],
+        }
+    ) == date(2026, 12, 21)
+    assert last_processed_day(
+        {"last_processed_day": "2026-12-22"}
+    ) == date(2026, 12, 22)
 
 
 def test_initial_model_reflects_profile_capacity_and_efficiency():

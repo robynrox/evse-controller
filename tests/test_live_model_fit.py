@@ -61,6 +61,21 @@ def _patch_config(monkeypatch, tmp_path, **overrides):
         "DAILY_REPORT_DIR",
         property(lambda self: tmp_path / "daily"),
     )
+    monkeypatch.setattr(
+        Config,
+        "BATTERY_TELEMETRY_DIR",
+        property(lambda self: tmp_path / "battery_telemetry"),
+    )
+    monkeypatch.setattr(
+        Config,
+        "VEHICLE_MODELS_DIR",
+        property(lambda self: tmp_path / "vehicle_models"),
+    )
+    monkeypatch.setattr(
+        Config,
+        "VEHICLE_PROFILES_FILE",
+        property(lambda self: tmp_path / "vehicles.json"),
+    )
 
 
 def test_maybe_start_waits_for_the_configured_hour(tmp_path, monkeypatch):
@@ -120,6 +135,9 @@ def test_spec_carries_the_configured_geometry(tmp_path, monkeypatch):
     assert spec["forecast_model"] == "ecmwf_aifs025_single"
     assert spec["solar_shading_model"] == "direct_diffuse"
     assert spec["model_path"].endswith("live_model.json")
+    assert spec["battery_telemetry_dir"].endswith("battery_telemetry")
+    assert spec["vehicle_models_dir"].endswith("vehicle_models")
+    assert spec["vehicles_file"].endswith("vehicles.json")
 
 
 def test_spec_uses_daily_reports_when_influx_is_disabled(

@@ -735,10 +735,50 @@ def new_model_state(profile: dict) -> dict:
         "candidate": copy_model(initial),
         "updates": 0,
         "last_fit_day": None,
+        "last_processed_day": None,
         "validation_days": [],
         "promotions": [],
         "revisions": [],
     }
+
+
+def last_processed_day(state: dict) -> Optional[date]:
+    """Latest telemetry day already incorporated into a model state.
+
+    Older states predate ``last_processed_day``; fall back to the latest day
+    present in the fit, validation or promotion records so the daily worker
+    remains incremental after an upgrade.
+    """
+    candidates: list[date] = []
+    for key in ("last_processed_day", "last_fit_day"):
+        raw = state.get(key)
+        if not raw:
+            continue
+        try:
+            candidates.append(date.fromisoformat(str(raw)[:10]))
+        except (TypeError, ValueError):
+            pass
+    for entry in state.get("validation_days") or []:
+        if not isinstance(entry, dict):
+            continue
+        raw = entry.get("day")
+        if not raw:
+            continue
+        try:
+            candidates.append(date.fromisoformat(str(raw)[:10]))
+        except (TypeError, ValueError):
+            pass
+    for promotion in state.get("promotions") or []:
+        if not isinstance(promotion, dict):
+            continue
+        raw = promotion.get("day")
+        if not raw:
+            continue
+        try:
+            candidates.append(date.fromisoformat(str(raw)[:10]))
+        except (TypeError, ValueError):
+            pass
+    return max(candidates) if candidates else None
 
 
 def _public_day_score(
@@ -813,6 +853,10 @@ def process_day(
     if observations.empty:
         return state, {"day": observations.day.isoformat(), "updated": False}
     state = json.loads(json.dumps(state))
+    day_text = observations.day.isoformat()
+    previous_day = state.get("last_processed_day")
+    if not previous_day or str(previous_day) < day_text:
+        state["last_processed_day"] = day_text
     active_score = score_model(state["active"], observations)
     candidate_score = score_model(state["candidate"], observations)
     state.setdefault("validation_days", []).append(
