@@ -8451,6 +8451,45 @@ class TestShadowPlannerAndEstimator:
         assert restarted[0] == ControlState.CHARGE
         assert restarted[3] == "DP: Charge 16A to 90%"
 
+    def test_active_vehicle_model_is_loaded_and_passed_to_planner(
+        self, tmp_path, monkeypatch
+    ):
+        from evse_controller.vehicle_model_fit import VehicleModelStore
+        from evse_controller.vehicle_profiles import vehicle_profiles
+
+        model = {
+            "capacity_soc_percent": [0.0, 50.0, 100.0],
+            "capacity_wh_per_percent": [300.0, 400.0, 500.0],
+            "active_load_kw": 0.1,
+            "current_a": [3.0, 10.0, 16.0],
+            "charge": {
+                "efficiency": [0.6, 0.85, 0.88],
+                "ac_power_kw": [0.74, 2.42, 3.15],
+            },
+            "discharge": {
+                "efficiency": [0.73, 0.92, 0.94],
+                "ac_power_kw": [0.72, 2.41, 3.53],
+            },
+        }
+        profile = vehicle_profiles.current_profile()
+        vehicle_id = str(profile.get("id") or "legacy")
+        VehicleModelStore().save(
+            {"vehicle_id": vehicle_id, "active": model}
+        )
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+
+        tariff = _build_tariff()
+        planner = tariff._make_shadow_planner()
+
+        assert tariff.VEHICLE_MODEL == model
+        assert planner.vehicle_model == model
+        assert planner._state_energy_kwh is not None
+        assert tariff.shadow_planner_spec()["vehicle_model"] == model
+
     def test_control_comp_uses_the_component_run(self, tmp_path, monkeypatch):
         monkeypatch.setattr(
             IOctGoWithAgileOutgoingTariff,

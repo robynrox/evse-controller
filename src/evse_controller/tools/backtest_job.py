@@ -96,6 +96,7 @@ def _build_planner(params: dict) -> DpPlanner:
     soft_ceiling = params.get("soft_soc_ceiling_percent")
     return DpPlanner(
         efficiency_model=efficiency_model,
+        vehicle_model=params.get("vehicle_model"),
         capacity_kwh=float(
             params.get("capacity_kwh", DASHBOARD_SOC_CAPACITY_KWH)
         ),

@@ -389,6 +389,7 @@ def _build_context(run: dict) -> RunContext:
     ) -> DpPlanner:
         return DpPlanner(
             efficiency_model=efficiency_model,
+            vehicle_model=params.get("vehicle_model"),
             capacity_kwh=capacity,
             soc_step_percent=step,
             min_current_a=min_current,

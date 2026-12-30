@@ -376,6 +376,59 @@ def test_pure_charge_arcs_stop_at_the_charge_cap_near_full():
     assert None not in stop
 
 
+def _nonlinear_capacity_model():
+    return {
+        "capacity_soc_percent": [0.0, 25.0, 50.0, 75.0, 100.0],
+        "capacity_wh_per_percent": [300.0, 300.0, 400.0, 500.0, 600.0],
+        "active_load_kw": 0.1,
+        "current_a": [3.0, 10.0],
+        "charge": {
+            "efficiency": [0.9, 0.9],
+            "ac_power_kw": [0.72, 2.4],
+        },
+        "discharge": {
+            "efficiency": [0.9, 0.9],
+            "ac_power_kw": [0.72, 2.4],
+        },
+    }
+
+
+def test_fitted_capacity_curve_changes_soc_landing_and_target_energy():
+    from evse_controller.vehicle_model_fit import energy_step_wh
+
+    model = _nonlinear_capacity_model()
+    p = planner(target_soc_percent=None, vehicle_model=model)
+    slots = [slot(0, import_p=10.0, export_p=0.0, load_kw=0.0)]
+    policy = p.policy(slots, 25.0)
+
+    low = [
+        option
+        for option in p.options(policy, 0, 50)  # 25% SoC
+        if option.kind == "charge"
+    ]
+    high = [
+        option
+        for option in p.options(policy, 0, 150)  # 75% SoC
+        if option.kind == "charge"
+    ]
+    low_full = next(option for option in low if option.stop_soc_percent is None)
+    high_full = next(option for option in high if option.stop_soc_percent is None)
+
+    # The same 1.08 kWh full-slot charge adds more dashboard percentage at
+    # lower SoC, where each point is cheaper in energy terms.
+    assert low_full.soc_after == pytest.approx(28.5)
+    assert high_full.soc_after == pytest.approx(77.0)
+    assert (low_full.soc_after - 25.0) > (high_full.soc_after - 75.0)
+
+    stop_27 = next(option for option in low if option.stop_soc_percent == 27.0)
+    expected_stored_kwh = energy_step_wh(model, 25.0, 27.0) / 1000.0
+    expected_fraction = expected_stored_kwh / 1.08
+    assert stop_27.charge_fraction == pytest.approx(expected_fraction)
+    assert stop_27.immediate_cost_p == pytest.approx(
+        low_full.immediate_cost_p * expected_fraction
+    )
+
+
 def test_charge_targets_do_not_grid_charge_into_free_solar_headroom():
     p = planner(
         target_soc_percent=None,

@@ -27,6 +27,7 @@ the heuristic.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import bisect
 import math
 from datetime import datetime
 from typing import Optional, Sequence
@@ -269,6 +270,7 @@ class DpPlanner:
         self,
         *,
         efficiency_model: Optional[object] = None,
+        vehicle_model: Optional[dict] = None,
         capacity_kwh: Optional[float] = None,
         soc_step_percent: float = 0.5,
         min_current_a: float = 3.0,
@@ -328,6 +330,9 @@ class DpPlanner:
                 capacity_kwh=capacity_kwh
             )
         self.efficiency_model = efficiency_model
+        self.vehicle_model = (
+            dict(vehicle_model) if isinstance(vehicle_model, dict) else None
+        )
         self.capacity_kwh = float(capacity_kwh)
         self.soc_step_percent = float(soc_step_percent)
         self.min_current_a = float(min_current_a)
@@ -424,6 +429,81 @@ class DpPlanner:
         if abs(steps - round(steps)) > 1e-9:
             raise ValueError("soc_step_percent must divide 100 exactly")
         self._state_count = int(round(steps))
+        self._state_energy_kwh = self._build_state_energy_curve()
+
+    def _build_state_energy_curve(self) -> Optional[list[float]]:
+        """Cumulative pack energy at each SoC state from the fitted model."""
+        model = self.vehicle_model
+        if not isinstance(model, dict):
+            return None
+        if not model.get("capacity_wh_per_percent"):
+            return None
+        if not model.get("capacity_soc_percent"):
+            return None
+        try:
+            from evse_controller.vehicle_model_fit import energy_step_wh
+        except Exception:
+            return None
+        energies = [0.0]
+        try:
+            for state in range(1, self._state_count + 1):
+                soc = state * self.soc_step_percent
+                energy_kwh = energy_step_wh(model, 0.0, soc) / 1000.0
+                if not math.isfinite(energy_kwh):
+                    return None
+                if energy_kwh <= energies[-1] + 1e-12:
+                    # A flat/inverted capacity curve is unusable; fall back
+                    # to the legacy linear capacity model.
+                    return None
+                energies.append(energy_kwh)
+        except Exception:
+            return None
+        return energies
+
+    def _energy_for_state(self, state: int) -> float:
+        if self._state_energy_kwh is not None:
+            return self._state_energy_kwh[state]
+        return (
+            state
+            * self.soc_step_percent
+            / 100.0
+            * self.capacity_kwh
+        )
+
+    def _state_for_energy(self, energy_kwh: float) -> int:
+        if self._state_energy_kwh is None:
+            return self._clamp_state(
+                int(
+                    round(
+                        energy_kwh
+                        / self.capacity_kwh
+                        * 100.0
+                        / self.soc_step_percent
+                    )
+                )
+            )
+        values = self._state_energy_kwh
+        if energy_kwh <= values[0]:
+            return 0
+        if energy_kwh >= values[-1]:
+            return self._state_count
+        index = bisect.bisect_left(values, energy_kwh)
+        if index <= 0:
+            return 0
+        if index >= len(values):
+            return self._state_count
+        lower = values[index - 1]
+        upper = values[index]
+        if abs(upper - energy_kwh) < abs(energy_kwh - lower):
+            return index
+        return index - 1
+
+    def _state_after_stored_energy(
+        self, state: int, stored_kwh: float, direction: int
+    ) -> int:
+        energy = self._energy_for_state(state)
+        energy += stored_kwh if direction > 0 else -stored_kwh
+        return self._state_for_energy(energy)
 
     # -- public API -----------------------------------------------------
 
@@ -1106,7 +1186,18 @@ class DpPlanner:
         ):
             return None
 
-        next_state = self._clamp_state(state + template.delta_steps)
+        if self._state_energy_kwh is None:
+            next_state = self._clamp_state(state + template.delta_steps)
+        elif template.delta_steps > 0:
+            next_state = self._state_after_stored_energy(
+                state, abs(template.stored_kwh), 1
+            )
+        elif template.delta_steps < 0:
+            next_state = self._state_after_stored_energy(
+                state, abs(template.stored_kwh), -1
+            )
+        else:
+            next_state = state
         next_soc = next_state * self.soc_step_percent
         if template.kind == "discharge":
             action_floor = (
@@ -1444,6 +1535,10 @@ class DpPlanner:
                 below_target,
                 state if below_target else None,
             )
+        if self._state_energy_kwh is not None:
+            # Nonlinear capacity makes the next state state-dependent, so a
+            # band's filtered template list is no longer reusable.
+            key = (key, state)
         cached = cache.get(key)
         if cached is None:
             cached = self._templates_for_state(templates, state)
@@ -1535,9 +1630,17 @@ class DpPlanner:
                     self.max_charge_below_percent is not None
                     and state_soc < self.max_charge_below_percent - 1e-9
                 ):
-                    max_reachable = (
-                        state_soc + max_template.delta_soc
-                    )
+                    if self._state_energy_kwh is not None:
+                        reachable_state = self._state_after_stored_energy(
+                            state, max_template.stored_kwh, 1
+                        )
+                        max_reachable = (
+                            reachable_state * self.soc_step_percent
+                        )
+                    else:
+                        max_reachable = (
+                            state_soc + max_template.delta_soc
+                        )
                     first = int(math.floor(state_soc + 1e-9)) + 1
                     last = min(
                         int(self.charge_cap_percent + 1e-9),
@@ -1555,9 +1658,17 @@ class DpPlanner:
                         )
                         if delta_soc <= 1e-9:
                             continue
-                        stored_kwh = (
-                            delta_soc / 100.0 * self.capacity_kwh
-                        )
+                        if self._state_energy_kwh is not None:
+                            stored_kwh = (
+                                self._energy_for_state(target_state)
+                                - self._energy_for_state(state)
+                            )
+                        else:
+                            stored_kwh = (
+                                delta_soc / 100.0 * self.capacity_kwh
+                            )
+                        if stored_kwh <= 1e-9:
+                            continue
                         fraction = (
                             stored_kwh / max_template.stored_kwh
                         )

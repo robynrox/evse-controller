@@ -538,6 +538,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             profile.get("effective_soc_capacity_kwh")
             or DASHBOARD_SOC_CAPACITY_KWH
         )
+        self.VEHICLE_MODEL = None
+        self._vehicle_model_path = None
+        self._vehicle_model_mtime = None
+        self._refresh_vehicle_model()
 
         # Minimum profit margin, p/kWh delivered.  The old blanket 0.50
         # constant carried an implicit wear margin; the measured model is pure
@@ -1027,6 +1031,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self.EFFICIENCY_MODEL = model_for_profile(self.VEHICLE_PROFILE)
         self._clear_vehicle_runtime_state()
         self._reset_vehicle_ledger_state()
+        self._refresh_vehicle_model(force=True)
         self.save_state()
         info(
             "IOCTGO_AGILEOUT: Applied vehicle profile "
@@ -1049,6 +1054,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         )
         self.EFFICIENCY_MODEL = model_for_profile(self.VEHICLE_PROFILE)
         self._clear_vehicle_runtime_state()
+        self._refresh_vehicle_model(force=True)
         self.save_state()
         info(
             "IOCTGO_AGILEOUT: Applied vehicle calibration "
@@ -3083,6 +3089,53 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         )
         return action_label(action, slot_input)
 
+    def _refresh_vehicle_model(self, *, force: bool = False) -> None:
+        """Reload the fitted active vehicle model when its file changes."""
+        try:
+            from evse_controller.vehicle_model_fit import VehicleModelStore
+
+            store = VehicleModelStore()
+            path = store.path(self.VEHICLE_ID)
+            try:
+                mtime = path.stat().st_mtime_ns
+            except OSError:
+                mtime = None
+            if (
+                not force
+                and getattr(self, "_vehicle_model_path", None) == path
+                and getattr(self, "_vehicle_model_mtime", None) == mtime
+            ):
+                return
+            self._vehicle_model_path = path
+            self._vehicle_model_mtime = mtime
+            state = store.load(self.VEHICLE_ID) if mtime is not None else None
+            active = (
+                state.get("active")
+                if isinstance(state, dict)
+                and isinstance(state.get("active"), dict)
+                else None
+            )
+            self.VEHICLE_MODEL = dict(active) if active is not None else None
+        except Exception as exc:
+            debug(
+                "IOCTGO_AGILEOUT: Fitted vehicle model unavailable: "
+                f"{exc}"
+            )
+            self._vehicle_model_path = None
+            self._vehicle_model_mtime = None
+            self.VEHICLE_MODEL = None
+
+    def _vehicle_model_signature(self):
+        model = getattr(self, "VEHICLE_MODEL", None)
+        if not isinstance(model, dict):
+            return None
+        try:
+            return json.dumps(
+                model, sort_keys=True, separators=(",", ":")
+            )
+        except (TypeError, ValueError):
+            return repr(model)
+
     def _normal_discharge_floor(self) -> float:
         return max(
             self.hard_floor_soc(),
@@ -3147,6 +3200,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             max_penalty = config.SOFT_SOC_MAX_PENALTY_P_PER_SLOT
         return DpPlanner(
             efficiency_model=self.EFFICIENCY_MODEL,
+            vehicle_model=getattr(self, "VEHICLE_MODEL", None),
             capacity_kwh=self.SOC_CAPACITY_KWH,
             soc_step_percent=self._soc_step_percent(),
             min_current_a=float(self.MIN_DISCHARGE_CURRENT),
@@ -3650,6 +3704,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         """Run the DP as an observer and record its plan.  Never actuate it."""
         if not self._shadow_enabled:
             return
+        self._refresh_vehicle_model()
         evse_state = getattr(
             state,
             "effective_state",
@@ -3709,6 +3764,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             target_signature,
             session_signature,
             forecast_signature,
+            self._vehicle_model_signature(),
         )
         covers_slot = (
             self._last_shadow_run is not None
@@ -4061,6 +4117,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 else 0.0
             ),
             "efficiency_model": self.EFFICIENCY_MODEL.as_dict(),
+            "vehicle_model": getattr(self, "VEHICLE_MODEL", None),
         }
 
     def _shadow_run_dict(

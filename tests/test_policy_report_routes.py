@@ -393,6 +393,30 @@ def test_options_table_labels_discharge_follow_and_shows_gate(tmp_path):
     assert "follow house floor" not in body
 
 
+def test_policy_report_uses_the_recorded_vehicle_model():
+    run = _run(with_params=True)
+    model = {
+        "capacity_soc_percent": [0.0, 50.0, 100.0],
+        "capacity_wh_per_percent": [300.0, 400.0, 500.0],
+        "active_load_kw": 0.1,
+        "current_a": [3.0, 16.0],
+        "charge": {
+            "efficiency": [0.6, 0.88],
+            "ac_power_kw": [0.74, 3.15],
+        },
+        "discharge": {
+            "efficiency": [0.73, 0.94],
+            "ac_power_kw": [0.72, 3.53],
+        },
+    }
+    run["planner"]["vehicle_model"] = model
+
+    ctx = _build_context(run)
+
+    assert ctx.planner.vehicle_model == model
+    assert ctx.planner._state_energy_kwh is not None
+
+
 def test_policy_report_uses_the_run_fixed_discharge_max_only_flag():
     run = _run(with_params=True)
     run["planner"]["fixed_discharge_max_only"] = True
