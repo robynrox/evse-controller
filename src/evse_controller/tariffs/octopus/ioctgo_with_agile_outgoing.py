@@ -327,13 +327,6 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
     #: hybrid-mode change, so the new plan can settle before a handoff arms.
     IDLE_OCPP_SETTLE_SECONDS = 5 * 60.0
 
-    #: Minimum time between a change of DP action mode (charge, discharge,
-    #: idle, follow) inside the same slot.  The policy lookup can change its
-    #: recommendation as the SoC estimate crosses a state boundary; this keeps
-    #: a noisy estimate from flapping the actuator.  Slot-boundary changes and
-    #: readiness/safety overrides are immediate.
-    DP_ACTION_DWELL_SECONDS = 60.0
-
     #: Activation sentinel for an unconditional hybrid floor-plus-follow arc.
     #: Negative means the discharge calculation always commands at least the
     #: floor, even while solar is exporting, and follows positive house import
@@ -752,9 +745,12 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._last_session_signature = None
         self._last_forecast_signature = None
         self._last_dp_action = None
-        self._last_dp_mode = None
-        self._last_dp_mode_at = None
-        self._last_dp_mode_slot = None
+        self._dp_slot_key = None
+        self._dp_slot_action = None
+        self._dp_slot_plan_revision = None
+        self._dp_plan_revision = 0
+        self._dp_control_context = None
+        self._dp_requirements_signature = None
         self._last_dp_blocked = False
         self._last_live_override = None
         self._follow_gate_voltage = 240.0
@@ -903,9 +899,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             # next solve succeeds.  The plan signature mismatch forces a new
             # solve; it must not leave a heuristic-fallback gap meanwhile.
             self._last_dp_action = None
-            self._last_dp_mode = None
-            self._last_dp_mode_at = None
-            self._last_dp_mode_slot = None
+            self._clear_dp_slot_action()
             self._last_dp_blocked = False
             # A changed arc set changes the selected plan.  Give the control
             # loop time to rebuild it before an idle OCPP handoff can arm.
@@ -957,9 +951,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             # Retain the previous runs and policy cells until the new mode's
             # solve succeeds, rather than falling back to the heuristic while
             # the replacement is being computed.
-            self._last_dp_mode = None
-            self._last_dp_mode_at = None
-            self._last_dp_mode_slot = None
+            self._clear_dp_slot_action()
         self._last_dp_action = None
         self._last_dp_blocked = False
         self._last_live_override = None
@@ -980,9 +972,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._last_plan_soc = -1
         self._prev_battery_level = -1
         self._last_dp_action = None
-        self._last_dp_mode = None
-        self._last_dp_mode_at = None
-        self._last_dp_mode_slot = None
+        self._clear_dp_slot_action()
+        self._dp_control_context = None
+        self._dp_requirements_signature = None
         self._last_dp_blocked = False
         self._soc_estimator = None
         self._last_reported_soc = None
@@ -1094,9 +1086,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._last_plan_soc = -1
         self._prev_battery_level = -1
         self._last_dp_action = None
-        self._last_dp_mode = None
-        self._last_dp_mode_at = None
-        self._last_dp_mode_slot = None
+        self._clear_dp_slot_action()
         self._last_dp_blocked = False
         # Re-anchor the estimator to the measured return SoC; do not plan
         # from a pre-trip estimate.
@@ -1258,50 +1248,79 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             )
         return None
 
-    def _apply_dp_action_dwell(
-        self, action: dict, current_slot: int, now
-    ) -> dict:
-        """Hold an in-slot mode change briefly to damp policy churn.
+    def _clear_dp_slot_action(self) -> None:
+        """Forget the committed action for the current half-hour slot."""
+        self._dp_slot_key = None
+        self._dp_slot_action = None
+        self._dp_slot_plan_revision = None
 
-        Readiness and slot-boundary changes bypass the dwell so the target is
-        still met promptly and a new half-hour can change mode immediately.
-        """
-        kind = str(action.get("kind") or "")
-        if (
-            ev_readiness_store.active() is not None
-            or self._last_dp_mode is None
-            or kind == self._last_dp_mode
-            or self._last_dp_mode_slot != current_slot
-            or self._last_dp_mode_at is None
-            or (now - self._last_dp_mode_at).total_seconds()
-            >= self.DP_ACTION_DWELL_SECONDS
+    def note_control_event(self, reason: str = "") -> None:
+        """Invalidate the committed DP action after an external control change."""
+        had_action = self._dp_slot_action is not None
+        self._clear_dp_slot_action()
+        self._last_dp_action = None
+        if had_action:
+            debug(
+                "IOCTGO_AGILEOUT: Cleared committed DP slot action"
+                + (f" ({reason})" if reason else "")
+            )
+
+    @staticmethod
+    def _dp_control_context_key(state) -> tuple:
+        evse_state = getattr(
+            state, "effective_state", getattr(state, "evse_state", None)
+        )
+        ocpp_active = bool(_ocpp_handoff_active())
+        if evse_state in DISCONNECTED_STATES:
+            if ocpp_masks_disconnect(
+                disconnected=True,
+                ocpp_active=ocpp_active,
+            ):
+                # A raw DISCONNECTED during OCPP ownership is phantom.
+                connection = "connected"
+            else:
+                connection = "disconnected"
+        elif evse_state in (
+            EvseState.NO_COMMS,
+            EvseState.COMMS_FAILURE,
+            EvseState.UNKNOWN,
+            EvseState.ERROR,
+            EvseState.ERROR_UNCONFIGURED_POWER_SHARING,
+            EvseState.POWER_DEMAND_TOO_HIGH,
+            EvseState.STANDBY,
         ):
-            if kind != self._last_dp_mode:
-                self._last_dp_mode = kind
-                self._last_dp_mode_at = now
-            self._last_dp_mode_slot = current_slot
-            return action
-        if self._last_dp_action is not None:
-            return dict(self._last_dp_action)
-        self._last_dp_mode = kind
-        self._last_dp_mode_at = now
-        self._last_dp_mode_slot = current_slot
-        return action
+            connection = (
+                "fault:"
+                + str(getattr(evse_state, "name", evse_state))
+            )
+        else:
+            connection = "connected"
+        return (connection, ocpp_active)
 
-    def _dp_control_result(self, state, dayMinute: int):
-        """Return the DP actuator tuple for this slot, or None to fall back.
+    def _note_dp_control_context(self, state) -> None:
+        context = self._dp_control_context_key(state)
+        if self._dp_control_context is None:
+            self._dp_control_context = context
+            return
+        if context == self._dp_control_context:
+            return
+        self._clear_dp_slot_action()
+        self._last_dp_action = None
+        debug(
+            "IOCTGO_AGILEOUT: DP control context changed "
+            f"{self._dp_control_context} -> {context}; clearing committed "
+            "slot action"
+        )
+        self._dp_control_context = context
 
-        The policy surface is the primary feedback law.  It gives the best
-        action for the current SoC without re-solving the horizon.  The
-        recorded path is retained as a fallback for older runs and for the
-        brief window before a new policy has been computed.
-        """
-        current_slot = int(dayMinute) // 30
-        run = self._selected_dp_run()
-        now = self.get_current_datetime()
-        if not self._dp_run_usable(run, current_slot, now):
-            return None
-
+    def _select_dp_action(
+        self,
+        state,
+        current_slot: int,
+        now,
+        run: Optional[dict],
+    ) -> Optional[dict]:
+        """Choose the DP action for this slot at the current SoC."""
         policy = self._selected_policy()
         cells = (
             policy.get((now.date(), current_slot))
@@ -1332,7 +1351,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 )
                 option = cells[state_index].action
                 if option is not None:
-                    action = {
+                    return {
                         "slot": current_slot,
                         "kind": option.kind,
                         "current_a": option.current_a,
@@ -1342,20 +1361,42 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                         "floor_current_a": option.floor_current_a,
                         "gate_w": option.gate_w,
                     }
-                    action = self._apply_dp_action_dwell(
-                        action, current_slot, now
-                    )
-                    self._last_dp_action = dict(action)
-                    return self._dp_action_control(action)
 
         action = self._dp_action_for_slot(
             run, current_slot, now.date()
         )
-        if action is None:
+        return dict(action) if action is not None else None
+
+    def _dp_control_result(self, state, dayMinute: int):
+        """Return the DP actuator tuple for this slot, or None to fall back.
+
+        A slot action is selected once at the slot boundary (or after a new
+        DP solve or control-context invalidation) and committed for the rest
+        of the half-hour.  Ordinary SoC estimate movement does not re-roll it.
+        """
+        current_slot = int(dayMinute) // 30
+        run = self._selected_dp_run()
+        now = self.get_current_datetime()
+        if not self._dp_run_usable(run, current_slot, now):
             return None
-        action = self._apply_dp_action_dwell(
-            dict(action), current_slot, now
-        )
+
+        slot_key = (now.date(), current_slot)
+        revision = self._dp_plan_revision
+        if (
+            self._dp_slot_key == slot_key
+            and self._dp_slot_action is not None
+            and self._dp_slot_plan_revision == revision
+        ):
+            action = dict(self._dp_slot_action)
+        else:
+            action = self._select_dp_action(
+                state, current_slot, now, run
+            )
+            if action is None:
+                return None
+            self._dp_slot_key = slot_key
+            self._dp_slot_action = dict(action)
+            self._dp_slot_plan_revision = revision
         self._last_dp_action = dict(action)
         return self._dp_action_control(action)
 
@@ -1792,6 +1833,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             if self._last_live_override is not None:
                 return f"Live: {self._last_live_override.reason}"
             if self._last_dp_blocked:
+                if self._dp_slot_action is not None:
+                    return "DP action stopped by SoC guard"
                 return "Heuristic fallback for this slot"
             run = self._selected_dp_run()
             if run is None:
@@ -1964,6 +2007,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
     def refresh_configuration(self) -> None:
         """Re-apply device limits after a config or driver change."""
         self._apply_hardware_limits()
+        self._clear_dp_slot_action()
+        self._last_dp_action = None
         self.BATTERY_ROUND_TRIP_EFFICIENCY_BIDIRECTIONAL = (
             self.solar_export_round_trip()
         )
@@ -3580,6 +3625,17 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             )
         )
         session_signature = self._planner_session_signature()
+        requirements_signature = (target_signature, session_signature)
+        if self._dp_requirements_signature is None:
+            self._dp_requirements_signature = requirements_signature
+        elif requirements_signature != self._dp_requirements_signature:
+            self._dp_requirements_signature = requirements_signature
+            self._clear_dp_slot_action()
+            self._last_dp_action = None
+            debug(
+                "IOCTGO_AGILEOUT: DP requirements changed; clearing "
+                "committed slot action"
+            )
         forecast_signature = (
             self._component_forecast_signature()
             if self._uses_component_forecast
@@ -3774,6 +3830,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 self._apply_readiness_target_to_run(run, readiness_info)
             self._history.record_run(now.date(), run)
             self._last_shadow_run = run
+            if self._learning_mode != "control_comp":
+                self._dp_plan_revision += 1
             self._last_shadow_slot = current_slot
             self._last_shadow_soc = battery
             self._last_target_signature = target_signature
@@ -3825,6 +3883,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                         )
                     self._last_component_shadow_run = component_run
                     if self._learning_mode == "control_comp":
+                        self._dp_plan_revision += 1
                         self._history.record_run(now.date(), component_run)
                     debug(
                         "IOCTGO_AGILEOUT: Component preview for slot "
@@ -10790,6 +10849,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         heuristic result is the fallback.
         """
         previous = self._decision_snapshot
+        self._note_dp_control_context(state)
         result = self._decide_control_state(state, dayMinute)
         self._last_live_override = None
         if self._decision_snapshot is not previous:
@@ -10806,6 +10866,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             )
         ):
             ev_readiness_store.complete(target.id)
+            # The target that shaped the committed action has ended.
+            self._clear_dp_slot_action()
+            self._last_dp_action = None
         override = self._readiness_charge_override(state, now)
         if override is not None:
             self._last_dp_action = None
@@ -10845,11 +10908,16 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         if action and self._dp_action_blocked(state, action):
             debug(
                 "IOCTGO_AGILEOUT: DP action blocked by the SoC guard; "
-                "using the heuristic"
+                "stopping rather than switching to the heuristic"
             )
             self._last_dp_action = None
             self._last_dp_blocked = True
-            return result
+            return (
+                ControlState.DORMANT,
+                None,
+                None,
+                "IOCTGO_AGILEOUT: DP action stopped by SoC guard",
+            )
         if self._readiness_floor_blocks(state, now, dp_result):
             self._last_dp_action = None
             return (

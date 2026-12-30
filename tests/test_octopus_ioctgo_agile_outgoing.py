@@ -7973,7 +7973,7 @@ class TestShadowPlannerAndEstimator:
         assert tariff._last_dp_action is None
         assert (
             tariff.learning_preview_label()
-            == "Heuristic fallback for this slot"
+            == "DP action stopped by SoC guard"
         )
 
     def test_dp_charge_is_blocked_at_the_actual_ceiling(
@@ -8008,6 +8008,344 @@ class TestShadowPlannerAndEstimator:
 
         assert not str(result[3]).startswith("DP:")
         assert tariff._last_dp_action is None
+
+    @staticmethod
+    def _cells_by_soc(
+        split_soc,
+        *,
+        low_kind="charge",
+        low_amps=10.0,
+        high_kind="discharge",
+        high_amps=7.0,
+        step=0.1,
+    ):
+        from types import SimpleNamespace
+
+        def option(kind, amps):
+            return SimpleNamespace(
+                kind=kind,
+                current_a=amps,
+                current_min_a=None,
+                current_max_a=None,
+                follow=False,
+                floor_current_a=None,
+                gate_w=None,
+            )
+
+        count = int(round(100.0 / step)) + 1
+        cells = []
+        for index in range(count):
+            soc = index * step
+            if soc < split_soc:
+                value = option(low_kind, low_amps)
+            else:
+                value = option(high_kind, high_amps)
+            cells.append(SimpleNamespace(action=value))
+        return tuple(cells)
+
+    def test_dp_slot_action_is_committed_until_new_solve_or_slot(
+        self, tmp_path, monkeypatch
+    ):
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        clock = [fixed]
+        with patch.object(
+            IOctGoWithAgileOutgoingTariff, "_fetch_rates_async"
+        ):
+            tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_hist")
+        tariff.set_time_functions(datetime_func=lambda: clock[0])
+        today = fixed.date()
+        step = tariff._soc_step_percent()
+        tariff._live_policy_cells = {
+            (today, 24): self._cells_by_soc(
+                62.0, step=step
+            ),
+            (today, 25): self._cells_by_soc(
+                -1.0,
+                high_kind="idle",
+                high_amps=0.0,
+                step=step,
+            ),
+        }
+        tariff._last_shadow_slot = 24
+        tariff._last_shadow_run = {
+            "day": today.isoformat(),
+            "slot": 24,
+            "actions": [
+                {
+                    "slot": 24,
+                    "kind": "charge",
+                    "current_a": 10.0,
+                    "commanded_current_a": 10,
+                },
+                {
+                    "slot": 25,
+                    "kind": "idle",
+                    "current_a": 0.0,
+                    "commanded_current_a": 0,
+                },
+            ],
+            "inputs": [{"slot": 24}, {"slot": 25}],
+        }
+        tariff._soc_estimator = SimpleNamespace(soc_percent=60.0)
+        monkeypatch.setattr(
+            tariff,
+            "_update_soc_estimator",
+            lambda state, now: tariff._soc_estimator,
+        )
+        monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
+
+        first = tariff.get_control_state(create_test_state(60), 12 * 60)
+        assert first[3] == "DP: Charge 10A"
+        assert tariff.learning_preview_label() == "DP: Charge 10A"
+
+        # Ordinary SoC movement into another policy cell does not re-roll it.
+        tariff._soc_estimator.soc_percent = 64.0
+        held = tariff.get_control_state(create_test_state(64), 12 * 60)
+        assert held[3] == "DP: Charge 10A"
+
+        # A genuine new solve refreshes the slot action immediately.
+        tariff._dp_plan_revision += 1
+        refreshed = tariff.get_control_state(
+            create_test_state(64), 12 * 60
+        )
+        assert refreshed[3] == "DP: Discharge 7A"
+
+        # A new half-hour slot also starts from a fresh policy lookup.
+        clock[0] = fixed + timedelta(minutes=30)
+        next_slot = tariff.get_control_state(
+            create_test_state(64), 12 * 60 + 30
+        )
+        assert next_slot[3] == "DP: Idle"
+
+    def test_dp_slot_commitment_resets_on_control_event_and_evse_fault(
+        self, tmp_path, monkeypatch
+    ):
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        with patch.object(
+            IOctGoWithAgileOutgoingTariff, "_fetch_rates_async"
+        ):
+            tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_hist")
+        tariff.set_time_functions(datetime_func=lambda: fixed)
+        today = fixed.date()
+        tariff._live_policy_cells = {
+            (today, 24): self._cells_by_soc(
+                62.0, step=tariff._soc_step_percent()
+            ),
+        }
+        tariff._last_shadow_slot = 24
+        tariff._last_shadow_run = {
+            "day": today.isoformat(),
+            "slot": 24,
+            "actions": [
+                {
+                    "slot": 24,
+                    "kind": "charge",
+                    "current_a": 10.0,
+                    "commanded_current_a": 10,
+                }
+            ],
+            "inputs": [{"slot": 24}],
+        }
+        tariff._soc_estimator = SimpleNamespace(soc_percent=60.0)
+        monkeypatch.setattr(
+            tariff,
+            "_update_soc_estimator",
+            lambda state, now: tariff._soc_estimator,
+        )
+        monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
+
+        connected = create_test_state(60)
+        connected.evse_state = EvseState.CHARGING
+        assert (
+            tariff.get_control_state(connected, 12 * 60)[3]
+            == "DP: Charge 10A"
+        )
+        tariff._soc_estimator.soc_percent = 64.0
+        moved = create_test_state(64)
+        moved.evse_state = EvseState.CHARGING
+        assert (
+            tariff.get_control_state(moved, 12 * 60)[3]
+            == "DP: Charge 10A"
+        )
+
+        # A dashboard/system override invalidates the commitment even
+        # though the slot and EVSE connection are unchanged.
+        tariff.note_control_event("override")
+        assert tariff._dp_slot_action is None
+        after_override = tariff.get_control_state(moved, 12 * 60)
+        assert after_override[3] == "DP: Discharge 7A"
+
+        # A fresh solve puts a charge action back on the slot; an EVSE fault
+        # then invalidates it and refreshes at the current SoC.
+        tariff._soc_estimator.soc_percent = 60.0
+        tariff._dp_plan_revision += 1
+        connected_60 = create_test_state(60)
+        connected_60.evse_state = EvseState.CHARGING
+        assert (
+            tariff.get_control_state(connected_60, 12 * 60)[3]
+            == "DP: Charge 10A"
+        )
+        tariff._soc_estimator.soc_percent = 64.0
+        assert (
+            tariff.get_control_state(moved, 12 * 60)[3]
+            == "DP: Charge 10A"
+        )
+        fault = create_test_state(64)
+        fault.evse_state = EvseState.STANDBY
+        fault_result = tariff.get_control_state(fault, 12 * 60)
+        assert fault_result[3] == "DP: Discharge 7A"
+
+        # Disconnect and reconnect likewise invalidate the committed action.
+        tariff.note_control_event("reset")
+        tariff._soc_estimator.soc_percent = 60.0
+        connected_60 = create_test_state(60)
+        connected_60.evse_state = EvseState.CHARGING
+        assert (
+            tariff.get_control_state(connected_60, 12 * 60)[3]
+            == "DP: Charge 10A"
+        )
+        tariff._soc_estimator.soc_percent = 64.0
+        assert (
+            tariff.get_control_state(moved, 12 * 60)[3]
+            == "DP: Charge 10A"
+        )
+        departed = create_test_state(64)
+        departed.evse_state = EvseState.DISCONNECTED
+        assert (
+            tariff.get_control_state(departed, 12 * 60)[3]
+            == "DP: Discharge 7A"
+        )
+        returned = create_test_state(64)
+        returned.evse_state = EvseState.CHARGING
+        assert (
+            tariff.get_control_state(returned, 12 * 60)[3]
+            == "DP: Discharge 7A"
+        )
+
+    def test_dp_requirements_change_clears_committed_slot_action(
+        self, tmp_path, monkeypatch
+    ):
+        from types import SimpleNamespace
+
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        with patch.object(
+            IOctGoWithAgileOutgoingTariff, "_fetch_rates_async"
+        ):
+            tariff = _build_tariff()
+        today, _ = self._prepare_shadow_tariff(tariff, tmp_path)
+        tariff.set_time_functions(datetime_func=lambda: fixed)
+        tariff._learning_mode = "control_hist"
+        tariff._dp_requirements_signature = (None, ())
+        tariff._dp_slot_key = (today, 24)
+        tariff._dp_slot_action = {
+            "slot": 24,
+            "kind": "charge",
+            "current_a": 7.0,
+        }
+        tariff._dp_slot_plan_revision = tariff._dp_plan_revision
+        tariff._last_dp_action = dict(tariff._dp_slot_action)
+        session = EnergySession(
+            FREE_IMPORT,
+            fixed.replace(hour=13, minute=0),
+            fixed.replace(hour=14, minute=0),
+        )
+        tariff.session_store = SimpleNamespace(sessions=[session])
+        monkeypatch.setattr(
+            tariff,
+            "_with_follow_gates",
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                RuntimeError("stop after invalidation")
+            ),
+        )
+
+        tariff._shadow_plan(create_test_state(60), 24, fixed)
+
+        assert tariff._dp_slot_action is None
+        assert tariff._dp_slot_key is None
+        assert tariff._last_dp_action is None
+
+    def test_blocked_dp_action_stops_instead_of_heuristic_opposite(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_hist")
+        now = tariff.get_current_datetime()
+        today = now.date()
+        tariff._last_shadow_slot = 24
+        tariff._last_shadow_run = {
+            "day": today.isoformat(),
+            "slot": 24,
+            "actions": [
+                {
+                    "slot": 24,
+                    "kind": "charge",
+                    "current_a": 10.0,
+                    "commanded_current_a": 10,
+                }
+            ],
+            "inputs": [{"slot": 24}],
+        }
+        tariff._live_policy_cells = {
+            (today, 24): self._cells_by_soc(
+                -1.0,
+                high_kind="charge",
+                high_amps=10.0,
+                step=tariff._soc_step_percent(),
+            ),
+        }
+        monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
+        monkeypatch.setattr(
+            tariff,
+            "_decide_control_state",
+            lambda state, minute: (
+                ControlState.DISCHARGE,
+                9,
+                9,
+                "heuristic opposite action",
+            ),
+        )
+
+        result = tariff.get_control_state(create_test_state(97), 12 * 60)
+
+        assert result[0] == ControlState.DORMANT
+        assert result[1] is None
+        assert result[2] is None
+        assert "stopped" in result[3]
+        assert tariff._last_dp_action is None
+        assert (
+            tariff.learning_preview_label()
+            == "DP action stopped by SoC guard"
+        )
 
     def test_control_comp_uses_the_component_run(self, tmp_path, monkeypatch):
         monkeypatch.setattr(
@@ -9600,6 +9938,38 @@ class TestVehicleReturn:
         )
         agile_tariff._update_soc_estimator(state, now)
         assert agile_tariff._soc_estimator is None
+
+    def test_ocpp_handoff_disconnect_keeps_slot_control_context(
+        self, agile_tariff, monkeypatch
+    ):
+        from evse_controller.tariffs.octopus import (
+            ioctgo_with_agile_outgoing as module,
+        )
+
+        monkeypatch.setattr(
+            module, "_ocpp_transition_blanking", lambda: False
+        )
+        monkeypatch.setattr(
+            module, "_ocpp_handoff_active", lambda: True
+        )
+        phantom = create_test_state(60)
+        phantom.evse_state = EvseState.FREERUN
+        phantom._actual_modbus_state = EvseState.DISCONNECTED
+        connected = create_test_state(60)
+        connected.evse_state = EvseState.CHARGING
+
+        assert module.IOctGoWithAgileOutgoingTariff._dp_control_context_key(
+            phantom
+        ) == module.IOctGoWithAgileOutgoingTariff._dp_control_context_key(
+            connected
+        ) == ("connected", True)
+
+        monkeypatch.setattr(
+            module, "_ocpp_handoff_active", lambda: False
+        )
+        assert module.IOctGoWithAgileOutgoingTariff._dp_control_context_key(
+            phantom
+        ) == ("disconnected", False)
 
     def test_ocpp_handoff_active_includes_confirmed_ocpp_state(
         self, agile_tariff, monkeypatch

@@ -314,13 +314,31 @@ def _load_exec_state():
         error(f"Failed to load execution state: {e}")
         return None, None, None, None
 
+def _note_tariff_control_event(reason: str) -> None:
+    """Invalidate the tariff's committed DP slot action after a control change."""
+    tariff = tariffManager.get_tariff()
+    note = getattr(tariff, "note_control_event", None)
+    if not callable(note):
+        return
+    try:
+        note(reason)
+    except Exception as exc:
+        warning(f"CONTROL: could not invalidate tariff slot action: {exc}")
+
+
 def _set_exec_state(new_state, new_previous_state=None):
     """Set execution state and persist it to disk."""
     global execState, previous_state
+    previous = globals().get("execState")
     execState = new_state
     if new_previous_state is not None:
         previous_state = new_previous_state
     _save_exec_state()
+    if previous is not new_state:
+        _note_tariff_control_event(
+            "exec state "
+            f"{getattr(previous, 'name', previous)} -> {new_state.name}"
+        )
     info(f"Execution state changed to: {new_state.name}")
 
 
@@ -354,6 +372,7 @@ def _set_override(mode: ExecState, reason: str, *, source: str = "dashboard",
         expires_at=expires_at,
     )
     _set_exec_state(mode)
+    _note_tariff_control_event(f"override {mode.name}: {reason}")
     info(
         f"CONTROL OVERRIDE: {mode.name} ({reason}); tariff remains active "
         "as an observer"
@@ -369,6 +388,7 @@ def _clear_override(reason: str = "cleared") -> None:
     info(f"CONTROL OVERRIDE CLEARED: {reason}")
     active_override = None
     _save_exec_state()
+    _note_tariff_control_event(f"override cleared: {reason}")
 
 
 def _tariff_display_name() -> str:
