@@ -190,6 +190,15 @@ class Config:
         return get_data_dir() / "state" / "agile_tail_values"
 
     @property
+    def AGILE_HISTORY_AUTO_BACKFILL(self):
+        """Whether the tariff may backfill missing recent Agile history."""
+        return bool(
+            self._get_config_value(
+                "octopus", "agile_history_auto_backfill", True
+            )
+        )
+
+    @property
     def LOAD_PROFILE_DIR(self):
         """Directory holding sparse per-slot power histograms per day."""
         self._ensure_initialized()

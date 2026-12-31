@@ -233,6 +233,11 @@ def isolated_agile_price_tail(tmp_path, monkeypatch):
         "AGILE_TAIL_VALUE_DIR",
         property(lambda self: tmp_path / "agile_tail_values"),
     )
+    monkeypatch.setattr(
+        Config,
+        "AGILE_HISTORY_AUTO_BACKFILL",
+        property(lambda self: False),
+    )
     yield
 
 

@@ -8558,6 +8558,61 @@ class TestShadowPlannerAndEstimator:
             target_soc_percent=97.0
         )._terminal_credit_curve is None
 
+    def test_missing_history_starts_background_backfill(
+        self, tmp_path, monkeypatch
+    ):
+        from types import SimpleNamespace
+        import threading
+
+        from evse_controller.tariffs.octopus import (
+            ioctgo_with_agile_outgoing as module,
+        )
+        from evse_controller.utils.config import Config
+
+        monkeypatch.setattr(
+            Config,
+            "AGILE_HISTORY_AUTO_BACKFILL",
+            property(lambda self: True),
+        )
+        tariff = _build_tariff()
+        tariff.dynamic_import = False
+        tariff.dynamic_export = True
+        tariff._load_profile.set_directory(tmp_path / "load_profile")
+        called = threading.Event()
+        captured = {}
+
+        def fake_backfill(directory, *, region, series_products, **kwargs):
+            captured.update(
+                directory=directory,
+                region=region,
+                series_products=series_products,
+            )
+            called.set()
+            return {"export": {"days_updated": 30}}
+
+        monkeypatch.setattr(
+            module, "backfill_price_history", fake_backfill
+        )
+        anchor = tariff.get_current_datetime().date()
+        planner_input = SimpleNamespace(
+            slots=[
+                SimpleNamespace(
+                    start=datetime.combine(anchor, time.min)
+                    + timedelta(hours=12)
+                )
+            ]
+        )
+
+        tariff._refresh_tail_value_model(planner_input)
+
+        assert called.wait(2.0)
+        thread = tariff._agile_backfill_thread
+        if thread is not None:
+            thread.join(timeout=2.0)
+        assert captured["region"] == tariff.region
+        assert "export" in captured["series_products"]
+        assert tariff._shadow_force_replan is True
+
     def test_control_comp_uses_the_component_run(self, tmp_path, monkeypatch):
         monkeypatch.setattr(
             IOctGoWithAgileOutgoingTariff,

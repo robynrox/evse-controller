@@ -31,6 +31,7 @@ from evse_controller.planner.dp import DpPlanner, PlannerSlot
 CACHE_VERSION = 1
 PREDICTOR_NAME = "blend_prev_median7_0.50"
 DEFAULT_TAIL_DAYS = 6
+DEFAULT_BACKFILL_DAYS = 30
 DEFAULT_TAIL_SOC_STEP_PERCENT = 0.5
 SLOTS_PER_DAY = 48
 UK_TZ = ZoneInfo("Europe/London")
@@ -278,6 +279,59 @@ def _predict_series_days(
             rows.append((target_day, predicted))
         profiles[target_day] = profile
     return profiles
+
+
+def backfill_price_history(
+    directory: Path | str,
+    *,
+    region: str,
+    series_products: Mapping[str, str],
+    days: int = DEFAULT_BACKFILL_DAYS,
+    today: Optional[date] = None,
+    timeout: float = 20.0,
+    page_size: int = 1500,
+) -> dict[str, dict]:
+    """Backfill recent Agile history for the active region.
+
+    Called in a background thread by the tariff when its local history is
+    missing or too short for the representative-tail predictor.  It only
+    fetches a bounded recent window, not the entire API archive.
+    """
+    from evse_controller.tools.fetch_agile_history import (
+        AgileHistoryClient,
+        build_manifest,
+        fetch_series,
+        write_manifest,
+    )
+
+    end_day = (today or date.today()) + timedelta(days=1)
+    start_day = (today or date.today()) - timedelta(
+        days=max(7, int(days)) - 1
+    )
+    root = Path(directory).expanduser()
+    client = AgileHistoryClient(
+        timeout=timeout, page_size=page_size
+    )
+    results = {}
+    for series, product_code in series_products.items():
+        results[series] = fetch_series(
+            output_dir=root,
+            series=series,
+            region=region,
+            product_code=product_code,
+            client=client,
+            start=start_day,
+            end=end_day,
+            force=False,
+            delay=0.05,
+            quiet=True,
+            allow_incremental=False,
+        )
+    try:
+        write_manifest(root, build_manifest(root))
+    except OSError:
+        pass
+    return results
 
 
 def predict_tail_profiles(

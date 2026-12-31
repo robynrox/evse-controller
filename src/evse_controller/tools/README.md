@@ -116,8 +116,10 @@ This directory contains standalone utility scripts for the EVSE controller proje
   Add `--write` to persist `state/vehicle_models/<vehicle_id>.json`.
   This is observational; it does not change planner control yet.
 
-For the live tail continuation cache, backfill both Agile series into the
-runtime state path, e.g.::
+The live tariff automatically backfills a recent window of Agile history
+for its configured region when the tail predictor has insufficient local
+history.  For a manual/research backfill (for example multiple regions or the
+full archive), write into the runtime history path::
 
     PYTHONPATH=src python3 -m evse_controller.tools.fetch_agile_history \
         --series both --regions all \

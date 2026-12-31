@@ -28,7 +28,9 @@ from evse_controller.execution_state import ocpp_masks_disconnect
 from evse_controller.agile_tail_value import (
     DEFAULT_TAIL_DAYS,
     DEFAULT_TAIL_SOC_STEP_PERCENT,
+    backfill_price_history,
     build_tail_value_model,
+    load_price_series,
     load_tail_value_model,
     predict_tail_profiles,
     record_price_rates,
@@ -771,6 +773,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._tail_value_model = None
         self._active_tail_model = None
         self._tail_value_failed_id = None
+        self._agile_backfill_lock = threading.Lock()
+        self._agile_backfill_thread = None
+        self._agile_backfill_last_attempt = None
         self._follow_gate_voltage = 240.0
         self._component_model = None
         self._component_model_path = None
@@ -3200,6 +3205,74 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         )
         return {key: model.get(key) for key in keys}
 
+    def _maybe_start_agile_history_backfill(self) -> bool:
+        """Start a bounded background backfill when local history is short."""
+        if not getattr(config, "AGILE_HISTORY_AUTO_BACKFILL", True):
+            return False
+        products = {}
+        if self.dynamic_import:
+            products["import"] = config.OCTOPUS_AGILE_IMPORT_PRODUCT
+        if self.dynamic_export:
+            products["export"] = self.tariff_code
+        if not products:
+            return False
+        now_epoch = time_module.time()
+        with self._agile_backfill_lock:
+            if (
+                self._agile_backfill_thread is not None
+                and self._agile_backfill_thread.is_alive()
+            ):
+                return False
+            if (
+                self._agile_backfill_last_attempt is not None
+                and now_epoch - self._agile_backfill_last_attempt < 1800.0
+            ):
+                return False
+            self._agile_backfill_last_attempt = now_epoch
+            region = self.region
+            history_dir = config.AGILE_PRICE_HISTORY_DIR
+
+            def worker():
+                try:
+                    results = backfill_price_history(
+                        history_dir,
+                        region=region,
+                        series_products=dict(products),
+                        today=self.get_current_datetime().date(),
+                    )
+                    info(
+                        "IOCTGO_AGILEOUT: Backfilled Agile price history "
+                        f"for region {region}: "
+                        + ", ".join(
+                            f"{series}={result.get('days_updated', 0)}d"
+                            for series, result in results.items()
+                        )
+                    )
+                    self._shadow_force_replan = True
+                except Exception as exc:
+                    warning(
+                        "IOCTGO_AGILEOUT: Agile price history backfill "
+                        f"failed: {exc}"
+                    )
+                finally:
+                    with self._agile_backfill_lock:
+                        self._agile_backfill_thread = None
+
+            thread = threading.Thread(target=worker, daemon=True)
+            self._agile_backfill_thread = thread
+            thread.start()
+            return True
+
+    def _history_ready_for_tail(self, series: str, anchor_date) -> bool:
+        days = load_price_series(
+            config.AGILE_PRICE_HISTORY_DIR,
+            series=series,
+            region=self.region,
+            start_day=anchor_date - timedelta(days=6),
+            end_day=anchor_date,
+        )
+        return anchor_date in days and len(days) >= 7
+
     def _refresh_tail_value_model(self, planner_input) -> None:
         """Load or compute the representative-tail continuation curve."""
         self._active_tail_model = None
@@ -3211,7 +3284,12 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 anchor_date + timedelta(days=offset)
                 for offset in range(1, DEFAULT_TAIL_DAYS + 1)
             ]
+            history_short = False
             if self.dynamic_import:
+                if not self._history_ready_for_tail(
+                    "import", anchor_date
+                ):
+                    history_short = True
                 predicted_import = predict_tail_profiles(
                     config.AGILE_PRICE_HISTORY_DIR,
                     series="import",
@@ -3220,6 +3298,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     future_days=tail_dates,
                 )
                 if predicted_import is None:
+                    self._maybe_start_agile_history_backfill()
                     return
                 import_rows = [
                     predicted_import[day] for day in tail_dates
@@ -3235,6 +3314,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                         row.append(float(price))
                     import_rows.append(row)
             if self.dynamic_export:
+                if not self._history_ready_for_tail(
+                    "export", anchor_date
+                ):
+                    history_short = True
                 predicted_export = predict_tail_profiles(
                     config.AGILE_PRICE_HISTORY_DIR,
                     series="export",
@@ -3243,6 +3326,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     future_days=tail_dates,
                 )
                 if predicted_export is None:
+                    self._maybe_start_agile_history_backfill()
                     return
                 export_rows = [
                     predicted_export[day] for day in tail_dates
@@ -3258,6 +3342,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                         row.append(float(price))
                     export_rows.append(row)
 
+            if history_short:
+                self._maybe_start_agile_history_backfill()
             load_stats = self._load_profile.for_date(anchor_date)
             load_rows = []
             profile_slots = 0
