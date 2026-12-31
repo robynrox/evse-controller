@@ -270,3 +270,49 @@ def test_fit_all_direct_diffuse_solar_shading(tmp_path):
     assert solar["direct_shading"]
     assert solar["diffuse_shading"]
     assert solar["shading"]
+
+
+def test_fit_all_learns_recent_solar_slot_bias(tmp_path):
+    base = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+    records = [
+        Record(
+            when=base + timedelta(days=index),
+            slot=24,
+            temperature_c=15.0,
+            gti_wm2=500.0,
+            house_kw=0.5,
+            solar_kw=(2.0 if index < 5 else 0.5),
+            heat_kw=0.1,
+            baseload_kw=2.4,
+        )
+        for index in range(10)
+    ]
+
+    summary = fit_all(
+        records,
+        kwp=4.7,
+        inverter_limit_kw=3.6,
+        latitude=51.5,
+        longitude=-3.2,
+        timezone="Europe/London",
+        min_samples=1,
+        min_gti=100.0,
+        pr_min_gti=700.0,
+        temperature_bin_c=2.0,
+        output_dir=tmp_path,
+        model_name="live_model.json",
+        solar_bias_window_days=5,
+        solar_bias_regularization_kw=0.05,
+        solar_bias_min_days=3,
+        quiet=True,
+    )
+
+    payload = json.loads((tmp_path / "live_model.json").read_text())
+    bias = payload["solar_model"]["bias_correction"]
+    assert summary["solar_bias"]["status"] == "complete"
+    assert summary["solar_bias"]["days_used"] == 5
+    assert bias["method"] == "slot_factor"
+    assert bias["window_days"] == 5
+    assert bias["fitted_start"] == "2026-01-06"
+    assert bias["fitted_end"] == "2026-01-10"
+    assert bias["factors"]["24"] < 1.0

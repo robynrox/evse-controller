@@ -200,6 +200,9 @@ class LiveModelFitScheduler:
             "solar_shading_model": (
                 config.WEATHER_SOLAR_SHADING_MODEL
             ),
+            "solar_bias_window_days": 14,
+            "solar_bias_regularization_kw": 0.05,
+            "solar_bias_min_days": 3,
             "timezone": "Europe/London",
             "min_samples": 5,
             "min_gti": 100.0,

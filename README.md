@@ -1804,6 +1804,15 @@ matches their labels case-insensitively (`solar`, `heat`). The normal Shelly
 channel labels already do this if the solar and heat-pump meters are
 configured.
 
+Each live fit also stores a small recent solar forecast correction in
+`live_model.json`: for every half-hour slot it compares the fitted model's
+replay with the measured solar output over the last 14 complete days and
+stores a regularised multiplicative factor (clamped to 0.25–4.0). It uses only
+the records already loaded for the fit — daily reports when InfluxDB is
+disabled — and the local historical forecast weather archive, so it adds no
+InfluxDB requirement. Older model files without the correction keep working;
+the correction is reapplied automatically after each daily refit.
+
 Every run records `solver_version` and `solver_mode`. Bump
 `evse_controller.planner.version.SOLVER_VERSION` whenever a planner change can
 alter the chosen action or its cost, even if the configuration is unchanged.

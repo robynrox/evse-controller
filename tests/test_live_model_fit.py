@@ -134,6 +134,9 @@ def test_spec_carries_the_configured_geometry(tmp_path, monkeypatch):
     assert spec["archive_weather_path"].endswith("weather_history.csv.gz")
     assert spec["forecast_model"] == "ecmwf_aifs025_single"
     assert spec["solar_shading_model"] == "direct_diffuse"
+    assert spec["solar_bias_window_days"] == 14
+    assert spec["solar_bias_regularization_kw"] == 0.05
+    assert spec["solar_bias_min_days"] == 3
     assert spec["model_path"].endswith("live_model.json")
     assert spec["battery_telemetry_dir"].endswith("battery_telemetry")
     assert spec["vehicle_models_dir"].endswith("vehicle_models")

@@ -469,6 +469,24 @@ def run_job(job_dir: Path) -> int:
                     "status": "failed",
                     "error": f"{type(exc).__name__}: {exc}",
                 }
+        try:
+            solar_bias_window_days = int(
+                job.get("solar_bias_window_days", 14)
+            )
+        except (TypeError, ValueError):
+            solar_bias_window_days = 14
+        try:
+            solar_bias_regularization_kw = float(
+                job.get("solar_bias_regularization_kw", 0.05)
+            )
+        except (TypeError, ValueError):
+            solar_bias_regularization_kw = 0.05
+        try:
+            solar_bias_min_days = int(
+                job.get("solar_bias_min_days", 3)
+            )
+        except (TypeError, ValueError):
+            solar_bias_min_days = 3
         summary = fit_all(
             records,
             kwp=float(job["kwp"]),
@@ -482,6 +500,11 @@ def run_job(job_dir: Path) -> int:
             panel_azimuth=float(job["panel_azimuth"]),
             panel_tilt=float(job["panel_tilt"]),
             solar_shading_model=solar_shading_model,
+            solar_bias_window_days=solar_bias_window_days,
+            solar_bias_regularization_kw=(
+                solar_bias_regularization_kw
+            ),
+            solar_bias_min_days=solar_bias_min_days,
             timezone=str(job["timezone"]),
             min_samples=int(job["min_samples"]),
             min_gti=float(job["min_gti"]),

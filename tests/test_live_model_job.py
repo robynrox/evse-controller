@@ -299,7 +299,7 @@ def test_worker_uses_daily_reports_without_influx(
     import evse_controller.tools.evaluate_net_grid_forecast as forecast_tool
     import evse_controller.tools.fetch_weather_history as fetch_tool
 
-    calls = {"export": 0}
+    calls = {"export": 0, "fit_kwargs": None}
 
     def fake_export(argv):
         calls["export"] += 1
@@ -309,6 +309,7 @@ def test_worker_uses_daily_reports_without_influx(
         return _records(14)
 
     def fake_fit_all(records, **kwargs):
+        calls["fit_kwargs"] = dict(kwargs)
         path = Path(kwargs["output_dir"]) / kwargs["model_name"]
         path.write_text(json.dumps({"fit_mode": "all"}))
         return {"fit_mode": "all", "model_path": str(path)}
@@ -331,6 +332,9 @@ def test_worker_uses_daily_reports_without_influx(
     job = json.loads((job_dir / "job.json").read_text())
     assert job["status"] == "complete"
     assert job["summary"]["source"] == "daily_reports"
+    assert calls["fit_kwargs"]["solar_bias_window_days"] == 14
+    assert calls["fit_kwargs"]["solar_bias_regularization_kw"] == 0.05
+    assert calls["fit_kwargs"]["solar_bias_min_days"] == 3
     assert (tmp_path / "live_model.json").exists()
     assert (tmp_path / "weather.csv.gz").exists()
     assert not (tmp_path / "influx.csv.gz").exists()

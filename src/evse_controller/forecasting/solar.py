@@ -24,6 +24,7 @@ from datetime import datetime
 import math
 import statistics
 from typing import Any, Iterable, Mapping, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from evse_controller.solar_position import solar_position
 
@@ -36,6 +37,11 @@ SHADING_MODELS = (SCALAR_SHADING_MODEL, DIRECT_DIFFUSE_SHADING_MODEL)
 #: Ridge prior scale: one unit of penalty corresponds to a sample at this
 #: direct tilted irradiance, keeping regularisation comparable across arrays.
 DIRECT_DIFFUSE_RIDGE_REFERENCE_WM2 = 240.0
+DEFAULT_BIAS_WINDOW_DAYS = 14
+DEFAULT_BIAS_REGULARIZATION_KW = 0.05
+DEFAULT_BIAS_MIN_DAYS = 3
+DEFAULT_BIAS_MIN_FACTOR = 0.25
+DEFAULT_BIAS_MAX_FACTOR = 4.0
 
 
 @dataclass(frozen=True)
@@ -151,6 +157,215 @@ def _parse_factors(value: Any) -> dict[tuple[int, int], float]:
     return parsed
 
 
+@dataclass(frozen=True)
+class SolarBiasCorrection:
+    """Recent per-slot multiplicative correction for solar forecasts.
+
+    The weather-driven model already captures the main irradiance and
+    shading response.  This small correction learns from the last few
+    measured days how its recent local performance differs by clock slot.
+    """
+
+    factors: dict[int, float] = field(default_factory=dict)
+    timezone: str = "Europe/London"
+    window_days: int = DEFAULT_BIAS_WINDOW_DAYS
+    regularization_kw: float = DEFAULT_BIAS_REGULARIZATION_KW
+    min_days: int = DEFAULT_BIAS_MIN_DAYS
+    fitted_start: Optional[str] = None
+    fitted_end: Optional[str] = None
+    days_used: int = 0
+
+    def _zone(self) -> ZoneInfo:
+        try:
+            return ZoneInfo(self.timezone)
+        except (ZoneInfoNotFoundError, TypeError, ValueError):
+            return ZoneInfo("UTC")
+
+    def factor_for(self, when: datetime) -> float:
+        if not self.factors:
+            return 1.0
+        zone = self._zone()
+        local = (
+            when.replace(tzinfo=zone)
+            if when.tzinfo is None
+            else when.astimezone(zone)
+        )
+        slot = local.hour * 2 + (1 if local.minute >= 30 else 0)
+        try:
+            return float(self.factors.get(slot, 1.0))
+        except (TypeError, ValueError):
+            return 1.0
+
+    def to_dict(self) -> dict:
+        return {
+            "method": "slot_factor",
+            "factors": {
+                str(slot): round(float(factor), 6)
+                for slot, factor in sorted(self.factors.items())
+            },
+            "timezone": self.timezone,
+            "window_days": int(self.window_days),
+            "regularization_kw": float(self.regularization_kw),
+            "min_days": int(self.min_days),
+            "fitted_start": self.fitted_start,
+            "fitted_end": self.fitted_end,
+            "days_used": int(self.days_used),
+        }
+
+    @classmethod
+    def from_dict(
+        cls, payload: Any
+    ) -> Optional["SolarBiasCorrection"]:
+        if not isinstance(payload, Mapping):
+            return None
+        raw = payload.get("factors")
+        if not isinstance(raw, Mapping):
+            return None
+        factors = {}
+        for key, value in raw.items():
+            try:
+                slot = int(key)
+                factor = float(value)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= slot < 48 and math.isfinite(factor) and factor > 0:
+                factors[slot] = factor
+        if not factors:
+            return None
+        return cls(
+            factors=factors,
+            timezone=str(payload.get("timezone") or "Europe/London"),
+            window_days=int(
+                payload.get("window_days", DEFAULT_BIAS_WINDOW_DAYS)
+            ),
+            regularization_kw=float(
+                payload.get(
+                    "regularization_kw", DEFAULT_BIAS_REGULARIZATION_KW
+                )
+            ),
+            min_days=int(
+                payload.get("min_days", DEFAULT_BIAS_MIN_DAYS)
+            ),
+            fitted_start=(
+                None
+                if payload.get("fitted_start") is None
+                else str(payload.get("fitted_start"))
+            ),
+            fitted_end=(
+                None
+                if payload.get("fitted_end") is None
+                else str(payload.get("fitted_end"))
+            ),
+            days_used=int(payload.get("days_used", 0)),
+        )
+
+
+def fit_solar_bias_correction(
+    records: Iterable[Any],
+    solar_model: "SolarModel",
+    *,
+    timezone: str = "Europe/London",
+    window_days: int = DEFAULT_BIAS_WINDOW_DAYS,
+    regularization_kw: float = DEFAULT_BIAS_REGULARIZATION_KW,
+    min_days: int = DEFAULT_BIAS_MIN_DAYS,
+    min_factor: float = DEFAULT_BIAS_MIN_FACTOR,
+    max_factor: float = DEFAULT_BIAS_MAX_FACTOR,
+) -> Optional[SolarBiasCorrection]:
+    """Fit a causal-looking per-slot factor from the latest measured days.
+
+    ``records`` must expose ``when``, ``solar_kw``, ``gti_wm2`` and optional
+    ``dni_wm2``, ``ghi_wm2`` and ``dhi_wm2`` attributes.  The fit uses the
+    last *window_days* distinct local dates present in the records; it does
+    not reach forward or require InfluxDB.
+    """
+    if window_days <= 0:
+        return None
+    try:
+        zone = ZoneInfo(timezone)
+    except (ZoneInfoNotFoundError, TypeError, ValueError):
+        zone = ZoneInfo("UTC")
+    window_days = max(1, int(window_days))
+    min_days = max(1, int(min_days))
+    regularization_kw = max(0.0, float(regularization_kw))
+    by_day: dict[Any, list[Any]] = {}
+    for record in records:
+        when = getattr(record, "when", None)
+        if not isinstance(when, datetime):
+            continue
+        local_when = (
+            when.replace(tzinfo=zone)
+            if when.tzinfo is None
+            else when.astimezone(zone)
+        )
+        by_day.setdefault(local_when.date(), []).append(record)
+    day_keys = sorted(by_day)
+    if len(day_keys) < min_days:
+        return None
+    selected_days = day_keys[-window_days:]
+    if len(selected_days) < min_days:
+        return None
+    actual_sum = [0.0] * 48
+    predicted_sum = [0.0] * 48
+    seen_days: list[set[int]] = [set() for _ in range(48)]
+    for day in selected_days:
+        for record in by_day[day]:
+            when = getattr(record, "when", None)
+            gti = getattr(record, "gti_wm2", None)
+            actual = getattr(record, "solar_kw", None)
+            if not isinstance(when, datetime) or gti is None or actual is None:
+                continue
+            try:
+                actual_kw = max(0.0, float(actual))
+                gti_value = float(gti)
+            except (TypeError, ValueError):
+                continue
+            predicted = solar_model.predict(
+                when,
+                gti_value,
+                dni_wm2=getattr(record, "dni_wm2", None),
+                ghi_wm2=getattr(record, "ghi_wm2", None),
+                dhi_wm2=getattr(record, "dhi_wm2", None),
+                apply_bias=False,
+            )
+            if not math.isfinite(predicted):
+                continue
+            local_when = (
+                when.replace(tzinfo=zone)
+                if when.tzinfo is None
+                else when.astimezone(zone)
+            )
+            slot = local_when.hour * 2 + (
+                1 if local_when.minute >= 30 else 0
+            )
+            actual_sum[slot] += actual_kw
+            predicted_sum[slot] += max(0.0, float(predicted))
+            seen_days[slot].add(day)
+    factors: dict[int, float] = {}
+    for slot in range(48):
+        if len(seen_days[slot]) < min_days:
+            factors[slot] = 1.0
+            continue
+        factor = (actual_sum[slot] + regularization_kw) / (
+            predicted_sum[slot] + regularization_kw
+        )
+        if not math.isfinite(factor):
+            factor = 1.0
+        factor = max(
+            float(min_factor), min(float(max_factor), factor)
+        )
+        factors[slot] = factor
+    return SolarBiasCorrection(
+        factors=factors,
+        timezone=timezone,
+        window_days=window_days,
+        regularization_kw=regularization_kw,
+        min_days=min_days,
+        fitted_start=selected_days[0].isoformat(),
+        fitted_end=selected_days[-1].isoformat(),
+        days_used=len(selected_days),
+    )
+
+
 @dataclass
 class SolarModel:
     """A capped solar model with a learned sun-position mask."""
@@ -175,6 +390,7 @@ class SolarModel:
     diffuse_shading: dict[tuple[int, int], float] = field(
         default_factory=dict
     )
+    bias_correction: Optional[SolarBiasCorrection] = None
 
     def bin_for(
         self, when: datetime
@@ -241,10 +457,12 @@ class SolarModel:
         dni_wm2: Optional[float] = None,
         ghi_wm2: Optional[float] = None,
         dhi_wm2: Optional[float] = None,
+        apply_bias: bool = True,
     ) -> float:
         """Predicted AC solar power in kW."""
         if gti_wm2 is None or gti_wm2 <= 0:
             return 0.0
+        dc_kw: Optional[float] = None
         if self.uses_direct_diffuse:
             components = self._components(
                 when, dni_wm2, ghi_wm2, dhi_wm2
@@ -261,14 +479,19 @@ class SolarModel:
                         + diffuse * self.diffuse_shading_factor(when)
                     )
                 )
-                return self._capped(dc_kw)
-        dc_kw = (
-            self.kwp
-            * float(gti_wm2)
-            / 1000.0
-            * self.performance_ratio
-            * self.shading_factor(when)
-        )
+        if dc_kw is None:
+            dc_kw = (
+                self.kwp
+                * float(gti_wm2)
+                / 1000.0
+                * self.performance_ratio
+                * self.shading_factor(when)
+            )
+        if (
+            apply_bias
+            and self.bias_correction is not None
+        ):
+            dc_kw *= self.bias_correction.factor_for(when)
         return self._capped(dc_kw)
 
     def to_dict(self) -> dict:
@@ -291,6 +514,11 @@ class SolarModel:
             "min_gti": self.min_gti,
             "pr_min_gti": self.pr_min_gti,
             "samples": self.samples,
+            **(
+                {"bias_correction": self.bias_correction.to_dict()}
+                if self.bias_correction is not None
+                else {}
+            ),
         }
 
     @classmethod
@@ -331,6 +559,9 @@ class SolarModel:
             ),
             diffuse_shading=_parse_factors(
                 payload.get("diffuse_shading")
+            ),
+            bias_correction=SolarBiasCorrection.from_dict(
+                payload.get("bias_correction")
             ),
         )
 

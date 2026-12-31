@@ -4,9 +4,13 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from types import SimpleNamespace
+
 from evse_controller.forecasting.solar import (
+    SolarBiasCorrection,
     SolarModel,
     SolarSample,
+    fit_solar_bias_correction,
     fit_solar_model,
     tilted_irradiance_components,
 )
@@ -194,3 +198,121 @@ def test_direct_diffuse_fit_falls_back_without_component_weather():
     assert model.shading_model == "scalar"
     assert not model.uses_direct_diffuse
     assert model.predict(when, 500.0) == pytest.approx(1.0, abs=0.01)
+
+
+def test_slot_bias_correction_scales_prediction_and_round_trips():
+    when = datetime(2026, 6, 21, 12, tzinfo=timezone.utc)
+    model = SolarModel(
+        kwp=4.7,
+        latitude=51.5,
+        longitude=-3.2,
+        performance_ratio=0.8,
+        inverter_limit_kw=3.6,
+    )
+    raw = model.predict(when, 500.0)
+    model.bias_correction = SolarBiasCorrection(
+        factors={26: 0.5},
+        timezone="Europe/London",
+        window_days=14,
+        fitted_start="2026-06-01",
+        fitted_end="2026-06-14",
+        days_used=14,
+    )
+
+    # 12:00 UTC is 13:00 BST in June, slot 26.
+    assert model.bias_correction.factor_for(when) == pytest.approx(0.5)
+    assert model.predict(when, 500.0) == pytest.approx(raw * 0.5)
+    assert model.predict(when, 500.0, apply_bias=False) == pytest.approx(
+        raw
+    )
+
+    restored = SolarModel.from_dict(model.to_dict())
+    assert restored.bias_correction is not None
+    assert restored.predict(when, 500.0) == pytest.approx(raw * 0.5)
+
+    # The physical inverter cap still applies after the correction.
+    model.bias_correction = SolarBiasCorrection(
+        factors={26: 4.0}, timezone="Europe/London"
+    )
+    assert model.predict(when, 1200.0) == pytest.approx(3.6)
+
+
+def _bias_record(day, actual_kw):
+    return SimpleNamespace(
+        when=datetime(2026, 1, day, 12, 0, tzinfo=timezone.utc),
+        gti_wm2=500.0,
+        dni_wm2=None,
+        ghi_wm2=None,
+        dhi_wm2=None,
+        solar_kw=actual_kw,
+    )
+
+
+def test_fit_solar_bias_correction_uses_recent_window_and_is_clamped():
+    model = SolarModel(
+        kwp=1.0,
+        latitude=51.5,
+        longitude=-3.2,
+        performance_ratio=1.0,
+    )
+    records = [
+        _bias_record(day, 0.2) for day in range(1, 6)
+    ] + [
+        _bias_record(day, 0.4) for day in range(6, 11)
+    ]
+
+    bias = fit_solar_bias_correction(
+        records,
+        model,
+        timezone="Europe/London",
+        window_days=5,
+        regularization_kw=0.05,
+        min_days=3,
+    )
+
+    assert bias is not None
+    assert bias.days_used == 5
+    assert bias.fitted_start == "2026-01-06"
+    assert bias.fitted_end == "2026-01-10"
+    # Raw prediction at 500 W/m2 is 0.5 kW; recent actual is 0.4 kW.
+    expected = (5 * 0.4 + 0.05) / (5 * 0.5 + 0.05)
+    assert bias.factors[24] == pytest.approx(expected, abs=1e-4)
+    # Slots with no observations stay neutral.
+    assert bias.factors[0] == 1.0
+
+    extreme = [
+        _bias_record(day, 100.0) for day in range(1, 5)
+    ]
+    clamped = fit_solar_bias_correction(
+        extreme, model, window_days=4, min_days=3
+    )
+    assert clamped is not None
+    assert clamped.factors[24] == pytest.approx(4.0)
+
+    assert (
+        fit_solar_bias_correction(
+            records[:2], model, min_days=3
+        )
+        is None
+    )
+
+
+def test_fit_solar_bias_correction_ignores_existing_bias_when_fitting():
+    model = SolarModel(
+        kwp=1.0,
+        latitude=51.5,
+        longitude=-3.2,
+        performance_ratio=1.0,
+    )
+    model.bias_correction = SolarBiasCorrection(
+        factors={24: 0.25}, timezone="Europe/London"
+    )
+    records = [_bias_record(day, 0.4) for day in range(1, 5)]
+
+    bias = fit_solar_bias_correction(
+        records, model, window_days=4, min_days=3
+    )
+
+    assert bias is not None
+    expected = (4 * 0.4 + 0.05) / (4 * 0.5 + 0.05)
+    assert bias.factors[24] == pytest.approx(expected, abs=1e-4)

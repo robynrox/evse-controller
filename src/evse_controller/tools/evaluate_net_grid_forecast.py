@@ -45,8 +45,12 @@ from evse_controller.forecasting.heatpump import (
     fit_heatpump_model,
 )
 from evse_controller.forecasting.solar import (
+    DEFAULT_BIAS_MIN_DAYS,
+    DEFAULT_BIAS_REGULARIZATION_KW,
+    DEFAULT_BIAS_WINDOW_DAYS,
     SolarModel,
     SolarSample,
+    fit_solar_bias_correction,
     fit_solar_model,
 )
 from evse_controller.tools.analyse_weather_components import (
@@ -716,6 +720,11 @@ def fit_all(
     panel_azimuth: Optional[float] = None,
     panel_tilt: Optional[float] = None,
     solar_shading_model: str = "scalar",
+    solar_bias_window_days: int = DEFAULT_BIAS_WINDOW_DAYS,
+    solar_bias_regularization_kw: float = (
+        DEFAULT_BIAS_REGULARIZATION_KW
+    ),
+    solar_bias_min_days: int = DEFAULT_BIAS_MIN_DAYS,
     quiet: bool = False,
 ) -> dict:
     """Fit the component model on every record and write a live model."""
@@ -749,6 +758,45 @@ def fit_all(
         panel_tilt=panel_tilt,
         solar_shading_model=solar_shading_model,
     )
+    solar_bias_status: dict = {"status": "disabled"}
+    if solar_available and solar_bias_window_days > 0:
+        try:
+            bias = fit_solar_bias_correction(
+                records,
+                fitted.solar_model,
+                timezone=timezone,
+                window_days=int(solar_bias_window_days),
+                regularization_kw=float(
+                    solar_bias_regularization_kw
+                ),
+                min_days=int(solar_bias_min_days),
+            )
+        except Exception as exc:
+            bias = None
+            solar_bias_status = {
+                "status": "failed",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        if bias is not None:
+            fitted.solar_model.bias_correction = bias
+            values = list(bias.factors.values()) or [1.0]
+            solar_bias_status = {
+                "status": "complete",
+                "window_days": bias.window_days,
+                "regularization_kw": bias.regularization_kw,
+                "min_days": bias.min_days,
+                "fitted_start": bias.fitted_start,
+                "fitted_end": bias.fitted_end,
+                "days_used": bias.days_used,
+                "slots": len(bias.factors),
+                "factor_min": round(min(values), 4),
+                "factor_max": round(max(values), 4),
+            }
+        elif solar_bias_status.get("status") != "failed":
+            solar_bias_status = {
+                "status": "skipped",
+                "reason": "not enough recent measured days",
+            }
     model = component_model_dict(
         fitted,
         timezone=timezone,
@@ -790,6 +838,7 @@ def fit_all(
         "heatpump_histogram_enabled": (
             heatpump_histogram_model is not None
         ),
+        "solar_bias": solar_bias_status,
     }
     if not quiet:
         print(json.dumps(summary, indent=2, sort_keys=True))
