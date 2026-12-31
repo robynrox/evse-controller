@@ -46,6 +46,8 @@ from evse_controller.utils.config import config
 DEFAULT_OUTPUT_DIR = "data/analysis/agile_price_predictors"
 WEEKDAY_PEAK_START_SLOT = 16 * 2  # 16:00
 WEEKDAY_PEAK_END_SLOT = 20 * 2   # 20:00
+# Longest lookback used by any built-in predictor (weekday four-week shrink).
+MAX_LOOKBACK_DAYS = 35
 
 RateHistory = list[tuple[date, float]]
 
@@ -396,7 +398,13 @@ def evaluate_series(
                         day=day,
                     )
         for slot, actual in days_by_date[day].items():
-            slot_history.setdefault(slot, []).append((day, float(actual)))
+            rows = slot_history.setdefault(slot, [])
+            rows.append((day, float(actual)))
+            cutoff = day - timedelta(days=MAX_LOOKBACK_DAYS)
+            if rows and rows[0][0] < cutoff:
+                slot_history[slot] = [
+                    row for row in rows if row[0] >= cutoff
+                ]
     return accumulators, evaluated_days
 
 
