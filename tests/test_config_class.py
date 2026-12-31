@@ -1236,6 +1236,9 @@ class TestExplicitSocFloors:
             config.as_dict()["planner"]["soc_step_percent"] == 0.1
         )
 
+        config.PLANNER_SOC_STEP_PERCENT = 0.25
+        assert config.PLANNER_SOC_STEP_PERCENT == 0.25
+
         config.PLANNER_SOC_STEP_PERCENT = 0.5
         assert config.PLANNER_SOC_STEP_PERCENT == 0.5
 

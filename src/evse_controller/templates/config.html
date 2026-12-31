@@ -1622,6 +1622,10 @@
                             {% if config.planner.soc_step_percent == 0.1 %}selected{% endif %}>
                         0.1% — 1001 states per slot (default, finest)
                     </option>
+                    <option value="0.25"
+                            {% if config.planner.soc_step_percent == 0.25 %}selected{% endif %}>
+                        0.25% — 401 states per slot (balanced)
+                    </option>
                     <option value="0.5"
                             {% if config.planner.soc_step_percent == 0.5 %}selected{% endif %}>
                         0.5% — 201 states per slot (faster)
@@ -1633,10 +1637,12 @@
                 </select>
                 <small>
                     The default 0.1% keeps the integer-current transitions
-                    best resolved; 0.5% and 1% solve faster but can round
-                    different currents onto the same SoC step. The policy
-                    report displays 1% / 0.5% resolutions. The planner takes
-                    the new resolution at its next solve.
+                    best resolved; 0.25%, 0.5% and 1% solve faster but can
+                    round different currents onto the same SoC step. Coarser
+                    grids can also accumulate SoC rounding drift over a long
+                    horizon. The policy report displays 1% / 0.5%
+                    resolutions. The planner takes the new resolution at its
+                    next solve.
                 </small>
             </div>
         </details>

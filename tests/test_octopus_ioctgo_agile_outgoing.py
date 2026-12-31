@@ -6231,7 +6231,7 @@ class TestShadowPlannerAndEstimator:
         assert row["import_price_known"] is True
         assert row["export_price_known"] is False
 
-    @pytest.mark.parametrize("soc_step", [0.5, 1.0])
+    @pytest.mark.parametrize("soc_step", [0.25, 0.5, 1.0])
     def test_shadow_plan_records_configured_soc_grid(
         self, tmp_path, monkeypatch, soc_step
     ):
