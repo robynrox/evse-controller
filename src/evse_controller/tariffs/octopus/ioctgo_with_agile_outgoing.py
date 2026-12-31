@@ -3640,30 +3640,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             float(target_soc) - float(max_gain_percent) * missing_slots,
         )
 
-    def _policy_cells_by_slot(
-        self,
-        planner,
-        slots,
-        initial_soc: float,
-    ):
-        """Return the DP policy surface keyed by absolute slot.
-
-        The policy is independent of the initial SoC; ``initial_soc`` is only
-        needed because ``DpPlanner.policy`` returns the corresponding path as
-        well as the cells.  The live controller uses these cells for in-slot
-        state feedback instead of re-solving the plan.
-        """
-        if not slots:
-            return None
-        policy_started = time_module.perf_counter()
-        try:
-            policy = planner.policy(slots, initial_soc)
-        except Exception:
-            return None
-        finally:
-            self._plan_policy_seconds += (
-                time_module.perf_counter() - policy_started
-            )
+    @staticmethod
+    def _policy_cells_from_policy(policy):
         cells = {}
         for index, slot in enumerate(policy.slots):
             # Slot numbers wrap at midnight, so a target/horizon that
@@ -3675,6 +3653,80 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 policy.cells[index]
             )
         return cells or None
+
+    @staticmethod
+    def _plan_result_from_policy(planner, policy) -> PlanResult:
+        """Adapt a DP policy solve to the plan result the controller uses.
+
+        ``DpPlanner.policy`` already walks the optimal path from the initial
+        SoC as well as building the cell surface, so a separate forward
+        ``plan`` solve would repeat the same dynamic program.
+        """
+        relaxed = bool(policy.relaxed)
+        target = planner.target_soc_percent
+        if relaxed and target is not None:
+            message = (
+                f"Target {target:.1f}% unreachable; charged at maximum "
+                "to maximise the chance of reaching it"
+            )
+        elif relaxed:
+            message = "Target unreachable; kept the highest reachable SoC"
+        else:
+            message = "Optimal plan"
+        return PlanResult(
+            actions=policy.actions,
+            final_soc=policy.final_soc,
+            total_cost_p=policy.total_cost_p,
+            success=not relaxed,
+            relaxed=relaxed,
+            message=message,
+            comfort_cost_p=policy.comfort_cost_p,
+        )
+
+    def _plan_and_cells(self, planner, slots, initial_soc: float):
+        """Solve the DP once for both the planned path and policy cells."""
+        if not slots:
+            policy = planner.policy((), initial_soc)
+            return (
+                self._plan_result_from_policy(planner, policy),
+                None,
+            )
+        policy_started = time_module.perf_counter()
+        try:
+            policy = planner.policy(slots, initial_soc)
+        except Exception:
+            # Preserve the previous fallback: a policy-surface failure must
+            # not stop the controller obtaining a plan.
+            result = planner.plan(slots, initial_soc)
+            return result, None
+        finally:
+            self._plan_policy_seconds += (
+                time_module.perf_counter() - policy_started
+            )
+        return (
+            self._plan_result_from_policy(planner, policy),
+            self._policy_cells_from_policy(policy),
+        )
+
+    def _policy_cells_by_slot(
+        self,
+        planner,
+        slots,
+        initial_soc: float,
+    ):
+        """Return the DP policy surface keyed by absolute slot."""
+        if not slots:
+            return None
+        policy_started = time_module.perf_counter()
+        try:
+            policy = planner.policy(slots, initial_soc)
+        except Exception:
+            return None
+        finally:
+            self._plan_policy_seconds += (
+                time_module.perf_counter() - policy_started
+            )
+        return self._policy_cells_from_policy(policy)
 
     def _readiness_plan(self, planner_input, target):
         """Plan to a ready-by target, then keep it as a floor.
@@ -3717,12 +3769,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             planner = self._make_shadow_planner(
                 target_soc_percent=checkpoint_target
             )
-            result = planner.plan(
-                slots, planner_input.initial_soc
-            )
-            self._last_plan_policy_cells = self._policy_cells_by_slot(
+            result, cells = self._plan_and_cells(
                 planner, slots, planner_input.initial_soc
             )
+            self._last_plan_policy_cells = cells
             info["relaxed"] = bool(
                 result.relaxed
                 or planner_input.initial_soc < checkpoint_target
@@ -3764,12 +3814,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 discharge_floor_percent=floor,
                 max_charge_below_percent=target_soc,
             )
-            result = planner.plan(
-                phase_two, planner_input.initial_soc
-            )
-            self._last_plan_policy_cells = self._policy_cells_by_slot(
+            result, cells = self._plan_and_cells(
                 planner, phase_two, planner_input.initial_soc
             )
+            self._last_plan_policy_cells = cells
             info["post_deadline"] = True
             info["relaxed"] = bool(
                 result.relaxed
@@ -3796,13 +3844,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             planner_one = self._make_shadow_planner(
                 target_soc_percent=target_soc
             )
-            result_one = planner_one.plan(
-                phase_one, current_soc
-            )
-            results.append(result_one)
-            cells = self._policy_cells_by_slot(
+            result_one, cells = self._plan_and_cells(
                 planner_one, phase_one, current_soc
             )
+            results.append(result_one)
             if cells:
                 policy_cells.update(cells)
             current_soc = result_one.final_soc
@@ -3815,13 +3860,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 target_soc_percent=target_soc,
                 discharge_floor_percent=floor,
             )
-            result_guard = planner_guard.plan(
-                phase_guard, current_soc
-            )
-            results.append(result_guard)
-            cells = self._policy_cells_by_slot(
+            result_guard, cells = self._plan_and_cells(
                 planner_guard, phase_guard, current_soc
             )
+            results.append(result_guard)
             if cells:
                 policy_cells.update(cells)
             current_soc = result_guard.final_soc
@@ -3831,13 +3873,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 discharge_floor_percent=floor,
                 max_charge_below_percent=target_soc,
             )
-            result_two = planner_two.plan(
-                phase_two, current_soc
-            )
-            results.append(result_two)
-            cells = self._policy_cells_by_slot(
+            result_two, cells = self._plan_and_cells(
                 planner_two, phase_two, current_soc
             )
+            results.append(result_two)
             if cells:
                 policy_cells.update(cells)
 
@@ -3882,7 +3921,12 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         )
 
     def _plan_input(
-        self, planner_input, target, *, charge_cap_percent=None
+        self,
+        planner_input,
+        target,
+        *,
+        charge_cap_percent=None,
+        collect_policy=True,
     ):
         """Plan an input, applying an active readiness target when present."""
         self._last_plan_policy_cells = None
@@ -3895,12 +3939,16 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         planner = self._make_shadow_planner(
             charge_cap_percent=charge_cap_percent
         )
-        result = planner.plan(
-            planner_input.slots, planner_input.initial_soc
-        )
-        self._last_plan_policy_cells = self._policy_cells_by_slot(
-            planner, planner_input.slots, planner_input.initial_soc
-        )
+        if collect_policy:
+            result, cells = self._plan_and_cells(
+                planner, planner_input.slots, planner_input.initial_soc
+            )
+        else:
+            result = planner.plan(
+                planner_input.slots, planner_input.initial_soc
+            )
+            cells = None
+        self._last_plan_policy_cells = cells
         return planner_input, result, {}
 
     def _readiness_target_soc(self, target) -> float:
@@ -4291,7 +4339,14 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             self._plan_policy_seconds = 0.0
             baseline_started = time_module.perf_counter()
             planner_input, result, readiness_info = self._plan_input(
-                planner_input, target, charge_cap_percent=dp_charge_cap
+                planner_input,
+                target,
+                charge_cap_percent=dp_charge_cap,
+                # In control_comp the component policy surface supplies live
+                # cell lookups; the baseline only needs its planned path for
+                # the run record and comparison.  Avoiding the extra policy
+                # surface approximately halves baseline solve time.
+                collect_policy=(self._learning_mode != "control_comp"),
             )
             baseline_seconds = (
                 time_module.perf_counter() - baseline_started
