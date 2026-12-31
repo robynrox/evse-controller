@@ -85,17 +85,26 @@ def test_predict_tail_profile_uses_known_prices_and_carries_prediction():
 
 def test_select_sample_days_requires_complete_horizon_and_history():
     start = date(2026, 12, 1)
-    days = [start + timedelta(days=offset) for offset in range(20)]
+    days = [start + timedelta(days=offset) for offset in range(24)]
     # Remove one tail day so days whose horizon crosses the gap are skipped.
     complete = [day for day in days if day != date(2026, 12, 18)]
 
     samples = tail.select_sample_days(
         complete, sample_every=2, max_samples=10, history_days=14
     )
+    long_samples = tail.select_sample_days(
+        days,
+        sample_every=2,
+        max_samples=10,
+        history_days=14,
+        tail_days=3,
+    )
 
     assert samples
     assert all(day + timedelta(days=3) != date(2026, 12, 18) for day in samples)
     assert all(day - timedelta(days=13) in complete for day in samples)
+    assert long_samples
+    assert all(day + timedelta(days=4) in days for day in long_samples)
 
 
 def test_main_scores_exact_predictor_against_oracle_with_near_zero_regret(

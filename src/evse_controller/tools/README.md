@@ -58,8 +58,8 @@ This directory contains standalone utility scripts for the EVSE controller proje
   ```bash
   PYTHONPATH=src python3 -m evse_controller.tools.evaluate_agile_tail_impact \
       --cache-dir data/analysis/agile_price_history \
-      --regions all --target-series both --predictors \
-      blend_prev_median7_0.50,median7,previous_day --sensitivity
+      --regions all --target-series both --tail-days 4 \
+      --predictors blend_prev_median7_0.50,median7,previous_day --sensitivity
   ```
 
 ### InfluxDB Export Tool

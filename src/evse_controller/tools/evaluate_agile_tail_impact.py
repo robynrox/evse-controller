@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import random
@@ -53,8 +54,7 @@ from evse_controller.vehicle_profiles import VehicleProfileStore, model_for_prof
 
 DEFAULT_OUTPUT_DIR = "data/analysis/agile_tail_impact"
 SLOTS_PER_DAY = 48
-DAY_OFFSETS = (0, 1, 2, 3)
-TAIL_OFFSETS = (2, 3)
+DEFAULT_TAIL_DAYS = 2
 DEFAULT_PREDICTORS = (
     "blend_prev_median7_0.50",
     "median7",
@@ -97,6 +97,14 @@ def _complete_days(
     return result
 
 
+def _day_offsets(tail_days: int) -> tuple[int, ...]:
+    return tuple(range(2 + max(1, int(tail_days))))
+
+
+def _tail_offsets(tail_days: int) -> tuple[int, ...]:
+    return tuple(range(2, 2 + max(1, int(tail_days))))
+
+
 def select_sample_days(
     complete_days: Sequence[date],
     *,
@@ -105,6 +113,7 @@ def select_sample_days(
     sample_every: int = 14,
     max_samples: int = 24,
     history_days: int = 14,
+    tail_days: int = DEFAULT_TAIL_DAYS,
 ) -> list[date]:
     complete = set(complete_days)
     eligible = []
@@ -115,7 +124,7 @@ def select_sample_days(
             continue
         if not all(
             day + timedelta(days=offset) in complete
-            for offset in DAY_OFFSETS
+            for offset in _day_offsets(tail_days)
         ):
             continue
         if not all(
@@ -283,18 +292,21 @@ def build_slots(
     load_profiles: Mapping[date, Sequence[tuple[float, tuple[tuple[float, float], ...]]]],
     max_charge_a: float,
     max_discharge_a: float,
+    tail_days: int = DEFAULT_TAIL_DAYS,
 ) -> list[PlannerSlot]:
     slots: list[PlannerSlot] = []
-    for offset in DAY_OFFSETS:
+    tail_offsets = set(_tail_offsets(tail_days))
+    for offset in _day_offsets(tail_days):
         day = target_day + timedelta(days=offset)
+        is_tail = offset in tail_offsets
         imp = (
             (import_tail or {}).get(day)
-            if offset in TAIL_OFFSETS
+            if is_tail
             else None
         )
         exp = (
             (export_tail or {}).get(day)
-            if offset in TAIL_OFFSETS
+            if is_tail
             else None
         )
         imp = imp or _rate_day(import_series, day)
@@ -304,8 +316,8 @@ def build_slots(
             start = datetime.combine(day, time.min) + timedelta(
                 minutes=30 * slot
             )
-            use_import = imp if (offset in TAIL_OFFSETS and imp) else _rate_day(import_series, day)
-            use_export = exp if (offset in TAIL_OFFSETS and exp) else _rate_day(export_series, day)
+            use_import = imp
+            use_export = exp
             load_kw, samples = load_rows[slot]
             slots.append(
                 PlannerSlot(
@@ -333,6 +345,16 @@ def _action_signature(action) -> tuple:
     )
 
 
+def _day_signature(actions) -> str:
+    payload = "|".join(
+        f"{kind}:{current}:{stop}"
+        for kind, current, stop in (
+            _action_signature(action) for action in actions
+        )
+    )
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
+
+
 def evaluate_sample(
     *,
     planner: DpPlanner,
@@ -346,9 +368,11 @@ def evaluate_sample(
     predictors: Sequence[compare.Predictor],
     target_series: str,
     sensitivity: Sequence[TailScenario] = (),
+    tail_days: int = DEFAULT_TAIL_DAYS,
 ) -> dict:
-    tail_days = [
-        target_day + timedelta(days=offset) for offset in TAIL_OFFSETS
+    tail_dates = [
+        target_day + timedelta(days=offset)
+        for offset in _tail_offsets(tail_days)
     ]
     oracle_slots = build_slots(
         target_day=target_day,
@@ -357,11 +381,13 @@ def evaluate_sample(
         load_profiles=load_profiles,
         max_charge_a=max_charge_a,
         max_discharge_a=max_discharge_a,
+        tail_days=tail_days,
     )
     oracle_policy = planner.policy(oracle_slots, initial_soc)
     oracle_plan = planner.plan(oracle_slots, initial_soc)
     oracle_actions = list(oracle_plan.actions)
-    if len(oracle_actions) < 2 * SLOTS_PER_DAY:
+    horizon_slots = (2 + max(1, int(tail_days))) * SLOTS_PER_DAY
+    if len(oracle_actions) < horizon_slots:
         raise ValueError(f"oracle plan too short for {target_day}")
     oracle_day = oracle_actions[:SLOTS_PER_DAY]
     oracle_day_cost = sum(action.cost_p for action in oracle_day)
@@ -373,7 +399,7 @@ def evaluate_sample(
 
     # Load a shared causal forecast snapshot anchored before the target day.
     load_rows_by_day = {}
-    for offset in DAY_OFFSETS:
+    for offset in _day_offsets(tail_days):
         day = target_day + timedelta(days=offset)
         rows = load_profiles.get(day)
         if rows is None:
@@ -387,11 +413,11 @@ def evaluate_sample(
         predicted_export = {}
         if target_series in ("both", "import"):
             predicted_import = build_tail_profiles(
-                predictor, import_series, known_day, tail_days
+                predictor, import_series, known_day, tail_dates
             )
         if target_series in ("both", "export"):
             predicted_export = build_tail_profiles(
-                predictor, export_series, known_day, tail_days
+                predictor, export_series, known_day, tail_dates
             )
         import_tail = (
             predicted_import if predicted_import else None
@@ -408,6 +434,7 @@ def evaluate_sample(
             load_profiles=load_rows_by_day,
             max_charge_a=max_charge_a,
             max_discharge_a=max_discharge_a,
+            tail_days=tail_days,
         )
         plan = planner.plan(slots, initial_soc)
         if not plan.actions or len(plan.actions) < SLOTS_PER_DAY:
@@ -442,6 +469,7 @@ def evaluate_sample(
                     day_actions[-1].soc_after
                     - oracle_day[-1].soc_after
                 ),
+                "signature": _day_signature(day_actions),
             }
         )
 
@@ -454,14 +482,14 @@ def evaluate_sample(
                 day: scenario.transform(
                     _rate_day(import_series, day), day, rng
                 )
-                for day in tail_days
+                for day in tail_dates
             }
         if target_series in ("both", "export"):
             export_tail = {
                 day: scenario.transform(
                     _rate_day(export_series, day), day, rng
                 )
-                for day in tail_days
+                for day in tail_dates
             }
         slots = build_slots(
             target_day=target_day,
@@ -472,6 +500,7 @@ def evaluate_sample(
             load_profiles=load_rows_by_day,
             max_charge_a=max_charge_a,
             max_discharge_a=max_discharge_a,
+            tail_days=tail_days,
         )
         plan = planner.plan(slots, initial_soc)
         if not plan.actions or len(plan.actions) < SLOTS_PER_DAY:
@@ -506,6 +535,7 @@ def evaluate_sample(
                     day_actions[-1].soc_after
                     - oracle_day[-1].soc_after
                 ),
+                "signature": _day_signature(day_actions),
             }
         )
     return {"day": target_day, "results": results}
@@ -566,6 +596,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--start", help="First target day (YYYY-MM-DD)")
     parser.add_argument("--end", help="Last target day (YYYY-MM-DD)")
+    parser.add_argument(
+        "--tail-days",
+        type=int,
+        default=DEFAULT_TAIL_DAYS,
+        help="Number of synthetic tail days after D+1 (default: 2)",
+    )
     parser.add_argument(
         "--sample-every",
         type=int,
@@ -648,6 +684,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         end = parse_day(args.end) if args.end else None
         if start is not None and end is not None and start > end:
             raise ValueError("start must not be after end")
+        if int(args.tail_days) < 1:
+            raise ValueError("tail-days must be at least 1")
         predictor_names = [
             name.strip()
             for name in str(args.predictors).split(",")
@@ -741,6 +779,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "cache_dir": str(cache_dir),
         "target_series": args.target_series,
+        "tail_days": int(args.tail_days),
         "sampled_days": {},
         "series": {},
     }
@@ -762,6 +801,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             end=end,
             sample_every=max(1, int(args.sample_every)),
             max_samples=max(0, int(args.max_samples)),
+            tail_days=int(args.tail_days),
         )
         if not sample_days:
             if not args.quiet:
@@ -776,7 +816,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         rows_by_name: dict[str, list[dict]] = {}
         for target_day in sample_days:
             load_profiles = {}
-            for offset in DAY_OFFSETS:
+            for offset in _day_offsets(int(args.tail_days)):
                 day = target_day + timedelta(days=offset)
                 load_profiles[day] = _fallback_load_profile(
                     load_profile, target_day, args.fallback_load_kw
@@ -794,6 +834,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     predictors=predictors,
                     target_series=args.target_series,
                     sensitivity=scenarios,
+                    tail_days=int(args.tail_days),
                 )
             except Exception as exc:
                 if not args.quiet:
@@ -858,6 +899,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "day_cost_delta_p",
             "regret_p",
             "end_soc_delta",
+            "signature",
         ]
         with (output_dir / "samples.csv").open(
             "w", newline="", encoding="utf-8"
