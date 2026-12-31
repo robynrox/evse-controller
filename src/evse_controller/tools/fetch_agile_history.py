@@ -325,11 +325,13 @@ def fetch_series(
     delay: float = 0.05,
     quiet: bool = False,
     sleep: Callable[[float], None] = time.sleep,
+    allow_incremental: bool = True,
 ) -> dict:
     existing = cached_days(output_dir, series, region)
     incremental_stop: Optional[date] = None
     if (
-        not force
+        allow_incremental
+        and not force
         and start is None
         and existing
         and _is_contiguous(existing)
@@ -341,6 +343,7 @@ def fetch_series(
     records = 0
     written_days = 0
     updated_days = 0
+    exhausted = False
     # When collecting incrementally we have no API date filter; otherwise the
     # start/end bounds narrow the server-side result set.
     api_start = start
@@ -355,6 +358,7 @@ def fetch_series(
         )
         results = payload.get("results") or []
         if not results:
+            exhausted = True
             break
         pages += 1
         records += len(results)
@@ -382,10 +386,13 @@ def fetch_series(
             payload.get("next") is None
             and len(results) < client.page_size
         ):
+            exhausted = True
             break
         if isinstance(count, int) and page * client.page_size >= count:
+            exhausted = True
             break
         if len(results) < client.page_size:
+            exhausted = True
             break
         page += 1
         if delay > 0:
@@ -404,13 +411,28 @@ def fetch_series(
         "records": records,
         "days_seen": written_days,
         "days_updated": updated_days,
+        "full_history": (
+            start is None
+            and end is None
+            and (exhausted or incremental_stop is not None)
+        ),
     }
+
+
+def read_manifest(output_dir: Path) -> dict:
+    path = output_dir / "manifest.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
 
 
 def build_manifest(
     output_dir: Path,
     *,
     generated_at: Optional[str] = None,
+    full_history: Optional[Mapping[tuple[str, str], bool]] = None,
 ) -> dict:
     manifest: dict = {
         "version": CACHE_VERSION,
@@ -432,6 +454,9 @@ def build_manifest(
                     "earliest": days[0].isoformat() if days else None,
                     "latest": days[-1].isoformat() if days else None,
                     "contiguous": _is_contiguous(days),
+                    "full_history": bool(
+                        (full_history or {}).get((series, region), False)
+                    ),
                 }
         manifest["series"][series] = {"regions": region_rows}
     return manifest
@@ -531,6 +556,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
 
     output_dir = Path(args.output_dir).expanduser()
+    previous_manifest = read_manifest(output_dir)
+    full_history: dict[tuple[str, str], bool] = {}
+    for series_name, series_payload in (
+        previous_manifest.get("series") or {}
+    ).items():
+        if not isinstance(series_payload, dict):
+            continue
+        for region_name, entry in (
+            series_payload.get("regions") or {}
+        ).items():
+            if not isinstance(entry, dict):
+                continue
+            # Pre-flag manifests were written only after a complete run.
+            full_history[(str(series_name), str(region_name))] = bool(
+                entry.get("full_history", True)
+            )
     client = AgileHistoryClient(
         timeout=args.timeout,
         page_size=args.page_size,
@@ -538,8 +579,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for region in regions:
         for series in series_list:
             product_code = _product_code(series, region, args)
+            allow_incremental = full_history.get((series, region), False)
             try:
-                fetch_series(
+                result = fetch_series(
                     output_dir=output_dir,
                     series=series,
                     region=region,
@@ -550,6 +592,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     force=args.force,
                     delay=args.delay,
                     quiet=args.quiet,
+                    allow_incremental=allow_incremental,
                 )
             except Exception as exc:
                 print(
@@ -557,7 +600,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     file=sys.stderr,
                 )
                 return 1
-    manifest = build_manifest(output_dir)
+            if start is None and end is None:
+                full_history[(series, region)] = bool(
+                    result.get("full_history")
+                )
+            else:
+                full_history[(series, region)] = (
+                    allow_incremental
+                    or bool(result.get("full_history"))
+                )
+            write_manifest(
+                output_dir,
+                build_manifest(output_dir, full_history=full_history),
+            )
+    manifest = build_manifest(output_dir, full_history=full_history)
     write_manifest(output_dir, manifest)
     if not args.quiet:
         print(

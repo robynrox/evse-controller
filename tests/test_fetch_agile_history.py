@@ -167,6 +167,65 @@ def test_manifest_reports_region_coverage(tmp_path):
     assert coverage["contiguous"] is True
 
 
+def test_main_resumes_an_interrupted_backfill(tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    day1 = date(2026, 12, 29)
+    day2 = date(2026, 12, 30)
+    day3 = date(2026, 12, 31)
+    # Simulate a previous run killed after writing only the newest two days
+    # and before it wrote a completion manifest.
+    tool.write_day(
+        tool.day_path(cache, "export", "K", day3),
+        {
+            "version": 1,
+            "series": "export",
+            "region": "K",
+            "product_code": "P",
+            "date": day3.isoformat(),
+            "rates": [],
+        },
+    )
+    tool.write_day(
+        tool.day_path(cache, "export", "K", day2),
+        {
+            "version": 1,
+            "series": "export",
+            "region": "K",
+            "product_code": "P",
+            "date": day2.isoformat(),
+            "rates": [],
+        },
+    )
+    client = FakeClient(
+        [
+            [_row(day3, 0, 5.0), _row(day2, 0, 4.0)],
+            [_row(day1, 0, 3.0)],
+        ]
+    )
+    monkeypatch.setattr(tool, "AgileHistoryClient", lambda **kwargs: client)
+
+    code = tool.main(
+        [
+            "--series",
+            "export",
+            "--regions",
+            "K",
+            "--output-dir",
+            str(cache),
+            "--delay",
+            "0",
+            "--quiet",
+        ]
+    )
+
+    assert code == 0
+    assert len(client.calls) == 2
+    assert tool.day_path(cache, "export", "K", day1).exists()
+    manifest = tool.read_manifest(cache)
+    coverage = manifest["series"]["export"]["regions"]["K"]
+    assert coverage["full_history"] is True
+
+
 def test_main_fetches_requested_series_and_regions(tmp_path, monkeypatch):
     day = date(2026, 12, 30)
     pages = [[_row(day, 0, 5.0)]]
