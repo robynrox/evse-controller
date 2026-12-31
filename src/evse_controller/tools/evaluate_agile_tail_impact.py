@@ -603,8 +603,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--terminal-value-p",
         type=float,
-        default=5.0,
-        help="Terminal energy value p/kWh DC (default: 5)",
+        default=0.0,
+        help=(
+            "Terminal energy value p/kWh DC (default: 0; with a two-day "
+            "representative tail the day-one decision should be insensitive "
+            "to this)"
+        ),
     )
     parser.add_argument(
         "--fallback-load-kw",
