@@ -48,6 +48,20 @@ This directory contains standalone utility scripts for the EVSE controller proje
       --series both --regions all
   ```
 
+### Agile Tail Impact Evaluator
+- **File**: `evaluate_agile_tail_impact.py`
+- **Purpose**: Builds a four-day DP horizon for sampled historical days,
+  predicts or perturbs only the final two tail days, executes only day one,
+  and scores action agreement and actual day-one cost regret against an
+  oracle tail using the causal load profile and fitted vehicle model
+- **Usage**:
+  ```bash
+  PYTHONPATH=src python3 -m evse_controller.tools.evaluate_agile_tail_impact \
+      --cache-dir data/analysis/agile_price_history \
+      --regions all --target-series both --predictors \
+      blend_prev_median7_0.50,median7,previous_day --sensitivity
+  ```
+
 ### InfluxDB Export Tool
 - **File**: `export_influxdb.py`
 - **Purpose**: Exports power logging data from InfluxDB to compressed CSV and JSON files
