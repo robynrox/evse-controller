@@ -25,6 +25,15 @@ from evse_controller.control_overrides import (
     worst_planned_export_price,
 )
 from evse_controller.execution_state import ocpp_masks_disconnect
+from evse_controller.agile_tail_value import (
+    DEFAULT_TAIL_DAYS,
+    DEFAULT_TAIL_SOC_STEP_PERCENT,
+    build_tail_value_model,
+    load_tail_value_model,
+    predict_tail_profiles,
+    record_price_rates,
+    save_tail_value_model,
+)
 from evse_controller.forecasting.component import (
     ComponentLoadModel,
     MissingForecastWeather,
@@ -57,6 +66,7 @@ import time as time_module
 import copy
 from collections import deque
 from typing import Any, Iterable, Mapping, Optional
+import hashlib
 import json
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
@@ -758,6 +768,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._dp_slot_stop_reached = False
         self._last_dp_blocked = False
         self._last_live_override = None
+        self._tail_value_model = None
+        self._active_tail_model = None
+        self._tail_value_failed_id = None
         self._follow_gate_voltage = 240.0
         self._component_model = None
         self._component_model_path = None
@@ -3142,6 +3155,258 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             float(config.BUFFER_FLOOR_SOC),
         )
 
+    def _record_agile_price_history(
+        self,
+        series: str,
+        product_code: str,
+        rates,
+    ) -> None:
+        try:
+            record_price_rates(
+                config.AGILE_PRICE_HISTORY_DIR,
+                series=series,
+                region=self.region,
+                product_code=product_code,
+                rates=rates,
+            )
+        except Exception as exc:
+            debug(
+                "IOCTGO_AGILEOUT: Could not persist Agile price history: "
+                f"{exc}"
+            )
+
+    def _make_tail_planner(self) -> DpPlanner:
+        return self._make_shadow_planner(
+            soc_step_percent=float(DEFAULT_TAIL_SOC_STEP_PERCENT),
+            terminal_energy_value_p_per_kwh=0.0,
+            apply_tail_curve=False,
+        )
+
+    def _tail_value_model_metadata(self) -> Optional[dict]:
+        model = getattr(self, "_active_tail_model", None)
+        if not isinstance(model, dict):
+            return None
+        keys = (
+            "model_id",
+            "generated_at",
+            "predictor",
+            "region",
+            "anchor_date",
+            "tail_dates",
+            "tail_days",
+            "tail_soc_step_percent",
+            "output_soc_step_percent",
+            "planner_settings",
+        )
+        return {key: model.get(key) for key in keys}
+
+    def _refresh_tail_value_model(self, planner_input) -> None:
+        """Load or compute the representative-tail continuation curve."""
+        self._active_tail_model = None
+        if not planner_input.slots:
+            return
+        try:
+            anchor_date = planner_input.slots[-1].start.date()
+            tail_dates = [
+                anchor_date + timedelta(days=offset)
+                for offset in range(1, DEFAULT_TAIL_DAYS + 1)
+            ]
+            if self.dynamic_import:
+                predicted_import = predict_tail_profiles(
+                    config.AGILE_PRICE_HISTORY_DIR,
+                    series="import",
+                    region=self.region,
+                    known_day=anchor_date,
+                    future_days=tail_dates,
+                )
+                if predicted_import is None:
+                    return
+                import_rows = [
+                    predicted_import[day] for day in tail_dates
+                ]
+            else:
+                import_rows = []
+                for _day in tail_dates:
+                    row = []
+                    for slot in range(48):
+                        price = self.import_price_p(anchor_date, slot)
+                        if price is None:
+                            return
+                        row.append(float(price))
+                    import_rows.append(row)
+            if self.dynamic_export:
+                predicted_export = predict_tail_profiles(
+                    config.AGILE_PRICE_HISTORY_DIR,
+                    series="export",
+                    region=self.region,
+                    known_day=anchor_date,
+                    future_days=tail_dates,
+                )
+                if predicted_export is None:
+                    return
+                export_rows = [
+                    predicted_export[day] for day in tail_dates
+                ]
+            else:
+                export_rows = []
+                for _day in tail_dates:
+                    row = []
+                    for slot in range(48):
+                        price = self.export_price_p(anchor_date, slot)
+                        if price is None:
+                            return
+                        row.append(float(price))
+                    export_rows.append(row)
+
+            load_stats = self._load_profile.for_date(anchor_date)
+            load_rows = []
+            profile_slots = 0
+            for slot in range(48):
+                item = (
+                    load_stats[slot]
+                    if load_stats is not None and slot < len(load_stats)
+                    else None
+                )
+                if item is not None and item.median_w is not None:
+                    profile_slots += 1
+                    load_kw = float(item.median_w) / 1000.0
+                    if item.samples:
+                        samples = tuple(
+                            (float(watts) / 1000.0, float(weight))
+                            for watts, weight in item.samples
+                        )
+                    else:
+                        samples = ((load_kw, 1.0),)
+                else:
+                    load_kw = float(self.SHADOW_LOAD_FALLBACK_KW)
+                    samples = ((load_kw, 1.0),)
+                load_rows.append((load_kw, samples))
+
+            vehicle_model = getattr(self, "VEHICLE_MODEL", None)
+            vehicle_digest = hashlib.sha1(
+                (
+                    json.dumps(
+                        vehicle_model, sort_keys=True, default=str
+                    )
+                    if vehicle_model is not None
+                    else str(self.VEHICLE_ID)
+                ).encode("utf-8")
+            ).hexdigest()[:16]
+            output_step = self._soc_step_percent()
+            metadata = {
+                "region": self.region,
+                "anchor_date": anchor_date.isoformat(),
+                "tail_days": len(tail_dates),
+                "predictor": "blend_prev_median7_0.50",
+                "vehicle_id": self.VEHICLE_ID,
+                "vehicle_model_digest": vehicle_digest,
+                "load_source": (
+                    "profile" if profile_slots else "fallback"
+                ),
+                "soc_capacity_kwh": float(self.SOC_CAPACITY_KWH),
+                "soc_step_percent": float(output_step),
+                "min_current_a": float(self.MIN_DISCHARGE_CURRENT),
+                "charge_cap_percent": float(
+                    self.buffer_charge_cap_percent()
+                ),
+                "protection_floor_percent": float(self.hard_floor_soc()),
+                "discharge_floor_percent": float(
+                    self._normal_discharge_floor()
+                ),
+                "max_charge_current_a": float(
+                    config.WALLBOX_MAX_CHARGE_CURRENT
+                ),
+                "max_discharge_current_a": float(
+                    config.WALLBOX_MAX_DISCHARGE_CURRENT
+                ),
+                "voltage_v": float(config.WALLBOX_NOMINAL_VOLTAGE),
+                "hybrid_discharge": self._hybrid_discharge_mode,
+                "soft_soc_enabled": bool(config.SOFT_SOC_ENABLED),
+                "soft_soc_floor_percent": float(
+                    config.SOFT_SOC_FLOOR_PERCENT
+                ),
+                "soft_soc_ceiling_percent": float(
+                    config.SOFT_SOC_CEILING_PERCENT
+                ),
+                "soft_soc_low_penalty_p_per_percent": float(
+                    config.SOFT_SOC_LOW_PENALTY_P_PER_PERCENT_PER_SLOT
+                ),
+                "soft_soc_high_penalty_p_per_percent": float(
+                    config.SOFT_SOC_HIGH_PENALTY_P_PER_PERCENT_PER_SLOT
+                ),
+                "soft_soc_max_penalty_p_per_slot": float(
+                    config.SOFT_SOC_MAX_PENALTY_P_PER_SLOT
+                ),
+            }
+            fingerprint_payload = {
+                "import_rows": import_rows,
+                "export_rows": export_rows,
+                "load_rows": load_rows,
+                "metadata": metadata,
+                "tail_soc_step_percent": float(
+                    DEFAULT_TAIL_SOC_STEP_PERCENT
+                ),
+                "output_soc_step_percent": float(output_step),
+            }
+            model_id = hashlib.sha1(
+                json.dumps(
+                    fingerprint_payload,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    default=str,
+                ).encode("utf-8")
+            ).hexdigest()[:16]
+            if (
+                isinstance(self._tail_value_model, dict)
+                and self._tail_value_model.get("model_id") == model_id
+            ):
+                self._active_tail_model = self._tail_value_model
+                return
+            loaded = load_tail_value_model(
+                config.AGILE_TAIL_VALUE_DIR, model_id
+            )
+            if loaded is not None:
+                self._tail_value_model = loaded
+                self._active_tail_model = loaded
+                return
+            if self._tail_value_failed_id == model_id:
+                return
+            started = time_module.perf_counter()
+            model = build_tail_value_model(
+                region=self.region,
+                anchor_date=anchor_date,
+                tail_dates=tail_dates,
+                import_rows=import_rows,
+                export_rows=export_rows,
+                load_rows=load_rows,
+                planner=self._make_tail_planner(),
+                output_soc_step_percent=float(output_step),
+                max_charge_current_a=float(
+                    config.WALLBOX_MAX_CHARGE_CURRENT
+                ),
+                max_discharge_current_a=float(
+                    config.WALLBOX_MAX_DISCHARGE_CURRENT
+                ),
+                metadata=metadata,
+                model_id=model_id,
+            )
+            if model is None:
+                self._tail_value_failed_id = model_id
+                return
+            save_tail_value_model(config.AGILE_TAIL_VALUE_DIR, model)
+            self._tail_value_model = model
+            self._active_tail_model = model
+            debug(
+                "IOCTGO_AGILEOUT: Computed tail value curve "
+                f"{model_id} in {time_module.perf_counter() - started:.2f}s"
+            )
+        except Exception as exc:
+            debug(
+                "IOCTGO_AGILEOUT: Tail value curve unavailable: "
+                f"{exc}"
+            )
+            self._active_tail_model = None
+
     def _make_shadow_planner(
         self,
         *,
@@ -3150,6 +3415,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         max_charge_below_percent: Optional[float] = None,
         charge_cap_percent: Optional[float] = None,
         fixed_discharge_max_only: Optional[bool] = None,
+        soc_step_percent: Optional[float] = None,
+        terminal_energy_value_p_per_kwh: Optional[float] = None,
+        apply_tail_curve: bool = True,
     ) -> DpPlanner:
         floor = self._normal_discharge_floor()
         if discharge_floor_percent is not None:
@@ -3198,11 +3466,43 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 # not charge a comfort penalty for doing what it asks.
                 high_penalty = 0.0
             max_penalty = config.SOFT_SOC_MAX_PENALTY_P_PER_SLOT
+        step = (
+            float(soc_step_percent)
+            if soc_step_percent is not None
+            else self._soc_step_percent()
+        )
+        tail_curve = None
+        if (
+            apply_tail_curve
+            and target_soc_percent is None
+            and max_charge_below_percent is None
+        ):
+            active_tail = getattr(self, "_active_tail_model", None)
+            if isinstance(active_tail, dict):
+                candidate = active_tail.get("terminal_credit_p")
+                expected = int(round(100.0 / step)) + 1
+                try:
+                    candidate_step = float(
+                        active_tail.get("output_soc_step_percent")
+                    )
+                except (TypeError, ValueError):
+                    candidate_step = -1.0
+                if (
+                    isinstance(candidate, list)
+                    and len(candidate) == expected
+                    and abs(candidate_step - step) <= 1e-9
+                ):
+                    tail_curve = candidate
+        scalar_value = (
+            self.dp_terminal_energy_value_p_per_kwh()
+            if terminal_energy_value_p_per_kwh is None
+            else float(terminal_energy_value_p_per_kwh)
+        )
         return DpPlanner(
             efficiency_model=self.EFFICIENCY_MODEL,
             vehicle_model=getattr(self, "VEHICLE_MODEL", None),
             capacity_kwh=self.SOC_CAPACITY_KWH,
-            soc_step_percent=self._soc_step_percent(),
+            soc_step_percent=step,
             min_current_a=float(self.MIN_DISCHARGE_CURRENT),
             charge_cap_percent=float(charge_cap_percent),
             protection_floor_percent=self.hard_floor_soc(),
@@ -3210,9 +3510,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             target_soc_percent=target_soc_percent,
             max_charge_below_percent=max_charge_below_percent,
             degradation_p_per_kwh=0.0,
-            terminal_energy_value_p_per_kwh=(
-                self.dp_terminal_energy_value_p_per_kwh()
-            ),
+            terminal_energy_value_p_per_kwh=scalar_value,
+            terminal_credit_curve=tail_curve,
             voltage_v=float(config.WALLBOX_NOMINAL_VOLTAGE),
             hybrid_unconditional=(
                 self._hybrid_discharge_mode == "aggressive"
@@ -3876,6 +4175,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     planner_input = build_input(
                         horizon_end=extension
                     )
+            self._active_tail_model = None
+            if target is None:
+                self._refresh_tail_value_model(planner_input)
             planner_input = self._with_follow_gates(planner_input)
             planner_input = self._with_direction_hedge(planner_input)
             if self._hybrid_discharge_mode == "aggressive":
@@ -4118,6 +4420,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             ),
             "efficiency_model": self.EFFICIENCY_MODEL.as_dict(),
             "vehicle_model": getattr(self, "VEHICLE_MODEL", None),
+            "tail_value_model": self._tail_value_model_metadata(),
         }
 
     def _shadow_run_dict(
@@ -7242,6 +7545,12 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     [today, tomorrow],
                     product_code=config.OCTOPUS_AGILE_IMPORT_PRODUCT,
                 )
+                if rates:
+                    self._record_agile_price_history(
+                        "import",
+                        config.OCTOPUS_AGILE_IMPORT_PRODUCT,
+                        rates,
+                    )
                 with self._rates_lock:
                     if not rates:
                         debug(
@@ -7530,6 +7839,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             tariff_code=self.tariff_code,
         )
         if rates:
+            self._record_agile_price_history(
+                "export", self.tariff_code, rates
+            )
             # Publish each day to the shared price book so the daily report
             # can still price a slot after this tariff has been stopped.
             from evse_controller.slot_prices import price_book

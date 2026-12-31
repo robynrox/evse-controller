@@ -417,6 +417,69 @@ def test_policy_report_uses_the_recorded_vehicle_model():
     assert ctx.planner._state_energy_kwh is not None
 
 
+def test_policy_page_renders_recorded_tail_value_model(tmp_path):
+    from evse_controller.agile_tail_value import save_tail_value_model
+    from evse_controller.utils.config import config
+
+    count = 201
+    curve = [index * 0.5 for index in range(count)]
+    model_id = "tail-test-model"
+    save_tail_value_model(
+        config.AGILE_TAIL_VALUE_DIR,
+        {
+            "version": 1,
+            "model_id": model_id,
+            "generated_at": "2026-12-31T09:00:00+00:00",
+            "predictor": "blend_prev_median7_0.50",
+            "region": "K",
+            "anchor_date": "2026-12-30",
+            "tail_dates": ["2026-12-31", "2027-01-01"],
+            "tail_days": 2,
+            "tail_soc_step_percent": 1.0,
+            "output_soc_step_percent": 0.5,
+            "planner_settings": {
+                "vehicle_id": "legacy",
+                "load_source": "fallback",
+            },
+            "tail_import_price_p": [[10.0] * 48 for _ in range(2)],
+            "tail_export_price_p": [[5.0] * 48 for _ in range(2)],
+            "terminal_credit_p": curve,
+            "marginal_value_p_per_percent": [
+                curve[i + 1] - curve[i] for i in range(count - 1)
+            ],
+        },
+    )
+    run = _run(with_params=True)
+    run["planner"]["tail_value_model"] = {
+        "model_id": model_id,
+        "tail_days": 2,
+        "predictor": "blend_prev_median7_0.50",
+        "anchor_date": "2026-12-30",
+        "generated_at": "2026-12-31T09:09:09+00:00",
+        "planner_settings": {
+            "vehicle_id": "legacy",
+            "load_source": "fallback",
+        },
+    }
+    ctx = _build_context(run)
+    assert ctx.tail_model["loaded"] is True
+    assert ctx.planner._terminal_credit_curve is not None
+
+    store = PlannerHistory(tmp_path / "tail-report")
+    store.record_run(DAY, run)
+    app = Flask(__name__, template_folder=str(TEMPLATES))
+    register_policy_report_routes(app, history=store)
+    app.config.update(TESTING=True)
+
+    body = app.test_client().get(
+        f"/reports/policy?date={DAY.isoformat()}"
+    ).get_data(as_text=True)
+
+    assert "Tail continuation value" in body
+    assert model_id in body
+    assert "Marginal tail continuation value" in body
+
+
 def test_policy_report_uses_the_run_fixed_discharge_max_only_flag():
     run = _run(with_params=True)
     run["planner"]["fixed_discharge_max_only"] = True

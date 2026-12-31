@@ -178,6 +178,18 @@ class Config:
         return get_data_dir() / "state" / "agile_rates"
 
     @property
+    def AGILE_PRICE_HISTORY_DIR(self):
+        """Persistent per-region historical Agile import/export prices."""
+        self._ensure_initialized()
+        return get_data_dir() / "state" / "agile_price_history"
+
+    @property
+    def AGILE_TAIL_VALUE_DIR(self):
+        """Cached representative-tail continuation value models."""
+        self._ensure_initialized()
+        return get_data_dir() / "state" / "agile_tail_values"
+
+    @property
     def LOAD_PROFILE_DIR(self):
         """Directory holding sparse per-slot power histograms per day."""
         self._ensure_initialized()

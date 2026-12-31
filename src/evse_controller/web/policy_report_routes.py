@@ -9,12 +9,14 @@ run's own path is drawn over it, together with the estimated SoC samples.
 from __future__ import annotations
 
 import math
+import statistics
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from typing import Iterable, Optional
 
 from flask import abort, render_template, request
 
+from evse_controller.agile_tail_value import load_tail_value_model
 from evse_controller.energy_sessions import floor_to_slot
 from evse_controller.planner.dp import (
     DpPlanner,
@@ -218,6 +220,7 @@ class RunContext:
     policy_phases: tuple[
         tuple[int, DpPlanner, PolicyResult], ...
     ] = ()
+    tail_model: Optional[dict] = None
     samples: tuple[dict, ...] = ()
 
 
@@ -381,6 +384,45 @@ def _build_context(run: dict) -> RunContext:
     if not slots:
         raise ValueError("The run has no usable input rows")
 
+    tail_spec = params.get("tail_value_model")
+    tail_model = None
+    tail_curve = None
+    if isinstance(tail_spec, dict):
+        model_id = str(tail_spec.get("model_id") or "")
+        loaded_model = (
+            load_tail_value_model(config.AGILE_TAIL_VALUE_DIR, model_id)
+            if model_id
+            else None
+        )
+        tail_model = {
+            "spec": dict(tail_spec),
+            "model": loaded_model,
+            "loaded": loaded_model is not None,
+            "model_id": model_id,
+            "error": None,
+        }
+        if loaded_model is not None:
+            candidate = loaded_model.get("terminal_credit_p")
+            try:
+                model_step = float(
+                    loaded_model.get("output_soc_step_percent")
+                )
+            except (TypeError, ValueError):
+                model_step = -1.0
+            expected_count = int(round(100.0 / step)) + 1
+            if (
+                isinstance(candidate, list)
+                and len(candidate) == expected_count
+                and abs(model_step - step) <= 1e-9
+            ):
+                tail_curve = candidate
+            else:
+                tail_model["error"] = (
+                    "cached curve does not match this run's SoC grid"
+                )
+        else:
+            tail_model["error"] = "cached tail model not found"
+
     def make_planner(
         *,
         target_soc_percent: Optional[float],
@@ -410,6 +452,7 @@ def _build_context(run: dict) -> RunContext:
             charge_to_integer_targets=bool(
                 params.get("charge_to_integer_targets", True)
             ),
+            terminal_credit_curve=tail_curve,
             soft_soc_floor_percent=soft_floor,
             soft_soc_ceiling_percent=soft_ceiling,
             soft_soc_low_penalty_p_per_percent=soft_low,
@@ -557,6 +600,7 @@ def _build_context(run: dict) -> RunContext:
         deadline_index=deadline_index,
         policy_phases=phases,
         samples=(),
+        tail_model=tail_model,
     )
 
 
@@ -1512,6 +1556,19 @@ def _why_text(ctx, slot_index, cell, options) -> str:
             "the planner charges at maximum to maximise the chance of "
             "reaching it."
         )
+    tail_note = ""
+    tail_model = getattr(ctx, "tail_model", None)
+    if (
+        isinstance(tail_model, dict)
+        and tail_model.get("loaded")
+        and ctx.target is None
+    ):
+        model = tail_model.get("model") or {}
+        tail_note = (
+            " The horizon end uses the representative-tail continuation "
+            f"curve ({int(model.get('tail_days') or 0)} days, "
+            f"{model.get('predictor', 'tail predictor')})."
+        )
     return (
         f"At {slot.start.strftime('%H:%M')} and {cell.soc_percent:.1f}% SoC, "
         f"{_mode_label(best.kind)} at "
@@ -1521,8 +1578,167 @@ def _why_text(ctx, slot_index, cell, options) -> str:
         f"export is "
         f"{_fmt_price(slot.export_p, known=slot.export_price_known, unit='p/kWh')}, "
         f"load is "
-        f"{slot.load_kw:.2f} kW. {target}"
+        f"{slot.load_kw:.2f} kW. {target}{tail_note}"
     )
+
+
+def _tail_price_svg(model: dict) -> str:
+    """Small SVG chart of the average representative tail import/export day."""
+    import_profiles = model.get("tail_import_price_p") or []
+    export_profiles = model.get("tail_export_price_p") or []
+    if not import_profiles or not export_profiles:
+        return ""
+    days = min(len(import_profiles), len(export_profiles))
+    if days <= 0:
+        return ""
+    imports = [
+        statistics.fmean(
+            float(import_profiles[d][slot]) for d in range(days)
+        )
+        for slot in range(SLOTS_PER_DAY)
+    ]
+    exports = [
+        statistics.fmean(
+            float(export_profiles[d][slot]) for d in range(days)
+        )
+        for slot in range(SLOTS_PER_DAY)
+    ]
+    width, height = 620, 190
+    left, right, top, bottom = 48, 12, 30, 30
+    plot_w = width - left - right
+    plot_h = height - top - bottom
+    lo = min(min(imports), min(exports), 0.0)
+    hi = max(max(imports), max(exports), 1.0)
+    if hi <= lo:
+        hi = lo + 1.0
+
+    def points(values):
+        out = []
+        for index, value in enumerate(values):
+            x = left + plot_w * index / max(1, len(values) - 1)
+            y = top + plot_h * (1.0 - (value - lo) / (hi - lo))
+            out.append(f"{x:.1f},{y:.1f}")
+        return " ".join(out)
+
+    def y_label(value):
+        return f"{value:.0f}p"
+
+    parts = [
+        f'<svg viewBox="0 0 {width} {height}" class="policy-map" '
+        'role="img" aria-label="Representative tail price profile">',
+        f'<text x="{left}" y="17" class="axis-unit">'
+        'Representative tail prices (average of tail days)</text>',
+        f'<line x1="{left}" y1="{top + plot_h}" '
+        f'x2="{left + plot_w}" y2="{top + plot_h}" '
+        'stroke="#c9d2dc"/>',
+        f'<line x1="{left}" y1="{top}" x2="{left}" '
+        f'y2="{top + plot_h}" stroke="#c9d2dc"/>',
+        f'<text x="{left - 5}" y="{top + 4}" text-anchor="end" '
+        f'class="axis">{y_label(hi)}</text>',
+        f'<text x="{left - 5}" y="{top + plot_h + 4}" '
+        f'text-anchor="end" class="axis">{y_label(lo)}</text>',
+        f'<polyline points="{points(imports)}" fill="none" '
+        'stroke="#0b5cad" stroke-width="2"/>',
+        f'<polyline points="{points(exports)}" fill="none" '
+        'stroke="#d84315" stroke-width="2"/>',
+    ]
+    for index, label in ((0, "00:00"), (12, "06:00"), (24, "12:00"),
+                         (36, "18:00"), (47, "24:00")):
+        x = left + plot_w * index / max(1, SLOTS_PER_DAY - 1)
+        parts.append(
+            f'<text x="{x:.1f}" y="{height - 10}" text-anchor="middle" '
+            f'class="axis">{label}</text>'
+        )
+    parts.append(
+        f'<text x="{left + 8}" y="{top + 14}" class="axis">'
+        f'<tspan fill="#0b5cad">— import</tspan>'
+        f'<tspan fill="#d84315">  — export</tspan></text>'
+    )
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def _tail_value_svg(model: dict) -> str:
+    """Small SVG chart of marginal tail continuation value versus SoC."""
+    marginal = model.get("marginal_value_p_per_percent") or []
+    if not marginal:
+        return ""
+    step = _number(model.get("output_soc_step_percent"), 0.1) or 0.1
+    # Downsample to 101 points for a compact SVG; the table shows key values.
+    stride = max(1, int(round(len(marginal) / 100.0)))
+    points_data = [
+        (index * step, float(value))
+        for index, value in enumerate(marginal)
+        if index % stride == 0
+    ]
+    if len(points_data) < 2:
+        return ""
+    width, height = 620, 190
+    left, right, top, bottom = 48, 12, 30, 30
+    plot_w = width - left - right
+    plot_h = height - top - bottom
+    lo = min(0.0, min(value for _soc, value in points_data))
+    hi = max(value for _soc, value in points_data)
+    if hi <= lo:
+        hi = lo + 1.0
+
+    coords = []
+    for soc, value in points_data:
+        x = left + plot_w * soc / 100.0
+        y = top + plot_h * (1.0 - (value - lo) / (hi - lo))
+        coords.append(f"{x:.1f},{y:.1f}")
+    parts = [
+        f'<svg viewBox="0 0 {width} {height}" class="policy-map" '
+        'role="img" aria-label="Tail continuation marginal value">',
+        f'<text x="{left}" y="17" class="axis-unit">'
+        'Marginal tail continuation value (p per SoC point)</text>',
+        f'<line x1="{left}" y1="{top + plot_h}" '
+        f'x2="{left + plot_w}" y2="{top + plot_h}" '
+        'stroke="#c9d2dc"/>',
+        f'<line x1="{left}" y1="{top}" x2="{left}" '
+        f'y2="{top + plot_h}" stroke="#c9d2dc"/>',
+        f'<text x="{left - 5}" y="{top + 4}" text-anchor="end" '
+        f'class="axis">{hi:.2f}p</text>',
+        f'<text x="{left - 5}" y="{top + plot_h + 4}" '
+        f'text-anchor="end" class="axis">{lo:.2f}p</text>',
+        f'<polyline points="{" ".join(coords)}" fill="none" '
+        'stroke="#00695c" stroke-width="2"/>',
+    ]
+    for soc in (0, 25, 50, 75, 100):
+        x = left + plot_w * soc / 100.0
+        parts.append(
+            f'<text x="{x:.1f}" y="{height - 10}" text-anchor="middle" '
+            f'class="axis">{soc}%</text>'
+        )
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def _tail_value_rows(model: dict) -> list[dict]:
+    credit = model.get("terminal_credit_p") or []
+    marginal = model.get("marginal_value_p_per_percent") or []
+    step = _number(model.get("output_soc_step_percent"), 0.1) or 0.1
+    if not credit:
+        return []
+    rows = []
+    for soc in range(0, 101, 10):
+        index = int(round(soc / step))
+        index = max(0, min(len(credit) - 1, index))
+        marginal_value = (
+            marginal[min(index, len(marginal) - 1)]
+            if marginal
+            else None
+        )
+        rows.append(
+            {
+                "soc": soc,
+                "credit_p": float(credit[index]),
+                "marginal_p": (
+                    None if marginal_value is None else float(marginal_value)
+                ),
+            }
+        )
+    return rows
 
 
 def _render(history: PlannerHistory):
@@ -1564,6 +1780,9 @@ def _render(history: PlannerHistory):
             fmt_gate=_fmt_gate,
             fmt_pence=_fmt_pence,
             fmt_money=_fmt_money_from_pence,
+            tail_chart="",
+            tail_price_chart="",
+            tail_rows=[],
         )
 
     try:
@@ -1601,6 +1820,9 @@ def _render(history: PlannerHistory):
             fmt_gate=_fmt_gate,
             fmt_pence=_fmt_pence,
             fmt_money=_fmt_money_from_pence,
+            tail_chart="",
+            tail_price_chart="",
+            tail_rows=[],
         )
 
     # Attach samples so the heatmap can draw the observed path.
@@ -1624,6 +1846,18 @@ def _render(history: PlannerHistory):
         (item.get("load_source") in ("prior", "blended"))
         for item in run.get("inputs") or []
     )
+    tail_chart = ""
+    tail_price_chart = ""
+    tail_rows = []
+    if (
+        isinstance(ctx.tail_model, dict)
+        and ctx.tail_model.get("loaded")
+        and isinstance(ctx.tail_model.get("model"), dict)
+    ):
+        tail_model_payload = ctx.tail_model["model"]
+        tail_chart = _tail_value_svg(tail_model_payload)
+        tail_price_chart = _tail_price_svg(tail_model_payload)
+        tail_rows = _tail_value_rows(tail_model_payload)
     return render_template(
         "policy_report.html",
         selected_date=day,
@@ -1657,6 +1891,9 @@ def _render(history: PlannerHistory):
         fmt_gate=_fmt_gate,
         fmt_pence=_fmt_pence,
         fmt_money=_fmt_money_from_pence,
+        tail_chart=tail_chart,
+        tail_price_chart=tail_price_chart,
+        tail_rows=tail_rows,
     )
 
 

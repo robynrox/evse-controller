@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
+from evse_controller.agile_tail_value import load_tail_value_model
 from evse_controller.daily_report import daily_log
 from evse_controller.forecasting.component import (
     ComponentLoadModel,
@@ -49,6 +50,7 @@ from evse_controller.tariffs.octopus.battery_efficiency import (
     DASHBOARD_SOC_CAPACITY_KWH,
 )
 from evse_controller.tools.analyse_weather_components import load_weather
+from evse_controller.utils.config import config
 
 
 JOB_FILE = "job.json"
@@ -94,13 +96,36 @@ def _build_planner(params: dict) -> DpPlanner:
     discharge_floor = params.get("discharge_floor_percent")
     soft_floor = params.get("soft_soc_floor_percent")
     soft_ceiling = params.get("soft_soc_ceiling_percent")
+    step = float(params.get("soc_step_percent", 0.1))
+    tail_curve = None
+    tail_spec = params.get("tail_value_model")
+    if isinstance(tail_spec, dict) and tail_spec.get("model_id"):
+        loaded = load_tail_value_model(
+            config.AGILE_TAIL_VALUE_DIR,
+            str(tail_spec.get("model_id")),
+        )
+        if loaded is not None:
+            try:
+                model_step = float(
+                    loaded.get("output_soc_step_percent")
+                )
+            except (TypeError, ValueError):
+                model_step = -1.0
+            candidate = loaded.get("terminal_credit_p")
+            expected = int(round(100.0 / step)) + 1
+            if (
+                isinstance(candidate, list)
+                and len(candidate) == expected
+                and abs(model_step - step) <= 1e-9
+            ):
+                tail_curve = candidate
     return DpPlanner(
         efficiency_model=efficiency_model,
         vehicle_model=params.get("vehicle_model"),
         capacity_kwh=float(
             params.get("capacity_kwh", DASHBOARD_SOC_CAPACITY_KWH)
         ),
-        soc_step_percent=float(params.get("soc_step_percent", 0.1)),
+        soc_step_percent=step,
         min_current_a=float(params.get("min_current_a", 3.0)),
         charge_cap_percent=float(params.get("charge_cap_percent", 97.0)),
         protection_floor_percent=float(
@@ -117,6 +142,7 @@ def _build_planner(params: dict) -> DpPlanner:
         terminal_energy_value_p_per_kwh=float(
             params.get("terminal_energy_value_p_per_kwh", 0.0)
         ),
+        terminal_credit_curve=tail_curve,
         voltage_v=float(params.get("voltage_v", 240.0)),
         hybrid_penalty_p=float(params.get("hybrid_penalty_p", 0.0)),
         hybrid_unconditional=bool(

@@ -8490,6 +8490,74 @@ class TestShadowPlannerAndEstimator:
         assert planner._state_energy_kwh is not None
         assert tariff.shadow_planner_spec()["vehicle_model"] == model
 
+    def test_tail_value_curve_is_built_cached_and_used_by_planner(
+        self, tmp_path
+    ):
+        from datetime import timezone
+        from types import SimpleNamespace
+
+        from evse_controller.agile_tail_value import (
+            load_tail_value_model,
+            record_price_rates,
+        )
+        from evse_controller.utils.config import config
+
+        tariff = _build_tariff()
+        tariff.dynamic_import = False
+        tariff.dynamic_export = True
+        tariff._load_profile.set_directory(tmp_path / "load_profile")
+        anchor = tariff.get_current_datetime().date()
+        for lag in range(8):
+            day = anchor - timedelta(days=lag)
+            rates = []
+            for slot in range(48):
+                start = datetime.combine(day, time.min) + timedelta(
+                    minutes=30 * slot
+                )
+                rates.append(
+                    {
+                        "start": start.replace(tzinfo=timezone.utc),
+                        "end": (
+                            start + timedelta(minutes=30)
+                        ).replace(tzinfo=timezone.utc),
+                        "rate": 5.0 + (slot % 12) * 0.4,
+                    }
+                )
+            record_price_rates(
+                config.AGILE_PRICE_HISTORY_DIR,
+                series="export",
+                region=tariff.region,
+                product_code=tariff.tariff_code,
+                rates=rates,
+            )
+        planner_input = SimpleNamespace(
+            slots=[
+                SimpleNamespace(
+                    start=datetime.combine(anchor, time.min)
+                    + timedelta(hours=12)
+                )
+            ]
+        )
+
+        tariff._refresh_tail_value_model(planner_input)
+
+        model = tariff._active_tail_model
+        assert model is not None
+        assert model["tail_days"] == 6
+        assert len(model["terminal_credit_p"]) == int(
+            round(100 / tariff._soc_step_percent())
+        ) + 1
+        assert load_tail_value_model(
+            config.AGILE_TAIL_VALUE_DIR, model["model_id"]
+        ) is not None
+        spec = tariff.shadow_planner_spec()
+        assert spec["tail_value_model"]["model_id"] == model["model_id"]
+        planner = tariff._make_shadow_planner()
+        assert planner._terminal_credit_curve is not None
+        assert tariff._make_shadow_planner(
+            target_soc_percent=97.0
+        )._terminal_credit_curve is None
+
     def test_control_comp_uses_the_component_run(self, tmp_path, monkeypatch):
         monkeypatch.setattr(
             IOctGoWithAgileOutgoingTariff,

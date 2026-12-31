@@ -221,6 +221,22 @@ def isolated_vehicle_models(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def isolated_agile_price_tail(tmp_path, monkeypatch):
+    """Keep Agile price history and tail-value caches out of live data."""
+    monkeypatch.setattr(
+        Config,
+        "AGILE_PRICE_HISTORY_DIR",
+        property(lambda self: tmp_path / "agile_price_history"),
+    )
+    monkeypatch.setattr(
+        Config,
+        "AGILE_TAIL_VALUE_DIR",
+        property(lambda self: tmp_path / "agile_tail_values"),
+    )
+    yield
+
+
+@pytest.fixture(autouse=True)
 def isolated_daily_report(tmp_path):
     """Keep the per-day energy log out of the live data directory.
 

@@ -32,6 +32,12 @@ def ensure_data_dirs():
     (data_dir / "logs").mkdir(parents=True, exist_ok=True)
     (data_dir / "state").mkdir(parents=True, exist_ok=True)
     (data_dir / "state" / "agile_rates").mkdir(parents=True, exist_ok=True)
+    (data_dir / "state" / "agile_price_history").mkdir(
+        parents=True, exist_ok=True
+    )
+    (data_dir / "state" / "agile_tail_values").mkdir(
+        parents=True, exist_ok=True
+    )
     (data_dir / "state" / "load_profile").mkdir(parents=True, exist_ok=True)
     (data_dir / "state" / "planner_history").mkdir(
         parents=True, exist_ok=True

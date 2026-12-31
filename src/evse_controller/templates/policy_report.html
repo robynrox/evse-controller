@@ -553,11 +553,91 @@
             follow arcs are also shown. Where a bidirectional follow arc fits
             from this starting SoC it replaces the separate house-follow and
             solar-follow arcs; those return as fallbacks when it cannot fit.
+            When a tail continuation model was used, the horizon-end value is
+            the representative-tail V(SOC) curve shown below rather than a
+            scalar terminal energy price.
         </p>
         <div class="panel chart-panel">
             <button type="button" class="chart-zoom-button" data-chart-zoom>Zoom</button>
             {{ heatmap|safe }}
         </div>
+
+        {% if context and context.tail_model %}
+            {% set tm = context.tail_model %}
+            <h2>Tail continuation value</h2>
+            <div class="cards">
+                <div class="card">
+                    <div class="label">Continuation model</div>
+                    <div class="value">{{ tm.spec.get('model_id') or '—' }}</div>
+                    <div class="note">
+                        {{ tm.spec.get('tail_days') or '—' }} representative day(s) ·
+                        {{ tm.spec.get('predictor') or '—' }}
+                    </div>
+                </div>
+                <div class="card">
+                    <div class="label">Tail starts</div>
+                    <div class="value">{{ tm.spec.get('anchor_date') or '—' }}</div>
+                    <div class="note">
+                        vehicle {{ (tm.spec.get('planner_settings') or {}).get('vehicle_id', '—') }} ·
+                        load {{ (tm.spec.get('planner_settings') or {}).get('load_source', '—') }}
+                    </div>
+                </div>
+                <div class="card">
+                    <div class="label">Status</div>
+                    <div class="value">{{ 'loaded' if tm.loaded else 'unavailable' }}</div>
+                    <div class="note">
+                        {% if tm.loaded %}
+                            {{ tm.model.get('generated_at', '') }}
+                        {% else %}
+                            {{ tm.error or 'tail curve not available' }}
+                        {% endif %}
+                    </div>
+                </div>
+            </div>
+            {% if tm.loaded and tm.model %}
+                <p style="font-size:12px;color:#666;margin:0 0 10px;">
+                    The known-price horizon is extended by a continuation curve
+                    V(SOC) solved over {{ tm.model.get('tail_days') }} representative
+                    tail days with zero value at the far end. The blue/red lines
+                    show the synthetic tail import/export price profile used for
+                    that continuation solve; the green line shows the marginal
+                    continuation value, which declines as SoC rises.
+                </p>
+                <div class="panel">{{ tail_price_chart|safe }}</div>
+                <div class="panel">{{ tail_chart|safe }}</div>
+                <div class="table-wrap">
+                    <table class="detail">
+                        <thead>
+                            <tr>
+                                <th>SoC</th>
+                                <th>Continuation credit</th>
+                                <th>Marginal value</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for row in tail_rows %}
+                                <tr>
+                                    <td>{{ row.soc }}%</td>
+                                    <td>{{ fmt_pence(row.credit_p) }}</td>
+                                    <td>
+                                        {% if row.marginal_p is not none %}
+                                            {{ '%.2f'|format(row.marginal_p) }}p / point
+                                        {% else %}—{% endif %}
+                                    </td>
+                                </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            {% else %}
+                <p class="why">
+                    The run records tail continuation model
+                    {{ tm.spec.get('model_id') or '—' }}, but the cached curve
+                    is unavailable or incompatible with this run:
+                    {{ tm.error or 'missing' }}.
+                </p>
+            {% endif %}
+        {% endif %}
 
         {% if selected_slot and (selected_slot.follow_conservative_gate_w is not none or selected_slot.follow_aggressive_gate_w is not none) %}
             <h2>Follow gates for this slot</h2>

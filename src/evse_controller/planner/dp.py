@@ -281,6 +281,7 @@ class DpPlanner:
         max_charge_below_percent: Optional[float] = None,
         degradation_p_per_kwh: float = 0.0,
         terminal_energy_value_p_per_kwh: float = 0.0,
+        terminal_credit_curve: Optional[Sequence[float]] = None,
         horizon_slots: Optional[int] = None,
         voltage_v: float = VOLTAGE_V,
         hybrid_penalty_p: float = 0.0,
@@ -369,6 +370,14 @@ class DpPlanner:
         self.terminal_energy_value_p_per_kwh = float(
             terminal_energy_value_p_per_kwh
         )
+        self._terminal_credit_curve: Optional[tuple[float, ...]] = None
+        if terminal_credit_curve is not None:
+            curve = tuple(float(value) for value in terminal_credit_curve)
+            if not all(math.isfinite(value) for value in curve):
+                raise ValueError(
+                    "terminal_credit_curve values must be finite"
+                )
+            self._terminal_credit_curve = curve
         if hybrid_penalty_p < 0:
             raise ValueError("hybrid_penalty_p cannot be negative")
         self.hybrid_penalty_p = float(hybrid_penalty_p)
@@ -429,6 +438,12 @@ class DpPlanner:
         if abs(steps - round(steps)) > 1e-9:
             raise ValueError("soc_step_percent must divide 100 exactly")
         self._state_count = int(round(steps))
+        if self._terminal_credit_curve is not None and len(
+            self._terminal_credit_curve
+        ) != self._state_count + 1:
+            raise ValueError(
+                "terminal_credit_curve must contain one value per SoC state"
+            )
         self._state_energy_kwh = self._build_state_energy_curve()
 
     def _build_state_energy_curve(self) -> Optional[list[float]]:
@@ -1166,6 +1181,8 @@ class DpPlanner:
 
     def _terminal_credit(self, state: int) -> float:
         """Value of energy left in the pack at the end of the horizon."""
+        if self._terminal_credit_curve is not None:
+            return self._terminal_credit_curve[state]
         if self.terminal_energy_value_p_per_kwh <= 0:
             return 0.0
         return self.terminal_energy_value_p_per_kwh * self._state_kwh(state)

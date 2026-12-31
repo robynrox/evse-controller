@@ -1201,6 +1201,25 @@ def test_terminal_value_is_a_continuation_value_not_a_cost_discount():
     assert result.total_cost_p > 0.0
 
 
+def test_terminal_credit_curve_overrides_the_scalar_energy_value():
+    step = 0.5
+    count = int(round(100.0 / step)) + 1
+    curve = [index * 10.0 for index in range(count)]
+    p = planner(
+        target_soc_percent=None,
+        terminal_energy_value_p_per_kwh=0.0,
+        terminal_credit_curve=curve,
+    )
+    slots = [slot(0, import_p=10.0, export_p=0.0, load_kw=0.0)]
+
+    result = p.plan(slots, initial_soc_percent=50.0)
+
+    assert p._terminal_credit(112) == pytest.approx(curve[112])
+    assert result.actions[0].kind == "charge"
+    with pytest.raises(ValueError):
+        planner(terminal_credit_curve=[0.0, 1.0])
+
+
 def test_terminal_value_is_visible_in_the_policy_surface():
     p = planner(
         target_soc_percent=None,
