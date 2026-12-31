@@ -393,6 +393,35 @@ def _nonlinear_capacity_model():
     }
 
 
+def test_policy_path_matches_forward_plan_with_nonlinear_capacity():
+    model = _nonlinear_capacity_model()
+    p = planner(
+        target_soc_percent=None,
+        vehicle_model=model,
+        capacity_kwh=40.0,
+    )
+    slots = [
+        slot(0, import_p=5.0, export_p=0.0, load_kw=0.5),
+        slot(1, import_p=30.0, export_p=5.0, load_kw=0.5),
+        slot(2, import_p=10.0, export_p=50.0, load_kw=0.5),
+    ]
+    plan = p.plan(slots, initial_soc_percent=25.0)
+    policy = p.policy(slots, initial_soc_percent=25.0)
+
+    assert policy.total_cost_p == pytest.approx(plan.total_cost_p)
+    assert policy.final_soc == pytest.approx(plan.final_soc)
+    assert policy.relaxed == plan.relaxed
+    assert len(policy.actions) == len(plan.actions)
+    for expected, actual in zip(plan.actions, policy.actions):
+        assert actual.slot == expected.slot
+        assert actual.kind == expected.kind
+        assert actual.current_a == pytest.approx(expected.current_a)
+        assert actual.soc_before == pytest.approx(expected.soc_before)
+        assert actual.soc_after == pytest.approx(expected.soc_after)
+        assert actual.stop_soc_percent == expected.stop_soc_percent
+        assert actual.cost_p == pytest.approx(expected.cost_p)
+
+
 def test_fitted_capacity_curve_changes_soc_landing_and_target_energy():
     from evse_controller.vehicle_model_fit import energy_step_wh
 

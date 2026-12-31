@@ -393,6 +393,9 @@ class DpPlanner:
         self.charge_to_integer_targets = bool(charge_to_integer_targets)
         self._charge_to_slot_cache: dict = {}
         self._charge_to_state_cache: dict = {}
+        self._action_template_cache: dict = {}
+        self._plan_template_cache: dict = {}
+        self._current_curve_cache: dict = {}
         if soft_soc_floor_percent is not None and not (
             0.0 <= float(soft_soc_floor_percent) <= 100.0
         ):
@@ -568,7 +571,7 @@ class DpPlanner:
         ]
 
         for index, slot in enumerate(horizon):
-            templates = self._plan_templates(slot)
+            templates = self._cached_plan_templates(slot)
             lower, upper = self._state_band_thresholds(templates)
             state_cache: dict = {}
             next_dp = [float("inf")] * n_states
@@ -767,9 +770,15 @@ class DpPlanner:
         choices: list[Optional[list[Optional[tuple[_ActionTemplate, int]]]]] = [
             None
         ] * n_slots
+        advantages: list[Optional[list[Optional[float]]]] = [
+            None
+        ] * n_slots
+        second_bests: list[Optional[list[Optional[float]]]] = [
+            None
+        ] * n_slots
 
         for index in range(n_slots - 1, -1, -1):
-            templates = self._plan_templates(horizon[index])
+            templates = self._cached_plan_templates(horizon[index])
             lower, upper = self._state_band_thresholds(templates)
             state_cache: dict = {}
             energy_cur: list[float] = [float("inf")] * n_states
@@ -778,6 +787,8 @@ class DpPlanner:
             choice_cur: list[Optional[tuple[_ActionTemplate, int]]] = [
                 None
             ] * n_states
+            adv_cur: list[Optional[float]] = [None] * n_states
+            second_cur: list[Optional[float]] = [None] * n_states
 
             for state in range(n_states):
                 best_policy = float("inf")
@@ -785,6 +796,7 @@ class DpPlanner:
                 best_template = None
                 best_next = None
                 state_reachable = False
+                mode_best: dict[str, float] = {}
                 for template in self._state_candidates_cached(
                     templates, horizon[index], state, lower, upper,
                     state_cache,
@@ -803,6 +815,12 @@ class DpPlanner:
                         )
                         + policy_next[next_state]
                     )
+                    mode_cost = (
+                        template.cost_p + policy_next[next_state]
+                    )
+                    kind_best = mode_best.get(template.kind)
+                    if kind_best is None or mode_cost < kind_best:
+                        mode_best[template.kind] = mode_cost
                     energy_cost = (
                         template.cost_p + energy_next[next_state]
                     )
@@ -818,6 +836,14 @@ class DpPlanner:
                     continue
                 policy_cur[state] = best_policy
                 energy_cur[state] = best_energy
+                if mode_best:
+                    mode_costs = sorted(mode_best.values())
+                    second_best = (
+                        mode_costs[1] if len(mode_costs) > 1 else None
+                    )
+                    second_cur[state] = second_best
+                    if second_best is not None:
+                        adv_cur[state] = second_best - mode_costs[0]
                 # Reachability is whether *any* feasible action can still
                 # reach the target, not whether the cheapest action happens
                 # to lead to a reachable state.  Using the chosen action alone
@@ -831,16 +857,17 @@ class DpPlanner:
             policy_next = policy_cur
             reachable_next = reachable_cur
             choices[index] = choice_cur
+            advantages[index] = adv_cur
+            second_bests[index] = second_cur
             energy_layers[index] = tuple(energy_cur)
             policy_layers[index] = tuple(policy_cur)
             reachable_layers[index] = tuple(reachable_cur)
 
         cells: list[tuple[PolicyCell, ...]] = []
         for index in range(n_slots):
-            templates = self._plan_templates(horizon[index])
-            lower, upper = self._state_band_thresholds(templates)
-            state_cache: dict = {}
             choice_cur = choices[index] or []
+            adv_layer = advantages[index] or [None] * n_states
+            second_layer = second_bests[index] or [None] * n_states
             row = []
             surety_templates: Optional[list[_ActionTemplate]] = None
             surety_lower: tuple[float, ...] = ()
@@ -853,7 +880,7 @@ class DpPlanner:
                     # action (maximum charge) rather than the cheapest path to
                     # an equally unreachable final state.
                     if surety_templates is None:
-                        surety_templates = self._action_templates(
+                        surety_templates = self._cached_action_templates(
                             horizon[index]
                         )
                         surety_lower, surety_upper = (
@@ -941,32 +968,8 @@ class DpPlanner:
                     charge_fraction=template.charge_fraction,
                 )
 
-                mode_best: dict[str, float] = {}
-                for candidate in self._state_candidates_cached(
-                    templates, horizon[index], state, lower, upper,
-                    state_cache,
-                ):
-                    candidate_next = self._feasible_next_state(
-                        state, candidate
-                    )
-                    if candidate_next is None:
-                        continue
-                    policy_cost = (
-                        candidate.cost_p
-                        + policy_layers[index + 1][candidate_next]  # type: ignore[index]
-                    )
-                    current = mode_best.get(candidate.kind)
-                    if current is None or policy_cost < current:
-                        mode_best[candidate.kind] = policy_cost
-                mode_costs = sorted(mode_best.values())
-                second_best = (
-                    mode_costs[1] if len(mode_costs) > 1 else None
-                )
-                advantage = (
-                    second_best - mode_costs[0]
-                    if second_best is not None
-                    else None
-                )
+                second_best = second_layer[state]
+                advantage = adv_layer[state]
 
                 row.append(
                     PolicyCell(
@@ -1076,7 +1079,7 @@ class DpPlanner:
         if not (0 <= state_index <= self._state_count):
             return ()
         slot = policy.slots[slot_index]
-        raw_templates = self._action_templates(slot)
+        raw_templates = self._cached_action_templates(slot)
         base_templates = self._templates_for_state(
             raw_templates, state_index
         )
@@ -1289,6 +1292,28 @@ class DpPlanner:
 
     # -- action construction -------------------------------------------
 
+    def _cached_action_templates(
+        self, slot: PlannerSlot
+    ) -> list[_ActionTemplate]:
+        key = id(slot)
+        entry = self._action_template_cache.get(key)
+        if entry is not None and entry[0] is slot:
+            return entry[1]
+        templates = self._action_templates(slot)
+        self._action_template_cache[key] = (slot, templates)
+        return templates
+
+    def _cached_plan_templates(
+        self, slot: PlannerSlot
+    ) -> list[_ActionTemplate]:
+        key = id(slot)
+        entry = self._plan_template_cache.get(key)
+        if entry is not None and entry[0] is slot:
+            return entry[1]
+        templates = self._plan_templates(slot)
+        self._plan_template_cache[key] = (slot, templates)
+        return templates
+
     def _action_templates(self, slot: PlannerSlot) -> list[_ActionTemplate]:
         """Every action for a slot, carrying the slot's exogenous SoC change."""
         templates = self._base_action_templates(slot)
@@ -1432,7 +1457,7 @@ class DpPlanner:
 
     def _plan_templates(self, slot: PlannerSlot) -> list[_ActionTemplate]:
         """Templates used by the DP passes, with dominated fixed currents gone."""
-        templates = self._action_templates(slot)
+        templates = self._cached_action_templates(slot)
         if self.max_charge_below_percent is not None:
             # Surety below the target needs the full current even when a
             # cheaper action lands on the same SoC step.  Do not dedupe here;
@@ -1588,8 +1613,10 @@ class DpPlanner:
 
     def _charge_to_slot_context(self, slot: PlannerSlot):
         """Cached per-slot constants for stop-at-SoC charge arcs."""
-        if slot in self._charge_to_slot_cache:
-            return self._charge_to_slot_cache[slot]
+        key = id(slot)
+        entry = self._charge_to_slot_cache.get(key)
+        if entry is not None and entry[0] is slot:
+            return entry[1]
         context = None
         if slot.forced is None:
             currents = self._currents(slot.max_charge_current_a)
@@ -1627,16 +1654,22 @@ class DpPlanner:
                         idle_cost,
                         incremental_cost,
                     )
-        self._charge_to_slot_cache[slot] = context
+        self._charge_to_slot_cache[key] = (slot, context)
         return context
 
     def _charge_to_extras(
         self, slot: PlannerSlot, state: int
     ) -> list[_ActionTemplate]:
         """Cached stop-at-integer-SoC charge arcs for one slot/state."""
-        key = (slot, state)
-        if key in self._charge_to_state_cache:
-            extras = self._charge_to_state_cache[key]
+        slot_key = id(slot)
+        entry = self._charge_to_state_cache.get(slot_key)
+        if entry is None or entry[0] is not slot:
+            states: dict = {}
+            self._charge_to_state_cache[slot_key] = (slot, states)
+        else:
+            states = entry[1]
+        if state in states:
+            extras = states[state]
         else:
             context = self._charge_to_slot_context(slot)
             extras: list[_ActionTemplate] = []
@@ -1711,7 +1744,7 @@ class DpPlanner:
                                 charge_fraction=fraction,
                             )
                         )
-            self._charge_to_state_cache[key] = extras
+            states[state] = extras
         return extras
 
     def _with_charge_to(
@@ -1899,11 +1932,8 @@ class DpPlanner:
             else:
                 current = int(math.floor(raw))
             current = max(minimum, min(maximum, current))
-            ac_kw = float(
-                self.efficiency_model.discharge_ac_power_kw(current)
-            )
-            efficiency = float(
-                self.efficiency_model.discharge_efficiency(current)
+            ac_kw, efficiency = self._current_curve(
+                current, charge=False
             )
             stored = ac_kw * SLOT_HOURS / max(efficiency, 1e-9)
             expected_cost += weight * self._grid_energy_cost_at(
@@ -1992,11 +2022,8 @@ class DpPlanner:
                     )
                     continue
                 current = min(max_charge, current)
-                ac_kw = float(
-                    self.efficiency_model.charge_ac_power_kw(current)
-                )
-                efficiency = float(
-                    self.efficiency_model.charge_efficiency(current)
+                ac_kw, efficiency = self._current_curve(
+                    current, charge=True
                 )
                 stored = ac_kw * SLOT_HOURS * efficiency
                 expected_cost += weight * self._grid_energy_cost_at(
@@ -2028,11 +2055,8 @@ class DpPlanner:
             else:
                 current = int(math.floor(raw))
             current = max(minimum, min(max_discharge, current))
-            ac_kw = float(
-                self.efficiency_model.discharge_ac_power_kw(current)
-            )
-            efficiency = float(
-                self.efficiency_model.discharge_efficiency(current)
+            ac_kw, efficiency = self._current_curve(
+                current, charge=False
             )
             stored = ac_kw * SLOT_HOURS / max(efficiency, 1e-9)
             expected_cost += weight * self._grid_energy_cost_at(
@@ -2096,11 +2120,8 @@ class DpPlanner:
                 )
                 continue
             current = min(maximum, current)
-            ac_kw = float(
-                self.efficiency_model.charge_ac_power_kw(current)
-            )
-            efficiency = float(
-                self.efficiency_model.charge_efficiency(current)
+            ac_kw, efficiency = self._current_curve(
+                current, charge=True
             )
             stored = ac_kw * SLOT_HOURS * efficiency
             expected_cost += weight * self._grid_energy_cost_at(
@@ -2165,27 +2186,46 @@ class DpPlanner:
             )
         return templates
 
+    def _current_curve(
+        self, current_a: float, *, charge: bool
+    ) -> tuple[float, float]:
+        """Cached AC power and efficiency at an integer current."""
+        key = (bool(charge), float(current_a))
+        cached = self._current_curve_cache.get(key)
+        if cached is None:
+            if charge:
+                ac_kw = float(
+                    self.efficiency_model.charge_ac_power_kw(current_a)
+                )
+                efficiency = float(
+                    self.efficiency_model.charge_efficiency(current_a)
+                )
+            else:
+                ac_kw = float(
+                    self.efficiency_model.discharge_ac_power_kw(current_a)
+                )
+                efficiency = float(
+                    self.efficiency_model.discharge_efficiency(current_a)
+                )
+            cached = (ac_kw, efficiency)
+            self._current_curve_cache[key] = cached
+        return cached
+
     def _template_for_current(
         self, slot: PlannerSlot, current_a: float, *, charge: bool
     ) -> _ActionTemplate:
         """A forced action at a specific integer current."""
         if charge:
-            ac_kw = float(
-                self.efficiency_model.charge_ac_power_kw(current_a)
-            )
-            efficiency = float(
-                self.efficiency_model.charge_efficiency(current_a)
+            ac_kw, efficiency = self._current_curve(
+                current_a, charge=True
             )
             stored_kwh = ac_kw * SLOT_HOURS * efficiency
             delta = stored_kwh / self.capacity_kwh * 100.0
             signed_ac = ac_kw
             kind = "charge"
         else:
-            ac_kw = float(
-                self.efficiency_model.discharge_ac_power_kw(current_a)
-            )
-            efficiency = float(
-                self.efficiency_model.discharge_efficiency(current_a)
+            ac_kw, efficiency = self._current_curve(
+                current_a, charge=False
             )
             stored_kwh = ac_kw * SLOT_HOURS / max(efficiency, 1e-9)
             delta = -stored_kwh / self.capacity_kwh * 100.0
@@ -2301,7 +2341,7 @@ class DpPlanner:
             # lands on the same SoC step in favour of a cheaper one, but
             # surety wants the full current even when the modelled step is
             # identical.
-            templates = self._action_templates(slot)
+            templates = self._cached_action_templates(slot)
             lower, upper = self._state_band_thresholds(templates)
             state_cache: dict = {}
             candidates = []
