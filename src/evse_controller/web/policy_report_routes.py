@@ -838,45 +838,62 @@ def _selected_slot(ctx: RunContext, requested: Optional[str]) -> int:
     return 0
 
 
+_BIDIR_FILLS = {
+    "follow_bidirectional_conservative": (
+        "url(#policy-bidir-conservative)"
+    ),
+    "follow_bidirectional_aggressive": "url(#policy-bidir-aggressive)",
+}
+
+
+def _is_discharge_follow(kind: str) -> bool:
+    return (kind or "").startswith("follow_house_floor")
+
+
 def _mode_color(
     kind: str,
     current: float,
     max_current: float,
     *,
     charge_fraction: Optional[float] = None,
+    floor_current_a: Optional[float] = None,
 ) -> str:
+    kind = kind or ""
+    if kind in _BIDIR_FILLS:
+        return _BIDIR_FILLS[kind]
     strength = 0.35
     if max_current > 0:
         strength = max(0.35, min(1.0, abs(current) / max_current))
-    if kind == "charge" and charge_fraction is not None:
+    if _is_discharge_follow(kind):
+        # The discharge-follow arc commands at least the floor current, so
+        # its shade reflects the floor as a proportion of full current.
+        basis = floor_current_a if floor_current_a is not None else current
+        strength = max(
+            0.12,
+            min(1.0, abs(float(basis)) / max(max_current, 1.0)),
+        )
+    elif kind == "charge" and charge_fraction is not None:
         # Pure charging now uses full current and an optional integer stop
         # target, so shade by the amount of energy added instead of current.
         strength = max(0.15, min(1.0, float(charge_fraction)))
-    if (kind or "").startswith("follow_bidirectional"):
-        # These arcs span both directions; use the full colour even when the
-        # weighted average current is near zero.
-        strength = 1.0
     if kind == "charge":
         low = (207, 227, 247)
         high = (11, 92, 173)
     elif kind == "discharge":
         low = (251, 224, 208)
         high = (216, 67, 21)
+    elif _is_discharge_follow(kind):
+        low = (254, 224, 220)
+        high = (183, 28, 28)
     elif kind == "follow_house_conservative":
-        low = (220, 237, 220)
-        high = (46, 125, 50)
+        low = (232, 245, 233)
+        high = (76, 175, 80)
     elif kind == "follow_house_aggressive":
-        low = (214, 238, 237)
-        high = (0, 105, 92)
-    elif kind == "follow_bidirectional_conservative":
-        low = (232, 241, 224)
-        high = (85, 139, 47)
-    elif kind == "follow_bidirectional_aggressive":
-        low = (224, 241, 241)
-        high = (0, 131, 143)
+        low = (200, 230, 201)
+        high = (27, 94, 32)
     elif kind == "follow_solar":
-        low = (255, 248, 214)
-        high = (249, 168, 37)
+        low = (255, 253, 231)
+        high = (251, 192, 45)
     else:
         return "#e6e9ed"
     rgb = tuple(
@@ -907,26 +924,32 @@ def _current_color(
     max_current: float,
     *,
     charge_fraction: Optional[float] = None,
+    floor_current_a: Optional[float] = None,
 ) -> str:
+    kind = kind or ""
     if kind == "idle":
         return "#e6e9ed"
+    if kind in _BIDIR_FILLS:
+        return _BIDIR_FILLS[kind]
     strength = max(0.0, min(1.0, abs(current) / max(max_current, 1.0)))
-    if kind == "charge" and charge_fraction is not None:
+    if _is_discharge_follow(kind):
+        basis = floor_current_a if floor_current_a is not None else current
+        strength = max(
+            0.12,
+            min(1.0, abs(float(basis)) / max(max_current, 1.0)),
+        )
+    elif kind == "charge" and charge_fraction is not None:
         strength = max(0.15, min(1.0, float(charge_fraction)))
-    if (kind or "").startswith("follow_bidirectional"):
-        strength = 1.0
     if kind == "charge":
         low, high = (213, 231, 248), (8, 69, 130)
+    elif _is_discharge_follow(kind):
+        low, high = (254, 224, 220), (183, 28, 28)
     elif kind == "follow_house_conservative":
-        low, high = (220, 237, 220), (46, 125, 50)
+        low, high = (232, 245, 233), (76, 175, 80)
     elif kind == "follow_house_aggressive":
-        low, high = (214, 238, 237), (0, 105, 92)
-    elif kind == "follow_bidirectional_conservative":
-        low, high = (232, 241, 224), (85, 139, 47)
-    elif kind == "follow_bidirectional_aggressive":
-        low, high = (224, 241, 241), (0, 131, 143)
+        low, high = (200, 230, 201), (27, 94, 32)
     elif kind == "follow_solar":
-        low, high = (255, 248, 214), (249, 168, 37)
+        low, high = (255, 253, 231), (251, 192, 45)
     else:
         low, high = (253, 232, 220), (178, 48, 12)
     rgb = tuple(
@@ -963,11 +986,16 @@ def _heatmap(ctx: RunContext, states, view: str) -> str:
         f'<svg class="policy-map" viewBox="0 0 {width} {height}" '
         'role="img" aria-label="DP action by slot and state of charge">',
         '<defs>'
-        '<pattern id="policy-marginal" width="4" height="4" '
-        'patternUnits="userSpaceOnUse" patternTransform="rotate(45)">'
-        '<line x1="0" y1="0" x2="0" y2="4" stroke="#ffffff" '
-        'stroke-width="1" opacity="0.7"/>'
-        '</pattern>'
+        '<linearGradient id="policy-bidir-conservative" '
+        'x1="0" y1="0" x2="1" y2="1">'
+        '<stop offset="0%" stop-color="#fdd835"/>'
+        '<stop offset="100%" stop-color="#81c784"/>'
+        '</linearGradient>'
+        '<linearGradient id="policy-bidir-aggressive" '
+        'x1="0" y1="0" x2="1" y2="1">'
+        '<stop offset="0%" stop-color="#f9a825"/>'
+        '<stop offset="100%" stop-color="#2e7d32"/>'
+        '</linearGradient>'
         '</defs>',
     ]
 
@@ -1076,6 +1104,13 @@ def _heatmap(ctx: RunContext, states, view: str) -> str:
                             charge_fraction = max(
                                 0.0, min(1.0, added / max_gain)
                             )
+                floor_current = getattr(
+                    action, "floor_current_a", None
+                )
+                if floor_current is None and _is_discharge_follow(
+                    action.kind
+                ):
+                    floor_current = action.current_min_a
                 stop_soc = getattr(action, "stop_soc_percent", None)
                 if view == "advantage":
                     fill = _advantage_color(
@@ -1089,6 +1124,7 @@ def _heatmap(ctx: RunContext, states, view: str) -> str:
                         if action.kind in ("charge", "follow_solar")
                         else ctx.max_discharge_a,
                         charge_fraction=charge_fraction,
+                        floor_current_a=floor_current,
                     )
                 else:
                     fill = _mode_color(
@@ -1098,6 +1134,7 @@ def _heatmap(ctx: RunContext, states, view: str) -> str:
                         if action.kind in ("charge", "follow_solar")
                         else ctx.max_discharge_a,
                         charge_fraction=charge_fraction,
+                        floor_current_a=floor_current,
                     )
                 if slot.forced:
                     fill = {
@@ -1150,12 +1187,6 @@ def _heatmap(ctx: RunContext, states, view: str) -> str:
                 f'height="{cell_h}" fill="{fill}" class="policy-cell">'
                 f'<title>{title}</title></rect>'
             )
-            if near_tie:
-                svg.append(
-                    f'<rect x="{x}" y="{y}" width="{cell_w}" '
-                    f'height="{cell_h}" fill="url(#policy-marginal)" '
-                    'pointer-events="none"/>'
-                )
 
     # Faint horizontal guides at the labelled SoC values, so the axis remains
     # readable after scrolling away from the left-hand labels.

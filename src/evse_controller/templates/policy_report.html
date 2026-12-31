@@ -162,12 +162,6 @@
         margin-right: 5px;
         vertical-align: -2px;
     }
-    .legend-bar .swatch.hatch {
-        background: repeating-linear-gradient(
-            45deg, #0b5cad, #0b5cad 1px, #fff 1px, #fff 4px
-        );
-        border: 1px solid #c9d2dc;
-    }
     .legend-bar .line-key {
         display: inline-block;
         width: 18px;
@@ -210,6 +204,14 @@
     .action-charge { color: #0b5cad; font-weight: 700; }
     .action-discharge { color: #d84315; font-weight: 700; }
     .action-idle { color: #666; }
+    .action-follow_house_conservative,
+    .action-follow_house_aggressive { color: #2e7d32; font-weight: 700; }
+    .action-follow_house_floor_conservative,
+    .action-follow_house_floor_aggressive,
+    .action-follow_house_floor_balanced { color: #b71c1c; font-weight: 700; }
+    .action-follow_solar { color: #9a6700; font-weight: 700; }
+    .action-follow_bidirectional_conservative,
+    .action-follow_bidirectional_aggressive { color: #33691e; font-weight: 700; }
     .why {
         background: #fff;
         border: 1px solid #d9dde2;
@@ -533,29 +535,32 @@
             <span><span class="swatch" style="background:#e6e9ed"></span>idle</span>
             <span><span class="swatch" style="background:#fbe0d0"></span>discharge, low current</span>
             <span><span class="swatch" style="background:#d84315"></span>discharge, high current</span>
-            <span><span class="swatch" style="background:#2e7d32"></span>follow house conservative</span>
-            <span><span class="swatch" style="background:#00695c"></span>follow house aggressive</span>
-            <span><span class="swatch" style="background:#558b2f"></span>follow bidirectional conservative</span>
-            <span><span class="swatch" style="background:#00838f"></span>follow bidirectional aggressive</span>
-            <span><span class="swatch" style="background:#f9a825"></span>follow solar</span>
+            <span><span class="swatch" style="background:linear-gradient(135deg,#fee0dc,#b71c1c)"></span>discharge follow (paler = lower minimum current)</span>
+            <span><span class="swatch" style="background:#81c784"></span>follow house conservative</span>
+            <span><span class="swatch" style="background:#1b5e20"></span>follow house aggressive</span>
+            <span><span class="swatch" style="background:linear-gradient(135deg,#fdd835,#81c784)"></span>follow bidirectional conservative</span>
+            <span><span class="swatch" style="background:linear-gradient(135deg,#f9a825,#2e7d32)"></span>follow bidirectional aggressive</span>
+            <span><span class="swatch" style="background:#fbc02d"></span>follow solar</span>
             <span><span class="swatch" style="background:#7b1fa2"></span>free import</span>
             <span><span class="swatch" style="background:#00796b"></span>grid support</span>
-            <span><span class="swatch hatch"></span>near-tie (&lt;1p)</span>
             <span><span class="line-key"></span>planned SoC (end of slot)</span>
             <span><span class="line-key estimated"></span>estimated SoC (slot start)</span>
         </div>
         <p style="font-size:12px;color:#777;margin:0 0 12px;">
-            Near-tie cells are within 1p of the next-best mode. The exact
-            current there is not economically meaningful; a small forecast
-            change can flip it. Pure charging uses full current and may stop
-            at an integer SoC target; the blue shade shows the amount of
-            energy added, not the current. Discharge currents, forced arcs and
-            follow arcs are also shown. Where a bidirectional follow arc fits
-            from this starting SoC it replaces the separate house-follow and
-            solar-follow arcs; those return as fallbacks when it cannot fit.
-            When a tail continuation model was used, the horizon-end value is
-            the representative-tail V(SOC) curve shown below rather than a
-            scalar terminal energy price.
+            Cells within 1p of the next-best mode are marked near-tie in the
+            hover details and decision margin, but are not hatched so the fill
+            always shows only the chosen mode. Discharge-follow cells use a
+            red shade whose paleness reflects the minimum current called for
+            as a proportion of full current. Bidirectional follow combines
+            solar yellow with the appropriate house-follow green. Pure
+            charging uses full current and may stop at an integer SoC target;
+            the blue shade shows the amount of energy added, not the current.
+            Where a bidirectional follow arc fits from this starting SoC it
+            replaces the separate house-follow and solar-follow arcs; those
+            return as fallbacks when it cannot fit. When a tail continuation
+            model was used, the horizon-end value is the representative-tail
+            V(SOC) curve shown below rather than a scalar terminal energy
+            price.
         </p>
         <div class="panel chart-panel">
             <button type="button" class="chart-zoom-button" data-chart-zoom>Zoom</button>

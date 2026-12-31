@@ -235,6 +235,58 @@ def test_charge_shading_uses_energy_fraction_not_current():
     )
 
 
+def test_discharge_follow_uses_floor_current_red_shade():
+    low = _mode_color(
+        "follow_house_floor_aggressive",
+        5.0,
+        16.0,
+        floor_current_a=3.0,
+    )
+    high = _mode_color(
+        "follow_house_floor_aggressive",
+        5.0,
+        16.0,
+        floor_current_a=15.0,
+    )
+    idle = _mode_color("idle", 0.0, 16.0)
+
+    assert low != idle
+    assert low != "#e6e9ed"
+    # A higher minimum current is a deeper red; a lower one is paler.
+    assert sum(int(low[i : i + 2], 16) for i in (1, 3, 5)) > sum(
+        int(high[i : i + 2], 16) for i in (1, 3, 5)
+    )
+    # Re and green dominate blue in the red-shaded follow colour.
+    red, green, blue = (
+        int(low[i : i + 2], 16) for i in (1, 3, 5)
+    )
+    assert red > green > blue
+
+
+def test_follow_palette_distinguishes_solar_house_and_bidirectional():
+    solar = _mode_color("follow_solar", 8.0, 16.0)
+    house_cons = _mode_color(
+        "follow_house_conservative", 8.0, 16.0
+    )
+    house_aggr = _mode_color(
+        "follow_house_aggressive", 8.0, 16.0
+    )
+    bidir_cons = _mode_color(
+        "follow_bidirectional_conservative", 0.0, 16.0
+    )
+    bidir_aggr = _mode_color(
+        "follow_bidirectional_aggressive", 0.0, 16.0
+    )
+    assert solar != house_cons
+    assert house_cons != house_aggr
+    assert abs(
+        sum(int(house_cons[i : i + 2], 16) for i in (1, 3, 5))
+        - sum(int(house_aggr[i : i + 2], 16) for i in (1, 3, 5))
+    ) > 0
+    assert bidir_cons == "url(#policy-bidir-conservative)"
+    assert bidir_aggr == "url(#policy-bidir-aggressive)"
+
+
 def test_page_renders_charge_stop_targets_and_supports_them(tmp_path):
     run = _run(with_params=True)
     run["actions"][0].update(
@@ -276,7 +328,9 @@ def test_page_renders_policy_map_and_tables(client):
     assert "Option" in body
     assert "data-chart-zoom" in body
     assert "soc-grid-line" in body
-    assert "policy-marginal" in body
+    assert "policy-marginal" not in body
+    assert "discharge follow" in body
+    assert "follow bidirectional conservative" in body
     assert "max-width: none" in body
     assert "predates planner-parameter capture" not in body
 
