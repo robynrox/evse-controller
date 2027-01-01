@@ -164,6 +164,86 @@ def _fmt_gate(value) -> str:
     return f"{value:.0f} W"
 
 
+def _general_threshold_text(action) -> str:
+    """Describe a general arc's floor and activation threshold for a tooltip.
+
+    General arcs select a floor current and a load/surplus gate per state.
+    The compact current column shows the resulting current range but hides
+    those two control settings, so include them explicitly in the hover
+    title, with separate thresholds for a bidirectional arc.
+    """
+    kind = str(getattr(action, "kind", "") or "")
+
+    def number(name: str):
+        return _number(getattr(action, name, None))
+
+    def floor_text(value) -> str:
+        if value is None or value >= 1e8:
+            return ""
+        return f"floor {abs(float(value)):.0f} A"
+
+    def gate_text(value, side: str) -> str:
+        if value is None or value >= 1e8:
+            return ""
+        if side == "charge":
+            target = (
+                "any surplus"
+                if value <= 0
+                else f"surplus ≥{value:.0f} W"
+            )
+        else:
+            target = (
+                "any import"
+                if value <= 0
+                else f"house import ≥{value:.0f} W"
+            )
+        return f"activates at {target}"
+
+    if kind == "general_discharge":
+        gate = number("discharge_gate_w")
+        if gate is None:
+            gate = number("gate_w")
+        parts = [
+            floor_text(number("discharge_floor_current_a")),
+            gate_text(gate, "discharge"),
+        ]
+        return " · ".join(part for part in parts if part)
+
+    if kind == "general_charge":
+        gate = number("charge_gate_w")
+        if gate is None:
+            gate = number("gate_w")
+        parts = [
+            floor_text(number("charge_floor_current_a")),
+            gate_text(gate, "charge"),
+        ]
+        return " · ".join(part for part in parts if part)
+
+    if kind == "general_bidirectional":
+        segments = []
+        charge_parts = [
+            floor_text(number("charge_floor_current_a")),
+            gate_text(number("charge_gate_w"), "charge"),
+        ]
+        charge_text = " · ".join(
+            part for part in charge_parts if part
+        )
+        if charge_text:
+            segments.append(f"charge {charge_text}")
+        discharge_parts = [
+            floor_text(number("discharge_floor_current_a")),
+            gate_text(number("discharge_gate_w"), "discharge"),
+        ]
+        discharge_text = " · ".join(
+            part for part in discharge_parts if part
+        )
+        if discharge_text:
+            segments.append(f"discharge {discharge_text}")
+        return " · ".join(segments)
+
+    return ""
+
+
 def _fmt_money_from_pence(value) -> str:
     if value is None:
         return "—"
@@ -1191,11 +1271,15 @@ def _heatmap(ctx: RunContext, states, view: str) -> str:
                         else ""
                     )
                     stop_text = f" · +{added:.1f}%{minutes}"
+                threshold_text = _general_threshold_text(action)
+                threshold_suffix = (
+                    f" · {threshold_text}" if threshold_text else ""
+                )
                 title = (
                     f"{slot.start.strftime('%H:%M')} · {soc:.1f}% · "
                     f"{_mode_label(action.kind)} "
                     f"{_fmt_action_current(action.kind, action.current_a, action.current_min_a, action.current_max_a, stop_soc)}"
-                    f"{stop_text} · "
+                    f"{threshold_suffix}{stop_text} · "
                     f"immediate {action.immediate_cost_p:.1f}p · "
                     f"future {action.future_cost_p:.1f}p · "
                     f"total {action.total_cost_p:.1f}p · "

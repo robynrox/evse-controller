@@ -16,6 +16,7 @@ from evse_controller.web.policy_report_routes import (
     _fmt_action_current,
     _fmt_gate,
     _fmt_price,
+    _general_threshold_text,
     _hedge_note,
     _mode_color,
     _path_rows,
@@ -437,6 +438,67 @@ def test_fmt_gate_distinguishes_absent_and_zero_gates():
     assert _fmt_gate(None) == "—"
     assert _fmt_gate(0) == "any import"
     assert _fmt_gate(480) == "480 W"
+
+
+def test_general_hover_thresholds_show_floor_and_activation_gate():
+    from types import SimpleNamespace
+
+    assert _general_threshold_text(
+        SimpleNamespace(
+            kind="general_discharge",
+            discharge_floor_current_a=7.0,
+            discharge_gate_w=480.0,
+            gate_w=480.0,
+        )
+    ) == "floor 7 A · activates at house import ≥480 W"
+    assert _general_threshold_text(
+        SimpleNamespace(
+            kind="general_charge",
+            charge_floor_current_a=3.0,
+            charge_gate_w=720.0,
+            gate_w=720.0,
+        )
+    ) == "floor 3 A · activates at surplus ≥720 W"
+    assert _general_threshold_text(
+        SimpleNamespace(
+            kind="general_bidirectional",
+            charge_floor_current_a=3.0,
+            charge_gate_w=720.0,
+            discharge_floor_current_a=5.0,
+            discharge_gate_w=480.0,
+        )
+    ) == (
+        "charge floor 3 A · activates at surplus ≥720 W · "
+        "discharge floor 5 A · activates at house import ≥480 W"
+    )
+    assert _general_threshold_text(
+        SimpleNamespace(kind="idle")
+    ) == ""
+
+
+def test_policy_map_hover_includes_general_arc_activation_threshold(tmp_path):
+    run = _run(with_params=True)
+    run["planner"]["general_arcs"] = True
+    run["planner"]["fixed_discharge_max_only"] = True
+    run["planner"]["target_soc_percent"] = None
+    run["target_soc"] = None
+    for item in run["inputs"]:
+        item["load_samples"] = [[0.5, 1.0]]
+        item["load_kw"] = 0.5
+    store = PlannerHistory(tmp_path / "general-hover")
+    store.record_run(DAY, run)
+    app = Flask(__name__, template_folder=str(TEMPLATES))
+    register_policy_report_routes(app, history=store)
+    app.config.update(TESTING=True)
+
+    response = app.test_client().get(
+        f"/reports/policy?date={DAY.isoformat()}"
+    )
+
+    assert response.status_code == 200
+    body = response.get_data(as_text=True)
+    assert "general house follow" in body
+    assert "activates at house import ≥480 W" in body
 
 
 def test_hedge_note_reports_the_assumed_direction_probability():
