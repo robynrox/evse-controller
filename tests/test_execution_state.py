@@ -156,6 +156,16 @@ def test_soc_probe_times_out_if_the_soc_never_changes():
     assert soc_probe_complete(50, 50, 90, 90) is True
 
 
+def test_startup_probe_skips_when_raw_or_recent_soc_is_valid():
+    from evse_controller.execution_state import startup_soc_probe_needed
+
+    assert not startup_soc_probe_needed(35.0, None)
+    assert not startup_soc_probe_needed(0.0, 35.07)
+    assert not startup_soc_probe_needed(-1.0, 35.0)
+    assert startup_soc_probe_needed(0.0, None)
+    assert startup_soc_probe_needed(4.0, -1.0)
+
+
 def test_control_mode_change_is_allowed_without_an_idle_handoff():
     from evse_controller.execution_state import control_mode_change_blocked
 

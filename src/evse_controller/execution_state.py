@@ -119,6 +119,26 @@ def soc_probe_should_finish(
     return True
 
 
+def startup_soc_probe_needed(
+    raw_soc: Optional[float],
+    recent_soc: Optional[float],
+    *,
+    valid_floor_percent: float = VALID_SOC_FLOOR_PERCENT,
+) -> bool:
+    """Whether a restart should begin a max-charge SoC probe.
+
+    A valid raw reading needs no probe.  Neither does a quick restart that
+    restored a recent continuous SoC estimate: starting a 16 A charge merely
+    because the unfiltered register is temporarily zero races the first BMS
+    poll and can leave the car charging unnecessarily.
+    """
+    if raw_soc is not None and raw_soc >= valid_floor_percent:
+        return False
+    if recent_soc is not None and recent_soc >= valid_floor_percent:
+        return False
+    return True
+
+
 def invalid_soc_has_risen(
     previous_max: Optional[float],
     raw_soc: Optional[float],

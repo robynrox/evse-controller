@@ -14,6 +14,7 @@ from evse_controller.execution_state import (
     override_release_reason,
     reconnect_confirmed,
     soc_probe_should_finish,
+    startup_soc_probe_needed,
     unplug_settle_active,
     unplug_settle_deadline,
 )
@@ -431,6 +432,21 @@ def _reconnect_anchor_soc() -> Optional[float]:
     return _reported_soc()
 
 
+def _recent_tariff_soc() -> Optional[float]:
+    """A valid SoC estimate restored by the active tariff, if any."""
+    try:
+        tariff = tariffManager.get_tariff()
+    except Exception:
+        return None
+    if tariff is None:
+        return None
+    estimator = getattr(tariff, "_soc_estimator", None)
+    value = _valid_soc(getattr(estimator, "soc_percent", None))
+    if value is None or value < VALID_SOC_FLOOR_PERCENT:
+        return None
+    return value
+
+
 def _reconnect_soc_pending() -> bool:
     """Whether a reconnect is still waiting to establish a usable SoC."""
     return (
@@ -737,8 +753,13 @@ def _finish_soc_probe(reason: str) -> None:
     _ensure_tariff_active()
     _set_exec_state(ExecState.SMART)
     _apply_exec_state(ExecState.SMART)
-    # Do not leave the Wallbox at the probe's full current until the next
-    # 20-second control tick: apply the tariff's decision now.
+    # Do not leave the Wallbox at the probe's full current while the tariff
+    # computes its replacement plan.  Stop first, then apply the decision once
+    # the DP lookup/solve returns.
+    try:
+        evseController.setControlState(ControlState.DORMANT)
+    except Exception as exc:
+        warning(f"CONTROL: could not stop the SoC probe charge: {exc}")
     try:
         _apply_smart_tariff_control()
     except Exception as exc:
@@ -938,13 +959,19 @@ def _check_evse_transition() -> None:
         elif execState == ExecState.SMART:
             _startup_soc_check_pending = False
             raw_soc = evseController.getRawBatteryChargeLevel()
-            if raw_soc is None or raw_soc < VALID_SOC_FLOOR_PERCENT:
+            recent_soc = _recent_tariff_soc()
+            if startup_soc_probe_needed(raw_soc, recent_soc):
                 info(
                     "CONTROL SOC PROBE: starting after restart because the "
                     f"reported SoC is {raw_soc}%"
                 )
                 _begin_soc_probe()
                 return
+            if raw_soc is None or raw_soc < VALID_SOC_FLOOR_PERCENT:
+                info(
+                    "CONTROL STARTUP: using recent SoC estimate "
+                    f"{recent_soc:.1f}% and skipping the max-charge probe"
+                )
         else:
             _startup_soc_check_pending = False
 
@@ -1392,8 +1419,19 @@ def _flag_ocpp_slot_if_active(
 def _observe_tariff(dayMinute: int) -> None:
     """Let the configured tariff keep recording while an override drives.
 
-    An observer failure must never disturb the actuator override.
+    An observer failure must never disturb the actuator override.  The SoC
+    probe is different: its completion runs in this same control loop's
+    one-second watcher, so a long DP observer pass would hold the probe at
+    full current.  Defer the observer until the probe has finished.
     """
+    if (
+        active_override is not None
+        and active_override.mode == ExecState.SOC_PROBE
+    ):
+        debug(
+            "CONTROL: deferring tariff observer while SoC probe is active"
+        )
+        return
     try:
         tariffManager.observe(dayMinute)
     except Exception as exc:
