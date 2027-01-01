@@ -20,6 +20,16 @@ def test_fixed_actions_show_the_integer_current():
         action_label({"kind": "discharge", "current_a": -7.0})
         == "Discharge 7A"
     )
+    assert (
+        action_label(
+            {
+                "kind": "discharge",
+                "current_a": 10.0,
+                "stop_soc_percent": 40.0,
+            }
+        )
+        == "Discharge 10A to 40%"
+    )
     assert action_label({"kind": "idle", "current_a": 0.0}) == "Idle"
 
 

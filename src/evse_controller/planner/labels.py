@@ -123,7 +123,11 @@ def action_label(
         return label
     if kind == "discharge":
         amps = _amps(action.get("commanded_current_a") or current)
-        return f"Discharge {amps}" if amps else "Discharge"
+        stop = _number(action.get("stop_soc_percent"))
+        label = f"Discharge {amps}" if amps else "Discharge"
+        if stop is not None:
+            return f"{label} to {stop:.0f}%"
+        return label
 
     if kind == "general_charge":
         gate = _number(action.get("charge_gate_w"))

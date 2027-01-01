@@ -1235,6 +1235,39 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             return False
         return battery_value >= target - 1e-9
 
+    @staticmethod
+    def _dp_discharge_stop_target(
+        action: Mapping[str, Any]
+    ) -> Optional[float]:
+        """Integer SoC stop target for a partial-slot discharge arc."""
+        if str(action.get("kind") or "") != "discharge":
+            return None
+        try:
+            target = float(action.get("stop_soc_percent"))
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(target) or not 0.0 <= target <= 100.0:
+            return None
+        return target
+
+    def _dp_discharge_target_reached(
+        self,
+        state,
+        action: Mapping[str, Any],
+    ) -> bool:
+        """Whether the validated BMS SoC has reached a discharge stop target."""
+        target = self._dp_discharge_stop_target(action)
+        if target is None:
+            return False
+        battery = getattr(state, "battery_level", -1)
+        try:
+            battery_value = float(battery)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(battery_value) or battery_value < 0.0:
+            return False
+        return battery_value <= target + 1e-9
+
     def _dp_action_range(
         self, action: Mapping[str, Any]
     ) -> tuple[int, int]:
@@ -1265,11 +1298,17 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             )
         if kind == "discharge":
             amps = self._dp_action_amps(action)
+            stop_soc = self._dp_discharge_stop_target(action)
+            reason = (
+                f"DP: Discharge {amps}A to {stop_soc:.0f}%"
+                if stop_soc is not None
+                else f"DP: Discharge {amps}A"
+            )
             return (
                 ControlState.DISCHARGE,
                 amps,
                 amps,
-                f"DP: Discharge {amps}A",
+                reason,
             )
         if kind == "general_charge":
             minimum = int(math.ceil(self.MIN_DISCHARGE_CURRENT - 1e-9))
@@ -2012,9 +2051,16 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             if self._last_live_override is not None:
                 return f"Live: {self._last_live_override.reason}"
             if self._dp_slot_stop_reached:
-                target = self._dp_charge_stop_target(
-                    self._dp_slot_action or {}
+                slot_action = self._dp_slot_action or {}
+                discharge_target = self._dp_discharge_stop_target(
+                    slot_action
                 )
+                if discharge_target is not None:
+                    return (
+                        "DP: Discharge stopped at "
+                        f"{discharge_target:.0f}%"
+                    )
+                target = self._dp_charge_stop_target(slot_action)
                 if target is not None:
                     return f"DP: Charge stopped at {target:.0f}%"
                 return "DP: Charge stopped at SoC target"
@@ -11637,16 +11683,38 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             return result
         action = self._last_dp_action
         if self._dp_slot_stop_reached:
-            target = self._dp_charge_stop_target(
-                self._dp_slot_action or {}
+            slot_action = self._dp_slot_action or {}
+            discharge_target = self._dp_discharge_stop_target(
+                slot_action
             )
+            if discharge_target is not None:
+                reason = (
+                    "DP: Discharge stopped at "
+                    f"{discharge_target:.0f}%"
+                )
+            else:
+                target = self._dp_charge_stop_target(slot_action)
+                reason = (
+                    f"DP: Charge stopped at {target:.0f}%"
+                    if target is not None
+                    else "DP: Charge stopped at SoC target"
+                )
             self._last_dp_action = None
-            reason = (
-                f"DP: Charge stopped at {target:.0f}%"
-                if target is not None
-                else "DP: Charge stopped at SoC target"
-            )
             return ControlState.DORMANT, None, None, reason
+        if action and self._dp_discharge_target_reached(state, action):
+            target = self._dp_discharge_stop_target(action)
+            self._dp_slot_stop_reached = True
+            self._last_dp_action = None
+            debug(
+                "IOCTGO_AGILEOUT: DP discharge reached stop target "
+                f"{target:.0f}% (BMS {getattr(state, 'battery_level', -1)})"
+            )
+            return (
+                ControlState.DORMANT,
+                None,
+                None,
+                f"DP: Discharge stopped at {target:.0f}%",
+            )
         if action and self._dp_charge_target_reached(state, action):
             target = self._dp_charge_stop_target(action)
             self._dp_slot_stop_reached = True

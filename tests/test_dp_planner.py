@@ -443,6 +443,37 @@ def test_general_arc_discharge_skips_low_load_outcomes():
     assert action.current_max_a == pytest.approx(-4.0)
 
 
+def test_discharge_stop_target_stops_part_way_through_a_slot():
+    p = planner(
+        target_soc_percent=None,
+        general_arcs=True,
+        fixed_discharge_max_only=True,
+        discharge_floor_percent=40.0,
+    )
+    sample_slot = replace(
+        slot(
+            0,
+            import_p=30.0,
+            export_p=30.0,
+            load_kw=0.0,
+            max_discharge=10.0,
+        ),
+        load_samples=((0.0, 1.0),),
+    )
+    result = p.plan([sample_slot], 42.0)
+    action = result.actions[0]
+
+    assert action.kind == "discharge"
+    assert action.stop_soc_percent == pytest.approx(40.0)
+    assert action.soc_after == pytest.approx(40.0)
+    assert action.current_a == pytest.approx(10.0)
+    assert 0.0 < action.charge_fraction < 1.0
+    policy = p.policy([sample_slot], 42.0)
+    option = policy.cells[0][84].action
+    assert option.kind == "discharge"
+    assert option.stop_soc_percent == pytest.approx(40.0)
+
+
 def test_general_arc_floor_can_force_an_intermediate_current():
     """A floor above the load-required current can beat both min and max."""
     from datetime import datetime

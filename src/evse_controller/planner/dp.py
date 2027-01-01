@@ -439,6 +439,8 @@ class DpPlanner:
         self.charge_to_integer_targets = bool(charge_to_integer_targets)
         self._charge_to_slot_cache: dict = {}
         self._charge_to_state_cache: dict = {}
+        self._discharge_to_slot_cache: dict = {}
+        self._discharge_to_state_cache: dict = {}
         self._action_template_cache: dict = {}
         self._plan_template_cache: dict = {}
         self._current_curve_cache: dict = {}
@@ -1301,6 +1303,9 @@ class DpPlanner:
         )
         templates = self._with_charge_to(
             raw_templates, slot, state_index, base_templates
+        )
+        templates = self._with_discharge_to(
+            slot, state_index, templates
         )
         if self.general_arcs:
             general_template = self._best_general_arc(
@@ -2430,7 +2435,8 @@ class DpPlanner:
         base = self._templates_for_state_cached(
             templates, state, lower, upper, cache
         )
-        return self._with_charge_to(templates, slot, state, base)
+        base = self._with_charge_to(templates, slot, state, base)
+        return self._with_discharge_to(slot, state, base)
 
     def max_charge_gain_percent(self, slot: PlannerSlot) -> float:
         """Full-slot SoC gain at the maximum commandable charge current."""
@@ -2599,6 +2605,162 @@ class DpPlanner:
         if not any(template.kind == "charge" for template in base):
             return base
         extras = self._charge_to_extras(slot, state)
+        return base + extras if extras else base
+
+    def _discharge_to_slot_context(self, slot: PlannerSlot):
+        """Cached per-slot constants for stop-at-SoC discharge arcs."""
+        key = id(slot)
+        entry = self._discharge_to_slot_cache.get(key)
+        if entry is not None and entry[0] is slot:
+            return entry[1]
+        context = None
+        if slot.forced is None:
+            currents = self._currents(slot.max_discharge_current_a)
+            if currents:
+                max_template = self._template_for_current(
+                    slot, float(currents[-1]), charge=False
+                )
+                if (
+                    max_template.delta_steps < 0
+                    and max_template.stored_kwh > 0
+                ):
+                    samples = slot.load_samples or (
+                        (slot.load_kw, 1.0),
+                    )
+                    idle_cost = sum(
+                        weight * self._grid_energy_cost_at(
+                            slot, load_kw, 0.0
+                        )
+                        for load_kw, weight in samples
+                    )
+                    incremental_cost = sum(
+                        weight * (
+                            self._grid_energy_cost_at(
+                                slot,
+                                load_kw,
+                                max_template.ac_power_kw,
+                            )
+                            - self._grid_energy_cost_at(
+                                slot, load_kw, 0.0
+                            )
+                        )
+                        for load_kw, weight in samples
+                    )
+                    context = (
+                        max_template,
+                        idle_cost,
+                        incremental_cost,
+                    )
+        self._discharge_to_slot_cache[key] = (slot, context)
+        return context
+
+    def _discharge_to_extras(
+        self, slot: PlannerSlot, state: int
+    ) -> list[_ActionTemplate]:
+        """Stop-at-integer-SoC partial discharge arcs for one slot/state.
+
+        Mirrors the charge stop targets: a full-current discharge can stop
+        part-way through the slot at an integer SoC state above the discharge
+        floor.  That gives the DP a partial final step instead of forcing it
+        to choose between a full high-current slot and a lower full-slot
+        current.
+        """
+        if not self.general_arcs:
+            return []
+        slot_key = id(slot)
+        entry = self._discharge_to_state_cache.get(slot_key)
+        if entry is None or entry[0] is not slot:
+            states: dict = {}
+            self._discharge_to_state_cache[slot_key] = (slot, states)
+        else:
+            states = entry[1]
+        if state in states:
+            return states[state]
+        context = self._discharge_to_slot_context(slot)
+        extras: list[_ActionTemplate] = []
+        if context is not None:
+            max_template, idle_cost, incremental_cost = context
+            state_soc = state * self.soc_step_percent
+            floor_soc = self.discharge_floor_percent
+            if state_soc > floor_soc + 1e-9:
+                if self._state_energy_kwh is not None:
+                    reachable_state = self._state_after_stored_energy(
+                        state, max_template.stored_kwh, -1
+                    )
+                    max_reachable = (
+                        reachable_state * self.soc_step_percent
+                    )
+                else:
+                    max_reachable = (
+                        state_soc - abs(max_template.delta_soc)
+                    )
+                first = int(math.ceil(state_soc - 1e-9)) - 1
+                last = max(
+                    int(math.ceil(floor_soc - 1e-9)),
+                    int(math.floor(max_reachable + 1e-9)),
+                )
+                for target in range(first, last - 1, -1):
+                    target_soc = float(target)
+                    if target_soc >= state_soc - 1e-9:
+                        continue
+                    if target_soc < floor_soc - 1e-9:
+                        continue
+                    if target_soc < max_reachable - 1e-9:
+                        continue
+                    target_state = self._clamp_state(
+                        int(round(target_soc / self.soc_step_percent))
+                    )
+                    if target_state >= state:
+                        continue
+                    if self._state_energy_kwh is not None:
+                        removed_kwh = (
+                            self._energy_for_state(state)
+                            - self._energy_for_state(target_state)
+                        )
+                    else:
+                        removed_kwh = (
+                            (state_soc - target_soc)
+                            / 100.0
+                            * self.capacity_kwh
+                        )
+                    if removed_kwh <= 1e-9:
+                        continue
+                    fraction = (
+                        removed_kwh / max_template.stored_kwh
+                    )
+                    if fraction <= 1e-9 or fraction >= 1.0 - 1e-9:
+                        continue
+                    cost_p = (
+                        idle_cost
+                        + fraction * incremental_cost
+                        + self.degradation_p_per_kwh * removed_kwh
+                    )
+                    extras.append(
+                        _ActionTemplate(
+                            kind="discharge",
+                            current_a=max_template.current_a,
+                            ac_power_kw=max_template.ac_power_kw,
+                            stored_kwh=removed_kwh,
+                            delta_soc=target_soc - state_soc,
+                            delta_steps=target_state - state,
+                            cost_p=cost_p,
+                            session=slot.session,
+                            stop_soc_percent=target_soc,
+                            charge_fraction=fraction,
+                        )
+                    )
+        states[state] = extras
+        return extras
+
+    def _with_discharge_to(
+        self,
+        slot: PlannerSlot,
+        state: int,
+        base: list[_ActionTemplate],
+    ) -> list[_ActionTemplate]:
+        if not self.general_arcs or slot.forced is not None:
+            return base
+        extras = self._discharge_to_extras(slot, state)
         return base + extras if extras else base
 
     def _templates_for_state(

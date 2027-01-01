@@ -1383,6 +1383,26 @@ class TestDischargeActivation:
 
         assert at_minus_five > at_zero
 
+    def test_dp_discharge_stop_target_checks_bms_soc(self, agile_tariff):
+        action = {
+            "kind": "discharge",
+            "stop_soc_percent": 40.0,
+        }
+
+        class State:
+            battery_level = 40
+
+        class Above:
+            battery_level = 41
+
+        assert agile_tariff._dp_discharge_stop_target(action) == 40.0
+        assert agile_tariff._dp_discharge_target_reached(
+            State(), action
+        )
+        assert not agile_tariff._dp_discharge_target_reached(
+            Above(), action
+        )
+
     def test_dp_follow_gate_prefers_the_action_threshold(self, agile_tariff):
         assert agile_tariff._dp_follow_gate(
             {
