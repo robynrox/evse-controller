@@ -375,6 +375,12 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
     #: matching the policy report's display resolutions.
     SHADOW_SOC_STEP_PERCENT = 0.5
 
+    @staticmethod
+    def _general_arcs_enabled() -> bool:
+        return bool(
+            getattr(config, "PLANNER_GENERAL_ARCS_ENABLED", False)
+        )
+
     def _soc_step_percent(self) -> float:
         """Active DP SoC grid resolution in percentage points."""
         try:
@@ -1265,6 +1271,31 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 amps,
                 f"DP: Discharge {amps}A",
             )
+        if kind == "general_charge":
+            minimum = int(math.ceil(self.MIN_DISCHARGE_CURRENT - 1e-9))
+            high = int(round(self.MAX_CHARGE_CURRENT))
+            return (
+                ControlState.LOAD_FOLLOW_CHARGE,
+                minimum,
+                high,
+                f"DP: Harvest surplus {minimum}-{high}A",
+            )
+        if kind == "general_discharge":
+            minimum = int(math.ceil(self.MIN_DISCHARGE_CURRENT - 1e-9))
+            high = int(round(self.MAX_DISCHARGE_CURRENT))
+            return (
+                ControlState.LOAD_FOLLOW_DISCHARGE,
+                minimum,
+                high,
+                f"DP: Cover house {minimum}-{high}A",
+            )
+        if kind == "general_bidirectional":
+            return (
+                ControlState.LOAD_FOLLOW_BIDIRECTIONAL,
+                None,
+                None,
+                "DP: General bidirectional follow",
+            )
         if kind == "follow_solar":
             low, high = self._dp_action_range(action)
             return (
@@ -1430,6 +1461,12 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                         "follow": option.follow,
                         "floor_current_a": option.floor_current_a,
                         "gate_w": option.gate_w,
+                        "charge_gate_w": getattr(
+                            option, "charge_gate_w", None
+                        ),
+                        "discharge_gate_w": getattr(
+                            option, "discharge_gate_w", None
+                        ),
                         "stop_soc_percent": getattr(
                             option, "stop_soc_percent", None
                         ),
@@ -1785,6 +1822,45 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 return False
             amps = self._dp_action_amps(action)
             evseController.setDischargeCurrentRange(amps, amps)
+        elif kind in (
+            "general_charge",
+            "general_discharge",
+            "general_bidirectional",
+        ):
+            wants_charge = kind in (
+                "general_charge",
+                "general_bidirectional",
+            )
+            wants_discharge = kind in (
+                "general_discharge",
+                "general_bidirectional",
+            )
+            if wants_charge and charge_blocked:
+                return False
+            if wants_discharge and discharge_blocked:
+                return False
+            if wants_charge:
+                charge_gate = action.get("charge_gate_w")
+                if charge_gate is None:
+                    return False
+                evseController.setChargeCurrentBias(0.0)
+                evseController.setChargeCurrentRange(
+                    minimum, self.MAX_CHARGE_CURRENT
+                )
+                evseController.setChargeActivationPower(
+                    float(charge_gate)
+                )
+            if wants_discharge:
+                discharge_gate = action.get("discharge_gate_w")
+                if discharge_gate is None:
+                    return False
+                evseController.setDischargeCurrentBias(0.0)
+                evseController.setDischargeCurrentRange(
+                    minimum, self.MAX_DISCHARGE_CURRENT
+                )
+                evseController.setDischargeActivationPower(
+                    float(discharge_gate)
+                )
         elif kind == "follow_solar":
             if charge_blocked:
                 return False
@@ -3417,6 +3493,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 ),
                 "voltage_v": float(config.WALLBOX_NOMINAL_VOLTAGE),
                 "hybrid_discharge": self._hybrid_discharge_mode,
+                "general_arcs": self._general_arcs_enabled(),
                 "soft_soc_enabled": bool(config.SOFT_SOC_ENABLED),
                 "soft_soc_floor_percent": float(
                     config.SOFT_SOC_FLOOR_PERCENT
@@ -3513,6 +3590,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         charge_cap_percent: Optional[float] = None,
         fixed_discharge_max_only: Optional[bool] = None,
         house_follow_thresholds: Optional[bool] = None,
+        general_arcs: Optional[bool] = None,
         soc_step_percent: Optional[float] = None,
         terminal_energy_value_p_per_kwh: Optional[float] = None,
         apply_tail_curve: bool = True,
@@ -3623,6 +3701,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 True
                 if house_follow_thresholds is None
                 else bool(house_follow_thresholds)
+            ),
+            general_arcs=(
+                self._general_arcs_enabled()
+                if general_arcs is None
+                else bool(general_arcs)
             ),
             soft_soc_floor_percent=soft_floor,
             soft_soc_ceiling_percent=soft_ceiling,
@@ -4331,7 +4414,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 self._refresh_tail_value_model(planner_input)
             planner_input = self._with_follow_gates(planner_input)
             planner_input = self._with_direction_hedge(planner_input)
-            if self._hybrid_discharge_mode == "aggressive":
+            if (
+                self._hybrid_discharge_mode == "aggressive"
+                and not self._general_arcs_enabled()
+            ):
                 baseline_result = self._make_shadow_planner(
                     fixed_discharge_max_only=False
                 ).plan(
@@ -4550,6 +4636,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 self._hybrid_discharge_mode == "aggressive"
             ),
             "house_follow_thresholds": True,
+            "general_arcs": self._general_arcs_enabled(),
             "charge_to_integer_targets": True,
             "soft_soc_enabled": bool(config.SOFT_SOC_ENABLED),
             # Record the configured band even when the penalty is disabled,
@@ -4647,6 +4734,16 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                         None
                         if action.gate_w is None
                         else round(float(action.gate_w), 3)
+                    ),
+                    "charge_gate_w": (
+                        None
+                        if action.charge_gate_w is None
+                        else round(float(action.charge_gate_w), 3)
+                    ),
+                    "discharge_gate_w": (
+                        None
+                        if action.discharge_gate_w is None
+                        else round(float(action.discharge_gate_w), 3)
                     ),
                 }
                 for action in result.actions

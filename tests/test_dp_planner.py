@@ -345,6 +345,100 @@ def test_threshold_gated_house_follow_skips_low_load_outcomes():
     assert result.actions[0].gate_w == pytest.approx(chosen.gate_w)
 
 
+def test_general_arc_skips_low_surplus_and_picks_profitable_threshold():
+    p = planner(
+        target_soc_percent=None,
+        general_arcs=True,
+        terminal_energy_value_p_per_kwh=20.0,
+    )
+    sample_slot = replace(
+        slot(
+            0,
+            import_p=30.0,
+            export_p=0.0,
+            load_kw=-0.5,
+            max_charge=10.0,
+        ),
+        load_samples=((-0.2, 0.9), (-1.5, 0.1)),
+        follow_conservative_gate_w=0.0,
+        follow_aggressive_gate_w=0.0,
+    )
+    policy = p.policy([sample_slot], 50.0)
+    action = policy.cells[0][100].action
+
+    assert action.kind == "general_charge"
+    assert action.current_min_a == pytest.approx(6.0)
+    assert action.current_max_a == pytest.approx(6.0)
+    assert action.charge_gate_w == pytest.approx(1440.0)
+    assert action.discharge_gate_w is None
+    result = p.plan([sample_slot], 50.0)
+    assert result.actions[0].kind == action.kind
+    assert result.actions[0].charge_gate_w == pytest.approx(1440.0)
+    assert p.options(policy, 0, 100)[0].charge_gate_w == pytest.approx(
+        1440.0
+    )
+
+
+def test_general_arc_combines_charge_and_discharge_thresholds():
+    p = planner(
+        target_soc_percent=None,
+        general_arcs=True,
+        terminal_energy_value_p_per_kwh=20.0,
+        fixed_discharge_max_only=True,
+    )
+    sample_slot = replace(
+        slot(
+            0,
+            import_p=30.0,
+            export_p=0.0,
+            load_kw=0.2,
+            max_charge=10.0,
+            max_discharge=10.0,
+        ),
+        load_samples=((-1.5, 0.3), (1.2, 0.4), (0.2, 0.3)),
+        follow_conservative_gate_w=0.0,
+        follow_aggressive_gate_w=0.0,
+    )
+    policy = p.policy([sample_slot], 50.0)
+    action = policy.cells[0][100].action
+
+    assert action.kind == "general_bidirectional"
+    assert action.charge_gate_w == pytest.approx(1440.0)
+    assert action.discharge_gate_w == pytest.approx(1200.0)
+    assert action.current_min_a < 0 < action.current_max_a
+    assert action.charge_gate_w is not None
+    assert action.discharge_gate_w is not None
+
+
+def test_general_arc_discharge_skips_low_load_outcomes():
+    p = planner(
+        target_soc_percent=None,
+        general_arcs=True,
+        terminal_energy_value_p_per_kwh=20.0,
+        fixed_discharge_max_only=True,
+    )
+    sample_slot = replace(
+        slot(
+            0,
+            import_p=30.0,
+            export_p=0.0,
+            load_kw=0.3,
+            max_discharge=4.0,
+        ),
+        load_samples=((0.3, 0.9), (1.2, 0.1)),
+        follow_conservative_gate_w=0.0,
+        follow_aggressive_gate_w=0.0,
+    )
+    result = p.plan([sample_slot], 60.0)
+    action = result.actions[0]
+
+    assert action.kind == "general_discharge"
+    assert action.discharge_gate_w == pytest.approx(960.0)
+    assert action.charge_gate_w is None
+    assert action.current_min_a == pytest.approx(-4.0)
+    assert action.current_max_a == pytest.approx(-4.0)
+
+
 def test_planner_voltage_scales_the_follow_current():
     sample_slot = replace(
         slot(0, import_p=20.0, export_p=5.0, load_kw=0.95),

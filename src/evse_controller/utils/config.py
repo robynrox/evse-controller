@@ -119,6 +119,7 @@ class Config:
                             'readiness': {
                                 'guard_slots': 1,
                             },
+                            'general_arcs_enabled': False,
                         },
                     }
             else:
@@ -1562,6 +1563,20 @@ class Config:
             return 0.1
         return 0.1
 
+    #: Experimental unified conditional-arc DP solver.  When enabled, the
+    #: planner evaluates one threshold-derived charge/discharge arc per state
+    #: instead of the legacy follow-arc families.
+    PLANNER_GENERAL_ARCS_ENABLED = property(
+        lambda self: bool(
+            self._get_config_value(
+                "planner", "general_arcs_enabled", False
+            )
+        ),
+        lambda self, value: self._set_config_value(
+            "planner", "general_arcs_enabled", bool(value)
+        ),
+    )
+
     PLANNER_SOC_STEP_PERCENT = property(
         lambda self: self._soc_step_percent_value(
             self._get_config_value(
@@ -2393,6 +2408,7 @@ class Config:
                     'guard_slots': self.READINESS_GUARD_SLOTS,
                 },
                 'soc_step_percent': self.PLANNER_SOC_STEP_PERCENT,
+                'general_arcs_enabled': self.PLANNER_GENERAL_ARCS_ENABLED,
             },
             'logging': {
                 'file_level': self.FILE_LOGGING,

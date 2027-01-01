@@ -80,6 +80,16 @@ def _fmt_action_current(
     kind, value, minimum=None, maximum=None, stop_soc=None
 ) -> str:
     if kind in (
+        "general_charge",
+        "general_discharge",
+        "general_bidirectional",
+    ):
+        if minimum is not None and maximum is not None and minimum != maximum:
+            if minimum < 0 < maximum:
+                return f"{minimum:+.0f}…{maximum:+.0f} A"
+            return f"{minimum:.0f}–{maximum:.0f} A"
+        return "—"
+    if kind in (
         "follow_house_conservative",
         "follow_house_aggressive",
         "follow_house_floor_conservative",
@@ -101,6 +111,9 @@ def _fmt_action_current(
 
 def _mode_label(kind: Optional[str]) -> str:
     return {
+        "general_charge": "general harvest follow",
+        "general_discharge": "general house follow",
+        "general_bidirectional": "general bidirectional follow",
         "follow_house_conservative": "follow house (conservative)",
         "follow_house_aggressive": "follow house (aggressive)",
         "follow_house_floor_conservative": (
@@ -452,6 +465,7 @@ def _build_context(run: dict) -> RunContext:
             house_follow_thresholds=bool(
                 params.get("house_follow_thresholds", False)
             ),
+            general_arcs=bool(params.get("general_arcs", False)),
             charge_to_integer_targets=bool(
                 params.get("charge_to_integer_targets", True)
             ),

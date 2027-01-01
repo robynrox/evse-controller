@@ -60,6 +60,28 @@ def test_house_follow_includes_its_activation_gate():
     assert aggressive == "Cover house aggr >=4A from 830W (~3.5A)"
 
 
+def test_general_arc_labels_show_the_derived_gates():
+    assert action_label(
+        {
+            "kind": "general_charge",
+            "charge_gate_w": 1440.0,
+        }
+    ) == "Harvest surplus from 1440W (~6A)"
+    assert action_label(
+        {
+            "kind": "general_discharge",
+            "discharge_gate_w": 960.0,
+        }
+    ) == "Cover house from 960W (~4A)"
+    assert action_label(
+        {
+            "kind": "general_bidirectional",
+            "charge_gate_w": 1440.0,
+            "discharge_gate_w": 960.0,
+        }
+    ) == "Bidir solar from 1440W (~6A) house from 960W (~4A)"
+
+
 def test_action_gate_overrides_the_slot_gate():
     label = action_label(
         {

@@ -125,6 +125,37 @@ def action_label(
         amps = _amps(action.get("commanded_current_a") or current)
         return f"Discharge {amps}" if amps else "Discharge"
 
+    if kind == "general_charge":
+        gate = _number(action.get("charge_gate_w"))
+        if gate is None:
+            gate = _number(action.get("gate_w"))
+        text = _gate_value_text(gate, slot_input)
+        return f"Harvest surplus{text}" if text else "Harvest surplus"
+
+    if kind == "general_discharge":
+        gate = _number(action.get("discharge_gate_w"))
+        if gate is None:
+            gate = _number(action.get("gate_w"))
+        text = _gate_value_text(gate, slot_input)
+        return f"Cover house{text}" if text else "Cover house"
+
+    if kind == "general_bidirectional":
+        charge_gate = _number(action.get("charge_gate_w"))
+        discharge_gate = _number(action.get("discharge_gate_w"))
+        charge_text = _gate_value_text(charge_gate, slot_input)
+        discharge_text = _gate_value_text(
+            discharge_gate, slot_input
+        )
+        return (
+            "Bidir"
+            + (f" solar{charge_text}" if charge_text else "")
+            + (
+                f" house{discharge_text}"
+                if discharge_text
+                else ""
+            )
+        )
+
     if kind == "follow_solar":
         amps = _follow_min_current(action)
         return (

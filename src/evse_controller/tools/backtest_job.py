@@ -154,6 +154,7 @@ def _build_planner(params: dict) -> DpPlanner:
         house_follow_thresholds=bool(
             params.get("house_follow_thresholds", False)
         ),
+        general_arcs=bool(params.get("general_arcs", False)),
         charge_to_integer_targets=bool(
             params.get("charge_to_integer_targets", True)
         ),

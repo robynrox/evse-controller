@@ -141,6 +141,9 @@ class PlannerAction:
     #: Activation gate carried by the chosen follow arc, when it differs
     #: from the slot default (for example a higher-current threshold arc).
     gate_w: Optional[float] = None
+    #: Separate general-arc thresholds, for the charge and discharge sides.
+    charge_gate_w: Optional[float] = None
+    discharge_gate_w: Optional[float] = None
 
     @property
     def commanded_current_a(self) -> Optional[int]:
@@ -193,6 +196,8 @@ class PolicyOption:
     comfort_cost_p: float = 0.0
     stop_soc_percent: Optional[float] = None
     charge_fraction: float = 1.0
+    charge_gate_w: Optional[float] = None
+    discharge_gate_w: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -261,6 +266,24 @@ class _ActionTemplate:
     #: Optional probability mixture for a weighted-load follow arc:
     #: ``(weight, signed_energy_delta_kwh)`` per distinct sample outcome.
     outcomes: tuple[tuple[float, float], ...] = ()
+    #: Separate side thresholds for the combined general arc.
+    charge_gate_w: Optional[float] = None
+    discharge_gate_w: Optional[float] = None
+    #: When true, the slot's immediate comfort penalty is averaged over the
+    #: weighted outcomes rather than applied only to the rounded mean state.
+    comfort_from_outcomes: bool = False
+
+
+@dataclass(frozen=True)
+class _GeneralBin:
+    """One load/surplus current bin for the general conditional arc."""
+
+    key: int
+    weight: float
+    grid_delta_p: float
+    delta_kwh: float
+    signed_current_a: float
+    signed_ac_kw: float
 
 
 class DpPlanner:
@@ -294,6 +317,7 @@ class DpPlanner:
         hybrid_unconditional: bool = False,
         fixed_discharge_max_only: bool = False,
         house_follow_thresholds: bool = False,
+        general_arcs: bool = False,
         charge_to_integer_targets: bool = True,
         soft_soc_floor_percent: Optional[float] = None,
         soft_soc_ceiling_percent: Optional[float] = None,
@@ -399,6 +423,10 @@ class DpPlanner:
         # start covering the house only when the load requires a higher,
         # more efficient current.
         self.house_follow_thresholds = bool(house_follow_thresholds)
+        # Use the unified single conditional arc with optimised charge and
+        # discharge thresholds instead of the legacy follow-arc families.
+        self.general_arcs = bool(general_arcs)
+        self._general_slot_cache: dict = {}
         # Pure grid charging uses full current and can stop at an integer SoC.
         # Intermediate fixed charge currents are replaced by those stop
         # targets; solar and bidirectional follow arcs remain separate.
@@ -656,6 +684,27 @@ class DpPlanner:
         initial_soc_percent: float,
     ) -> PlanResult:
         """Return the minimum-cost action for every slot in *slots*."""
+        if self.general_arcs:
+            policy = self.policy(slots, initial_soc_percent)
+            relaxed = bool(policy.relaxed)
+            if relaxed and self.target_soc_percent is not None:
+                message = (
+                    f"Target {self.target_soc_percent:.1f}% unreachable; "
+                    "charged at maximum to maximise the chance of reaching it"
+                )
+            elif relaxed:
+                message = "Target unreachable; kept the highest reachable SoC"
+            else:
+                message = "Optimal plan"
+            return PlanResult(
+                actions=policy.actions,
+                final_soc=policy.final_soc,
+                total_cost_p=policy.total_cost_p,
+                success=not relaxed,
+                relaxed=relaxed,
+                message=message,
+                comfort_cost_p=policy.comfort_cost_p,
+            )
         if not slots:
             return PlanResult(
                 actions=(),
@@ -922,10 +971,22 @@ class DpPlanner:
                 best_next = None
                 state_reachable = False
                 mode_best: dict[str, float] = {}
-                for template in self._state_candidates_cached(
+                candidates = self._state_candidates_cached(
                     templates, horizon[index], state, lower, upper,
                     state_cache,
-                ):
+                )
+                if self.general_arcs:
+                    general_template = self._best_general_arc(
+                        horizon[index],
+                        state,
+                        policy_next,
+                        energy_next,
+                    )
+                    if general_template is not None:
+                        candidates = list(candidates) + [
+                            general_template
+                        ]
+                for template in candidates:
                     next_state = self._feasible_next_state(
                         state, template
                     )
@@ -944,8 +1005,11 @@ class DpPlanner:
                     )
                     policy_cost = (
                         template.cost_p
-                        + self._soft_soc_penalty(
-                            next_state, horizon[index]
+                        + self._template_comfort(
+                            template,
+                            state,
+                            next_state,
+                            horizon[index],
                         )
                         + future_policy_value
                     )
@@ -1076,6 +1140,12 @@ class DpPlanner:
                     policy_layers[index + 1],  # type: ignore[index]
                     energy_layers[index + 1],  # type: ignore[index]
                 )
+                comfort = self._template_comfort(
+                    template,
+                    state,
+                    next_state,
+                    horizon[index],
+                )
                 action = PolicyOption(
                     kind=template.kind,
                     current_a=template.current_a,
@@ -1086,14 +1156,10 @@ class DpPlanner:
                     total_cost_p=template.cost_p + future_energy,
                     policy_cost_p=(
                         template.cost_p
-                        + self._soft_soc_penalty(
-                            next_state, horizon[index]
-                        )
+                        + comfort
                         + future_policy
                     ),
-                    comfort_cost_p=self._soft_soc_penalty(
-                        next_state, horizon[index]
-                    ),
+                    comfort_cost_p=comfort,
                     current_min_a=template.current_min_a,
                     current_max_a=template.current_max_a,
                     follow=template.follow,
@@ -1101,6 +1167,8 @@ class DpPlanner:
                     gate_w=template.gate_w,
                     stop_soc_percent=template.stop_soc_percent,
                     charge_fraction=template.charge_fraction,
+                    charge_gate_w=template.charge_gate_w,
+                    discharge_gate_w=template.discharge_gate_w,
                 )
 
                 second_best = second_layer[state]
@@ -1167,6 +1235,8 @@ class DpPlanner:
                         stop_soc_percent=template.stop_soc_percent,
                         charge_fraction=template.charge_fraction,
                         gate_w=template.gate_w,
+                        charge_gate_w=template.charge_gate_w,
+                        discharge_gate_w=template.discharge_gate_w,
                     )
                 )
                 state = next_state
@@ -1222,6 +1292,15 @@ class DpPlanner:
         templates = self._with_charge_to(
             raw_templates, slot, state_index, base_templates
         )
+        if self.general_arcs:
+            general_template = self._best_general_arc(
+                slot,
+                state_index,
+                policy.policy_values[slot_index + 1],
+                policy.energy_values[slot_index + 1],
+            )
+            if general_template is not None:
+                templates = list(templates) + [general_template]
         options = []
         for template in templates:
             next_state = self._feasible_next_state(
@@ -1236,8 +1315,11 @@ class DpPlanner:
                 policy.policy_values[slot_index + 1],
                 policy.energy_values[slot_index + 1],
             )
-            comfort = self._soft_soc_penalty(
-                next_state, policy.slots[slot_index]
+            comfort = self._template_comfort(
+                template,
+                state_index,
+                next_state,
+                policy.slots[slot_index],
             )
             options.append(
                 PolicyOption(
@@ -1259,6 +1341,8 @@ class DpPlanner:
                     gate_w=template.gate_w,
                     stop_soc_percent=template.stop_soc_percent,
                     charge_fraction=template.charge_fraction,
+                    charge_gate_w=template.charge_gate_w,
+                    discharge_gate_w=template.discharge_gate_w,
                 )
             )
         options.sort(key=lambda option: option.policy_cost_p)
@@ -1333,12 +1417,12 @@ class DpPlanner:
         """Apply the action masks and end-state bounds to one transition."""
         soc = state * self.soc_step_percent
         if (
-            template.kind == "charge"
+            template.kind in ("charge", "general_charge")
             and soc >= self.charge_cap_percent - 1e-9
         ):
             return None
         if (
-            template.kind == "discharge"
+            template.kind in ("discharge", "general_discharge")
             and soc <= self.protection_floor_percent + 1e-9
         ):
             return None
@@ -1372,6 +1456,9 @@ class DpPlanner:
             "follow_house_floor_balanced",
             "follow_bidirectional_conservative",
             "follow_bidirectional_aggressive",
+            "general_charge",
+            "general_discharge",
+            "general_bidirectional",
         ):
             action_floor = self.discharge_floor_percent
             if template.floor_percent is not None:
@@ -1381,7 +1468,7 @@ class DpPlanner:
             if next_soc < action_floor - 1e-9:
                 return None
         if (
-            template.kind == "charge"
+            template.kind in ("charge", "general_charge")
             and next_soc > self.charge_cap_percent + 1e-9
         ):
             if (
@@ -1512,6 +1599,10 @@ class DpPlanner:
             raise ValueError(f"Unknown forced action: {slot.forced}")
 
         templates = [idle] + self._integer_templates(slot)
+        if self.general_arcs:
+            # The unified conditional arc is built per state in the Bellman
+            # pass, where the next-layer SoC gradient is known.
+            return templates
         if slot.follow_conservative_gate_w is not None:
             template = self._follow_house_template(
                 slot,
@@ -1686,6 +1777,336 @@ class DpPlanner:
                 if template is not None:
                     variants.append(template)
         return variants
+
+    def _position_after_delta(
+        self,
+        state: int,
+        delta_kwh: float,
+        exogenous_steps: int = 0,
+    ) -> float:
+        """Fractional post-slot state after a signed DC energy change."""
+        position = self._fractional_position_for_delta(state, delta_kwh)
+        if exogenous_steps:
+            position = max(
+                0.0,
+                min(
+                    float(self._state_count),
+                    position + float(exogenous_steps),
+                ),
+            )
+        return position
+
+    def _soft_soc_penalty_at_position(
+        self,
+        position: float,
+        slot: Optional[PlannerSlot] = None,
+    ) -> float:
+        """Interpolated comfort penalty at a fractional SoC position."""
+        if position <= 0.0:
+            return self._soft_soc_penalty(0, slot)
+        if position >= float(self._state_count):
+            return self._soft_soc_penalty(self._state_count, slot)
+        lower = int(math.floor(position))
+        upper = lower + 1
+        fraction = position - lower
+        return (
+            self._soft_soc_penalty(lower, slot) * (1.0 - fraction)
+            + self._soft_soc_penalty(upper, slot) * fraction
+        )
+
+    def _template_comfort(
+        self,
+        template: _ActionTemplate,
+        state: int,
+        next_state: int,
+        slot: PlannerSlot,
+    ) -> float:
+        """Immediate comfort penalty for *template* ending the slot."""
+        if template.comfort_from_outcomes and template.outcomes:
+            total_weight = sum(
+                weight for weight, _delta in template.outcomes
+            )
+            if total_weight > 0.0:
+                return sum(
+                    weight
+                    * self._soft_soc_penalty_at_position(
+                        self._position_after_delta(
+                            state,
+                            delta,
+                            template.exogenous_steps,
+                        ),
+                        slot,
+                    )
+                    for weight, delta in template.outcomes
+                ) / total_weight
+        return self._soft_soc_penalty(next_state, slot)
+
+    def _general_slot_data(self, slot: PlannerSlot):
+        """Precompute current-bin contributions for the general arc.
+
+        Each side is grouped by the integer current required by the load or
+        surplus.  The bin's grid-cost delta, signed stored energy and current
+        are fixed for the slot; only the future policy value depends on the
+        DP state.
+        """
+        key = id(slot)
+        entry = self._general_slot_cache.get(key)
+        if entry is not None and entry[0] is slot:
+            return entry[1]
+        samples = slot.load_samples or ((slot.load_kw, 1.0),)
+        total_weight = sum(float(weight) for _kw, weight in samples)
+        idle_cost = self._grid_cost(slot, 0.0, 0.0)
+        minimum = int(math.ceil(self.min_current_a - 1e-9))
+
+        def build_side(charge: bool) -> dict[int, _GeneralBin]:
+            maximum = int(
+                math.floor(
+                    float(
+                        slot.max_charge_current_a
+                        if charge
+                        else slot.max_discharge_current_a
+                    )
+                    + 1e-9
+                )
+            )
+            if maximum < minimum:
+                return {}
+            accumulated: dict[int, list] = {}
+            for load_kw, weight in samples:
+                weight = float(weight)
+                if weight <= 0.0:
+                    continue
+                load_kw = float(load_kw)
+                if charge:
+                    if load_kw >= 0.0:
+                        continue
+                    source_w = -load_kw * 1000.0
+                else:
+                    if load_kw <= 0.0:
+                        continue
+                    source_w = load_kw * 1000.0
+                raw = int(
+                    math.floor(max(0.0, source_w) / self.voltage_v)
+                )
+                key_index = min(raw, maximum)
+                current = max(minimum, min(maximum, key_index))
+                ac_kw, efficiency = self._current_curve(
+                    float(current), charge=charge
+                )
+                signed_ac = ac_kw if charge else -ac_kw
+                grid_delta = (
+                    self._grid_energy_cost_at(slot, load_kw, signed_ac)
+                    - self._grid_energy_cost_at(slot, load_kw, 0.0)
+                )
+                stored = (
+                    ac_kw * SLOT_HOURS * efficiency
+                    if charge
+                    else ac_kw * SLOT_HOURS / max(efficiency, 1e-9)
+                )
+                delta = stored if charge else -stored
+                row = accumulated.get(key_index)
+                if row is None:
+                    accumulated[key_index] = [
+                        weight,
+                        weight * grid_delta,
+                        delta,
+                        float(current) if charge else -float(current),
+                        signed_ac,
+                    ]
+                else:
+                    row[0] += weight
+                    row[1] += weight * grid_delta
+            return {
+                index: _GeneralBin(
+                    key=index,
+                    weight=row[0],
+                    grid_delta_p=row[1],
+                    delta_kwh=row[2],
+                    signed_current_a=row[3],
+                    signed_ac_kw=row[4],
+                )
+                for index, row in accumulated.items()
+            }
+
+        data = (
+            build_side(True),
+            build_side(False),
+            idle_cost,
+            total_weight,
+        )
+        self._general_slot_cache[key] = (slot, data)
+        return data
+
+    def _best_general_arc(
+        self,
+        slot: PlannerSlot,
+        state: int,
+        policy_next: Sequence[float],
+        energy_next: Sequence[float],
+    ) -> Optional[_ActionTemplate]:
+        """Best threshold-gated charge/discharge arc at one state.
+
+        For each side the threshold can only select a suffix of load-current
+        bins, so the exact expected Bellman contribution of every threshold is
+        obtained by walking the bins once and accumulating suffix sums.  This
+        handles kinks because each bin's future value is evaluated at its own
+        resulting fractional state.
+        """
+        if slot.forced:
+            return None
+        soc = state * self.soc_step_percent
+        if (
+            self.max_charge_below_percent is not None
+            and soc < self.max_charge_below_percent - 1e-9
+        ):
+            return None
+        charge_bins, discharge_bins, idle_cost, total_weight = (
+            self._general_slot_data(slot)
+        )
+        if total_weight <= 0.0:
+            return None
+        charge_allowed = soc < self.charge_cap_percent - 1e-9
+        discharge_allowed = soc > self.discharge_floor_percent + 1e-9
+        if not charge_allowed and not discharge_allowed:
+            return None
+        exogenous_steps = self._exogenous_steps(slot)
+        value_state = float(policy_next[state])
+        soft_state = self._soft_soc_penalty(state, slot)
+
+        def choose(
+            bins: dict[int, _GeneralBin], allowed: bool
+        ):
+            if not allowed or not bins:
+                return None
+            running = 0.0
+            best_delta = 0.0
+            best_key: Optional[int] = None
+            for key in sorted(bins, reverse=True):
+                item = bins[key]
+                position = self._position_after_delta(
+                    state, item.delta_kwh, exogenous_steps
+                )
+                future_value = self._value_at_position(
+                    policy_next, position
+                )
+                future_soft = self._soft_soc_penalty_at_position(
+                    position, slot
+                )
+                degradation = (
+                    item.weight
+                    * abs(item.delta_kwh)
+                    * self.degradation_p_per_kwh
+                )
+                contribution = (
+                    item.grid_delta_p
+                    + degradation
+                    + item.weight * (future_value - value_state)
+                    + item.weight * (future_soft - soft_state)
+                )
+                running += contribution
+                if running < best_delta - 1e-12:
+                    best_delta = running
+                    best_key = key
+            if best_key is None:
+                return None
+            active = [
+                bins[key]
+                for key in sorted(bins)
+                if key >= best_key
+            ]
+            return best_key, active, best_delta
+
+        charge_pick = choose(charge_bins, charge_allowed)
+        discharge_pick = choose(discharge_bins, discharge_allowed)
+        if charge_pick is None and discharge_pick is None:
+            return None
+        active: list[_GeneralBin] = []
+        if charge_pick is not None:
+            active.extend(charge_pick[1])
+        if discharge_pick is not None:
+            active.extend(discharge_pick[1])
+        if not active:
+            return None
+        active_weight = sum(item.weight for item in active)
+        net_stored = sum(
+            item.weight * item.delta_kwh for item in active
+        )
+        delta_soc = net_stored / self.capacity_kwh * 100.0
+        steps = int(round(delta_soc / self.soc_step_percent))
+        degradation = (
+            sum(
+                item.weight * abs(item.delta_kwh)
+                for item in active
+            )
+            * self.degradation_p_per_kwh
+        )
+        cost_p = (
+            idle_cost
+            + sum(item.grid_delta_p for item in active)
+            + degradation
+        )
+        outcomes = [
+            (item.weight, item.delta_kwh) for item in active
+        ]
+        remaining_weight = total_weight - active_weight
+        if remaining_weight > 1e-12:
+            outcomes.append((remaining_weight, 0.0))
+        if charge_pick is not None and discharge_pick is not None:
+            kind = "general_bidirectional"
+        elif charge_pick is not None:
+            kind = "general_charge"
+        else:
+            kind = "general_discharge"
+        charge_gate_w = (
+            None
+            if charge_pick is None
+            else float(charge_pick[0]) * self.voltage_v
+        )
+        discharge_gate_w = (
+            None
+            if discharge_pick is None
+            else float(discharge_pick[0]) * self.voltage_v
+        )
+        average_current = (
+            sum(item.weight * item.signed_current_a for item in active)
+            / active_weight
+        )
+        average_ac = (
+            sum(item.weight * item.signed_ac_kw for item in active)
+            / total_weight
+        )
+        legacy_gate = (
+            discharge_gate_w
+            if kind == "general_discharge"
+            else (
+                charge_gate_w
+                if kind == "general_charge"
+                else None
+            )
+        )
+        return _ActionTemplate(
+            kind=kind,
+            current_a=average_current,
+            ac_power_kw=average_ac,
+            stored_kwh=net_stored,
+            delta_soc=steps * self.soc_step_percent,
+            delta_steps=steps,
+            cost_p=cost_p,
+            session=slot.session,
+            current_min_a=min(
+                item.signed_current_a for item in active
+            ),
+            current_max_a=max(
+                item.signed_current_a for item in active
+            ),
+            follow=True,
+            gate_w=legacy_gate,
+            outcomes=tuple(outcomes),
+            charge_gate_w=charge_gate_w,
+            discharge_gate_w=discharge_gate_w,
+            comfort_from_outcomes=True,
+            exogenous_steps=exogenous_steps,
+        )
 
     def _plan_templates(self, slot: PlannerSlot) -> list[_ActionTemplate]:
         """Templates used by the DP passes, with dominated fixed currents gone."""
