@@ -86,6 +86,8 @@ def _fmt_action_current(
     ):
         if minimum is not None and maximum is not None:
             if minimum != maximum:
+                if kind == "general_bidirectional" and minimum < 0 < maximum:
+                    return f"{minimum:.0f}/{maximum:+.0f} A"
                 if minimum < 0 < maximum:
                     return f"{minimum:.0f} to {maximum:+.0f} A"
                 return f"{minimum:.0f} to {maximum:.0f} A"

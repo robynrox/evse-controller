@@ -235,7 +235,7 @@ def test_follow_arcs_show_the_starting_current_only():
         _fmt_action_current(
             "general_bidirectional", -0.3, -8.0, 5.0
         )
-        == "-8 to +5 A"
+        == "-8/+5 A"
     )
 
 
