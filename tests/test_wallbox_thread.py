@@ -1210,3 +1210,64 @@ class TestWallboxRestartStatus(TestCase):
 
         assert self.thread._handle_comms_failure() is False
         assert self.thread._wallbox_api_client.reset_called is False
+
+
+class TestOcppTransitionLogging(TestCase):
+    """Modbus errors caused by an OCPP handoff are explicitly flagged."""
+
+    def setUp(self):
+        WallboxThread._instance = None
+        self.mock_client = MockModbusClient()
+        self.thread = WallboxThread(
+            "dummy_host", modbus_client=self.mock_client, poll_interval=10.0
+        )
+
+    def tearDown(self):
+        if self.thread.is_alive():
+            self.thread.stop()
+            self.thread.join(timeout=1)
+
+    def test_modbus_error_during_ocpp_delay_is_flagged_expected(self):
+        self.thread._last_ocpp_change_time = time.time()
+        self.thread._state.consecutive_connection_errors = 1
+        with patch(
+            "evse_controller.drivers.evse.wallbox.wallbox_thread.warning"
+        ) as mocked_warning:
+            self.thread._log_connection_error(ConnectionError("boomed"))
+
+        message = mocked_warning.call_args[0][0]
+        assert "WALLBOX Modbus communication failed" in message
+        assert "expected during OCPP transition" in message
+
+    def test_modbus_error_outside_ocpp_transition_is_not_flagged(self):
+        self.thread._last_ocpp_change_time = 0.0
+        self.thread._state.evse_state = EvseState.CHARGING
+        self.thread._state.consecutive_connection_errors = 1
+        with patch(
+            "evse_controller.drivers.evse.wallbox.wallbox_thread.warning"
+        ) as mocked_warning:
+            self.thread._log_connection_error(ConnectionError("boom"))
+
+        message = mocked_warning.call_args[0][0]
+        assert "WALLBOX Modbus communication failed" in message
+        assert "expected during OCPP transition" not in message
+
+    def test_modbus_recovery_during_ocpp_transition_is_flagged(self):
+        self.thread._last_ocpp_change_time = time.time()
+        self.thread._limits_loaded = True
+        self.thread._state.consecutive_connection_errors = 3
+        self.thread._modbus_error_expected_for_ocpp = True
+        with patch(
+            "evse_controller.drivers.evse.wallbox.wallbox_thread.info"
+        ) as mocked_info:
+            self.thread._update_state()
+
+        messages = [call.args[0] for call in mocked_info.call_args_list]
+        recovered = [
+            message
+            for message in messages
+            if "Modbus communication recovered" in message
+        ]
+        assert recovered
+        assert "expected during OCPP transition" in recovered[0]
+        assert not self.thread._modbus_error_expected_for_ocpp

@@ -124,6 +124,7 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
         # can say why the charger is being rebooted, and remember an unknown
         # state code so it is logged once rather than every poll.
         self._last_modbus_error: Optional[str] = None
+        self._modbus_error_expected_for_ocpp = False
         self._last_unknown_state_reg: Optional[int] = None
         # A single raw 0 while the car is connected is usually the charger
         # rebooting or a one-poll transition.  Require two consecutive reads
@@ -242,15 +243,21 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
                 
                 if sleep_time < 0:
                     overrun = -sleep_time
+                    expected_ocpp = self._ocpp_transition_expected()
+                    suffix = (
+                        " (expected during OCPP transition)"
+                        if expected_ocpp
+                        else ""
+                    )
                     if overrun >= 1.0:
                         warning(
                             "Wallbox thread loop overrun by "
-                            f"{overrun:.3f} seconds"
+                            f"{overrun:.3f} seconds{suffix}"
                         )
                     else:
                         debug(
                             "Wallbox thread minor overrun by "
-                            f"{overrun:.3f} seconds"
+                            f"{overrun:.3f} seconds{suffix}"
                         )
                     loop_start_time = time.time()
                 else:
@@ -350,6 +357,15 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
             current_time = time.time()
             time_since_ocpp_change = current_time - self._last_ocpp_change_time
             return time_since_ocpp_change < self._ocpp_delay_duration
+
+    def _ocpp_transition_expected(self) -> bool:
+        """Whether transient Modbus trouble is expected from an OCPP handoff."""
+        try:
+            with self._state_lock:
+                in_freerun = self._state.evse_state == EvseState.FREERUN
+            return in_freerun or self.is_in_ocpp_delay()
+        except Exception:
+            return False
 
     def _start_restart(self) -> None:
         now = time.time()
@@ -1054,19 +1070,35 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
     def _log_connection_error(self, exc: ConnectionError) -> None:
         """Log a Modbus read failure at a rate that matches its severity."""
         self._last_modbus_error = str(exc)
+        expected = self._ocpp_transition_expected()
         with self._state_lock:
             count = self._state.consecutive_connection_errors
+            if count <= 1:
+                self._modbus_error_expected_for_ocpp = expected
+            else:
+                expected = expected or self._modbus_error_expected_for_ocpp
         if count <= 1:
-            warning(f"WALLBOX Modbus communication failed: {exc}")
+            suffix = (
+                " (expected during OCPP transition)" if expected else ""
+            )
+            warning(
+                f"WALLBOX Modbus communication failed{suffix}: {exc}"
+            )
         elif count == self._reset_attempt_threshold or count % 100 == 0:
+            suffix = (
+                "; expected during OCPP transition" if expected else ""
+            )
             warning(
                 f"WALLBOX Modbus still failing "
-                f"({count} consecutive errors): {exc}"
+                f"({count} consecutive errors{suffix}): {exc}"
             )
         else:
+            suffix = (
+                "; expected during OCPP transition" if expected else ""
+            )
             debug(
                 f"WALLBOX Modbus read failed "
-                f"({count} consecutive errors): {exc}"
+                f"({count} consecutive errors{suffix}): {exc}"
             )
 
     def _battery_percentage_valid(self, value: int) -> bool:
@@ -1179,6 +1211,8 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
 
             with self._state_lock:
                 previous_errors = self._state.consecutive_connection_errors
+                previous_expected = self._modbus_error_expected_for_ocpp
+                self._modbus_error_expected_for_ocpp = False
                 # If we're in FREERUN state, we don't override our tracked state with the Modbus state
                 # but we still update other values like battery level and current
                 if self._state.evse_state == EvseState.FREERUN:
@@ -1265,9 +1299,14 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
             self._handle_standby_recovery()
 
             if previous_errors:
+                suffix = (
+                    " (expected during OCPP transition)"
+                    if previous_expected
+                    else ""
+                )
                 info(
                     "WALLBOX Modbus communication recovered after "
-                    f"{previous_errors} consecutive error(s)"
+                    f"{previous_errors} consecutive error(s){suffix}"
                 )
 
             if not self._limits_loaded:
