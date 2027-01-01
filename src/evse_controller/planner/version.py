@@ -7,4 +7,4 @@ produced it and the first run of a new generation is easy to find.
 """
 
 #: Date-based identifier for the current planner generation.
-SOLVER_VERSION = "dp-2026.12.18a"
+SOLVER_VERSION = "dp-2027.01.01a"

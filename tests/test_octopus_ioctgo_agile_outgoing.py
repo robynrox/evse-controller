@@ -8557,6 +8557,25 @@ class TestShadowPlannerAndEstimator:
         assert tariff._make_shadow_planner(
             target_soc_percent=97.0
         )._terminal_credit_curve is None
+        tail_planner = tariff._make_tail_planner()
+        assert tail_planner.fixed_discharge_max_only is False
+        from evse_controller.planner.dp import PlannerSlot
+
+        sample_slot = PlannerSlot(
+            start=anchor and datetime.combine(anchor, time.min),
+            slot=0,
+            import_p=20.0,
+            export_p=5.0,
+            load_kw=0.5,
+            max_charge_current_a=16.0,
+            max_discharge_current_a=16.0,
+        )
+        discharge_currents = {
+            template.current_a
+            for template in tail_planner._action_templates(sample_slot)
+            if template.kind == "discharge"
+        }
+        assert len(discharge_currents) == 14
 
     def test_missing_history_starts_background_backfill(
         self, tmp_path, monkeypatch

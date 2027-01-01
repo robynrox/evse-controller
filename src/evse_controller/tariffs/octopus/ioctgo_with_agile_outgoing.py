@@ -3185,6 +3185,10 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             soc_step_percent=float(DEFAULT_TAIL_SOC_STEP_PERCENT),
             terminal_energy_value_p_per_kwh=0.0,
             apply_tail_curve=False,
+            # Keep every integer discharge current in the representative
+            # tail.  Full-current-only arcs quantise the tail value curve in
+            # ~4% SoC steps and create a sawtooth in V(SOC).
+            fixed_discharge_max_only=False,
         )
 
     def _tail_value_model_metadata(self) -> Optional[dict]:
@@ -3433,6 +3437,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     DEFAULT_TAIL_SOC_STEP_PERCENT
                 ),
                 "output_soc_step_percent": float(output_step),
+                "tail_model_version": 2,
             }
             model_id = hashlib.sha1(
                 json.dumps(

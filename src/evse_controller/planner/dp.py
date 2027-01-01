@@ -255,6 +255,9 @@ class _ActionTemplate:
     charge_fraction: float = 1.0
     #: SoC steps lost or gained outside the Wallbox action in this slot.
     exogenous_steps: int = 0
+    #: Optional probability mixture for a weighted-load follow arc:
+    #: ``(weight, signed_energy_delta_kwh)`` per distinct sample outcome.
+    outcomes: tuple[tuple[float, float], ...] = ()
 
 
 class DpPlanner:
@@ -522,6 +525,119 @@ class DpPlanner:
         energy = self._energy_for_state(state)
         energy += stored_kwh if direction > 0 else -stored_kwh
         return self._state_for_energy(energy)
+
+    def _fractional_position_for_delta(
+        self, state: int, delta_kwh: float
+    ) -> float:
+        """Fractional SoC-state index after adding signed energy."""
+        if self._state_energy_kwh is None:
+            per_state = (
+                self.capacity_kwh * self.soc_step_percent / 100.0
+            )
+            if per_state <= 0:
+                return float(state)
+            position = state + float(delta_kwh) / per_state
+            return max(0.0, min(float(self._state_count), position))
+        values = self._state_energy_kwh
+        energy = values[state] + float(delta_kwh)
+        if energy <= values[0]:
+            return 0.0
+        if energy >= values[-1]:
+            return float(self._state_count)
+        index = bisect.bisect_left(values, energy)
+        if index <= 0:
+            return 0.0
+        lower = values[index - 1]
+        upper = values[index]
+        span = upper - lower
+        fraction = 0.0 if span <= 1e-12 else (energy - lower) / span
+        return max(0.0, min(1.0, fraction)) + (index - 1)
+
+    def _transition_position(
+        self,
+        state: int,
+        template: _ActionTemplate,
+        delta_kwh: Optional[float] = None,
+    ) -> float:
+        if delta_kwh is None:
+            if self._state_energy_kwh is None:
+                position = float(
+                    self._clamp_state(state + template.delta_steps)
+                )
+            else:
+                if template.delta_steps > 0:
+                    delta = abs(template.stored_kwh)
+                elif template.delta_steps < 0:
+                    delta = -abs(template.stored_kwh)
+                else:
+                    delta = 0.0
+                position = self._fractional_position_for_delta(
+                    state, delta
+                )
+        else:
+            position = self._fractional_position_for_delta(
+                state, delta_kwh
+            )
+        if template.exogenous_steps:
+            position = max(
+                0.0,
+                min(
+                    float(self._state_count),
+                    position + template.exogenous_steps,
+                ),
+            )
+        return position
+
+    def _value_at_position(
+        self, layer: Sequence[float], position: float
+    ) -> float:
+        if position <= 0:
+            return float(layer[0])
+        if position >= self._state_count:
+            return float(layer[self._state_count])
+        lower = int(math.floor(position))
+        upper = lower + 1
+        fraction = position - lower
+        return (
+            float(layer[lower]) * (1.0 - fraction)
+            + float(layer[upper]) * fraction
+        )
+
+    def _future_values(
+        self,
+        state: int,
+        template: _ActionTemplate,
+        next_state: int,
+        policy_next: Sequence[float],
+        energy_next: Sequence[float],
+    ) -> tuple[float, float]:
+        if template.outcomes:
+            total_weight = sum(
+                weight for weight, _delta in template.outcomes
+            )
+            if total_weight > 0:
+                policy_value = 0.0
+                for weight, delta in template.outcomes:
+                    position = self._transition_position(
+                        state, template, delta
+                    )
+                    policy_value += weight * self._value_at_position(
+                        policy_next, position
+                    )
+                return (
+                    policy_value / total_weight,
+                    float(energy_next[next_state]),
+                )
+        if self._state_energy_kwh is not None:
+            position = self._transition_position(state, template)
+            return (
+                self._value_at_position(policy_next, position),
+                float(energy_next[next_state]),
+            )
+        return (
+            float(policy_next[next_state]),
+            float(energy_next[next_state]),
+        )
 
     # -- public API -----------------------------------------------------
 
@@ -808,22 +924,27 @@ class DpPlanner:
                         continue
                     if reachable_next[next_state]:
                         state_reachable = True
+                    future_policy_value, future_energy_value = (
+                        self._future_values(
+                            state,
+                            template,
+                            next_state,
+                            policy_next,
+                            energy_next,
+                        )
+                    )
                     policy_cost = (
                         template.cost_p
                         + self._soft_soc_penalty(
                             next_state, horizon[index]
                         )
-                        + policy_next[next_state]
+                        + future_policy_value
                     )
-                    mode_cost = (
-                        template.cost_p + policy_next[next_state]
-                    )
+                    mode_cost = template.cost_p + future_policy_value
                     kind_best = mode_best.get(template.kind)
                     if kind_best is None or mode_cost < kind_best:
                         mode_best[template.kind] = mode_cost
-                    energy_cost = (
-                        template.cost_p + energy_next[next_state]
-                    )
+                    energy_cost = template.cost_p + future_energy_value
                     if policy_cost < best_policy - 1e-12 or (
                         abs(policy_cost - best_policy) <= 1e-12
                         and energy_cost < best_energy - 1e-12
@@ -939,8 +1060,13 @@ class DpPlanner:
                     continue
 
                 template, next_state = entry
-                future_energy = energy_layers[index + 1][next_state]  # type: ignore[index]
-                future_policy = policy_layers[index + 1][next_state]  # type: ignore[index]
+                future_policy, future_energy = self._future_values(
+                    state,
+                    template,
+                    next_state,
+                    policy_layers[index + 1],  # type: ignore[index]
+                    energy_layers[index + 1],  # type: ignore[index]
+                )
                 action = PolicyOption(
                     kind=template.kind,
                     current_a=template.current_a,
@@ -1775,17 +1901,15 @@ class DpPlanner:
         templates: list[_ActionTemplate],
         state: int,
     ) -> list[_ActionTemplate]:
-        """Drop unidirectional follows when a bidirectional one is feasible.
+        """Remove arcs that cannot move in their own direction at this SoC.
 
-        A feasible bidirectional arc already covers charging from surplus and
-        discharging above the house gate, and is at least as valuable when both
-        directions occur in the slot.  The one-direction arcs are fallbacks
-        for SoCs where the bidirectional arc cannot reach its floor or charge
-        cap.
+        Unidirectional and bidirectional follow arcs are kept together: a
+        feasible bidirectional arc may exist only because of a tiny hedge
+        probability and does not necessarily dominate the one-direction arc.
+        The DP compares their full expected values instead.
 
-        Arcs that cannot move in their own direction at this SoC are removed
-        before the feasibility check: charging at the cap and discharging at
-        or below the floor are impossible by construction.
+        Charging at the cap and discharging at or below the floor are
+        impossible by construction.
         """
         soc = state * self.soc_step_percent
         if (
@@ -1845,36 +1969,11 @@ class DpPlanner:
             masked.append(template)
         templates = masked
 
-        feasible_bidirectional = {
-            template.kind
-            for template in templates
-            if template.kind.startswith("follow_bidirectional")
-            and self._feasible_next_state(state, template) is not None
-        }
-        if not feasible_bidirectional:
-            return templates
-
-        filtered = []
-        for template in templates:
-            if (
-                template.kind == "follow_solar"
-                and feasible_bidirectional
-            ):
-                continue
-            if (
-                template.kind == "follow_house_conservative"
-                and "follow_bidirectional_conservative"
-                in feasible_bidirectional
-            ):
-                continue
-            if (
-                template.kind == "follow_house_aggressive"
-                and "follow_bidirectional_aggressive"
-                in feasible_bidirectional
-            ):
-                continue
-            filtered.append(template)
-        return filtered
+        # Keep unidirectional follow arcs alongside a feasible bidirectional
+        # arc.  A tiny synthetic hedge can make the bidirectional arc exist
+        # without making it dominant, and the DP should compare every
+        # feasible arc rather than discarding one by kind alone.
+        return masked
 
     def _follow_house_template(
         self,
@@ -1914,6 +2013,7 @@ class DpPlanner:
         gross_stored = 0.0
         signed_ac = 0.0
         currents = []
+        outcome_weights: dict[float, float] = {}
         for load_kw, weight in samples:
             load_w = float(load_kw) * 1000.0
             if not unconditional:
@@ -1921,6 +2021,9 @@ class DpPlanner:
                 if load_w <= 0 or load_w + 1e-9 < gate_w:
                     expected_cost += weight * self._grid_energy_cost_at(
                         slot, load_kw, 0.0
+                    )
+                    outcome_weights[0.0] = (
+                        outcome_weights.get(0.0, 0.0) + weight
                     )
                     continue
             raw = load_w / self.voltage_v
@@ -1943,6 +2046,10 @@ class DpPlanner:
             gross_stored += weight * stored
             signed_ac -= weight * ac_kw
             currents.append(current)
+            delta = -stored
+            outcome_weights[delta] = (
+                outcome_weights.get(delta, 0.0) + weight
+            )
 
         if not currents:
             return None
@@ -1971,6 +2078,10 @@ class DpPlanner:
             follow=True,
             floor_current_a=floor_current_a,
             gate_w=None if unconditional else gate_w,
+            outcomes=tuple(
+                (float(weight), float(delta))
+                for delta, weight in sorted(outcome_weights.items())
+            ),
         )
 
     def _follow_bidirectional_template(
@@ -1984,9 +2095,9 @@ class DpPlanner:
 
         Each load sample is handled independently: charge when it has a
         usable surplus, discharge when it reaches the house gate, otherwise
-        idle.  The samples are then folded into one expected transition, so
-        this adds a single arc rather than enumerating charge/discharge
-        current pairs inside the slot.
+        idle.  The weighted outcomes are retained so the DP can average the
+        future value at each resulting SoC rather than at a single rounded
+        mean transition.
         """
         samples = slot.load_samples or ((slot.load_kw, 1.0),)
         minimum = int(math.ceil(self.min_current_a - 1e-9))
@@ -2010,6 +2121,7 @@ class DpPlanner:
         currents: list[int] = []
         charged = False
         discharged = False
+        outcome_weights: dict[float, float] = {}
 
         for load_kw, weight in samples:
             load_kw = float(load_kw)
@@ -2019,6 +2131,9 @@ class DpPlanner:
                 if current < minimum or max_charge < minimum:
                     expected_cost += weight * self._grid_energy_cost_at(
                         slot, load_kw, 0.0
+                    )
+                    outcome_weights[0.0] = (
+                        outcome_weights.get(0.0, 0.0) + weight
                     )
                     continue
                 current = min(max_charge, current)
@@ -2034,6 +2149,9 @@ class DpPlanner:
                 signed_ac += weight * ac_kw
                 currents.append(current)
                 charged = True
+                outcome_weights[stored] = (
+                    outcome_weights.get(stored, 0.0) + weight
+                )
                 continue
 
             load_w = max(0.0, load_kw * 1000.0)
@@ -2045,6 +2163,9 @@ class DpPlanner:
             ):
                 expected_cost += weight * self._grid_energy_cost_at(
                     slot, load_kw, 0.0
+                )
+                outcome_weights[0.0] = (
+                    outcome_weights.get(0.0, 0.0) + weight
                 )
                 continue
 
@@ -2067,6 +2188,10 @@ class DpPlanner:
             signed_ac -= weight * ac_kw
             currents.append(-current)
             discharged = True
+            delta = -stored
+            outcome_weights[delta] = (
+                outcome_weights.get(delta, 0.0) + weight
+            )
 
         if not (charged and discharged):
             return None
@@ -2090,6 +2215,10 @@ class DpPlanner:
             floor_percent=floor_percent,
             follow=True,
             gate_w=gate_w,
+            outcomes=tuple(
+                (float(weight), float(delta))
+                for delta, weight in sorted(outcome_weights.items())
+            ),
         )
 
     def _follow_solar_template(
@@ -2106,10 +2235,14 @@ class DpPlanner:
         gross_stored = 0.0
         signed_ac = 0.0
         currents = []
+        outcome_weights: dict[float, float] = {}
         for load_kw, weight in samples:
             if load_kw >= 0:
                 expected_cost += weight * self._grid_energy_cost_at(
                     slot, load_kw, 0.0
+                )
+                outcome_weights[0.0] = (
+                    outcome_weights.get(0.0, 0.0) + weight
                 )
                 continue
             surplus_w = -float(load_kw) * 1000.0
@@ -2117,6 +2250,9 @@ class DpPlanner:
             if current < minimum:
                 expected_cost += weight * self._grid_energy_cost_at(
                     slot, load_kw, 0.0
+                )
+                outcome_weights[0.0] = (
+                    outcome_weights.get(0.0, 0.0) + weight
                 )
                 continue
             current = min(maximum, current)
@@ -2131,6 +2267,9 @@ class DpPlanner:
             gross_stored += weight * stored
             signed_ac += weight * ac_kw
             currents.append(current)
+            outcome_weights[stored] = (
+                outcome_weights.get(stored, 0.0) + weight
+            )
 
         if not currents:
             return None
@@ -2151,6 +2290,10 @@ class DpPlanner:
             current_min_a=float(min(currents)),
             current_max_a=float(max(currents)),
             follow=True,
+            outcomes=tuple(
+                (float(weight), float(delta))
+                for delta, weight in sorted(outcome_weights.items())
+            ),
         )
 
     def _integer_templates(

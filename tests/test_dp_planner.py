@@ -422,6 +422,55 @@ def test_policy_path_matches_forward_plan_with_nonlinear_capacity():
         assert actual.cost_p == pytest.approx(expected.cost_p)
 
 
+def test_fractional_vehicle_capacity_transition_interpolates_values():
+    p = planner(
+        target_soc_percent=None,
+        vehicle_model=_nonlinear_capacity_model(),
+        capacity_kwh=40.0,
+    )
+    state = 50  # 25% on the 0.5% grid
+    energies = p._state_energy_kwh
+    assert energies is not None
+    step_energy = energies[state + 1] - energies[state]
+    position = p._fractional_position_for_delta(
+        state, step_energy * 0.25
+    )
+    assert position == pytest.approx(state + 0.25)
+    layer = [float(index) for index in range(p._state_count + 1)]
+    assert p._value_at_position(layer, state + 0.25) == (
+        pytest.approx(state + 0.25)
+    )
+
+
+def test_follow_arc_future_value_is_a_probability_mixture():
+    p = planner(
+        target_soc_percent=None,
+        vehicle_model=_nonlinear_capacity_model(),
+        capacity_kwh=40.0,
+    )
+    template = next(
+        template
+        for template in p._action_templates(_bidirectional_slot())
+        if template.kind == "follow_bidirectional_conservative"
+    )
+    state = 100  # 50%
+    next_state = p._feasible_next_state(state, template)
+    assert next_state is not None
+    assert template.outcomes
+    layer = [float(index) for index in range(p._state_count + 1)]
+    expected_position = sum(
+        weight * p._transition_position(state, template, delta)
+        for weight, delta in template.outcomes
+    ) / sum(weight for weight, _delta in template.outcomes)
+
+    policy_value, energy_value = p._future_values(
+        state, template, next_state, layer, layer
+    )
+
+    assert policy_value == pytest.approx(expected_position)
+    assert energy_value == pytest.approx(layer[next_state])
+
+
 def test_fitted_capacity_curve_changes_soc_landing_and_target_energy():
     from evse_controller.vehicle_model_fit import energy_step_wh
 
@@ -481,87 +530,6 @@ def test_charge_targets_do_not_grid_charge_into_free_solar_headroom():
     assert result.final_soc == pytest.approx(97.0)
     assert result.actions[0].kind != "charge"
     assert any(action.kind == "follow_solar" for action in result.actions)
-
-
-class _UnprunedPlanner(DpPlanner):
-    """The pre-prune bidirectional filter, for an equivalence check."""
-
-    def _templates_for_state(self, templates, state):
-        feasible_bidirectional = {
-            template.kind
-            for template in templates
-            if template.kind.startswith("follow_bidirectional")
-            and self._feasible_next_state(state, template) is not None
-        }
-        if not feasible_bidirectional:
-            return templates
-        filtered = []
-        for template in templates:
-            if template.kind == "follow_solar" and feasible_bidirectional:
-                continue
-            if (
-                template.kind == "follow_house_conservative"
-                and "follow_bidirectional_conservative"
-                in feasible_bidirectional
-            ):
-                continue
-            if (
-                template.kind == "follow_house_aggressive"
-                and "follow_bidirectional_aggressive"
-                in feasible_bidirectional
-            ):
-                continue
-            filtered.append(template)
-        return filtered
-
-
-@pytest.mark.parametrize("initial_soc", [26.0, 50.0, 96.0])
-def test_safe_prunes_do_not_change_the_optimum(initial_soc):
-    slots = [
-        replace(
-            slot(
-                index,
-                import_p=10.0 + 4.0 * (index % 5),
-                export_p=5.0 + 3.0 * (index % 3),
-                load_kw=0.4 + 0.2 * (index % 4),
-            ),
-            load_samples=((0.2, 0.5), (0.9, 0.5)),
-            follow_conservative_gate_w=720.0,
-            follow_aggressive_gate_w=241.0,
-            follow_conservative_floor_percent=40.0,
-            follow_aggressive_floor_percent=50.0,
-        )
-        for index in range(12)
-    ]
-    params = dict(
-        efficiency_model=LinearModel(),
-        capacity_kwh=36.0,
-        soc_step_percent=0.5,
-        min_current_a=3.0,
-        charge_cap_percent=97.0,
-        protection_floor_percent=25.0,
-        target_soc_percent=50.0,
-    )
-    pruned = DpPlanner(**params)
-    unpruned = _UnprunedPlanner(**params)
-
-    pruned_plan = pruned.plan(slots, initial_soc)
-    unpruned_plan = unpruned.plan(slots, initial_soc)
-    assert pruned_plan.total_cost_p == pytest.approx(
-        unpruned_plan.total_cost_p
-    )
-    assert pruned_plan.final_soc == pytest.approx(unpruned_plan.final_soc)
-
-    pruned_policy = pruned.policy(slots, initial_soc)
-    unpruned_policy = unpruned.policy(slots, initial_soc)
-    for pruned_row, unpruned_row in zip(
-        pruned_policy.energy_values, unpruned_policy.energy_values
-    ):
-        assert pruned_row == pytest.approx(unpruned_row)
-    for pruned_row, unpruned_row in zip(
-        pruned_policy.policy_values, unpruned_policy.policy_values
-    ):
-        assert pruned_row == pytest.approx(unpruned_row)
 
 
 def test_fixed_discharge_max_only_keeps_the_maximum_fixed_current():
@@ -1327,7 +1295,7 @@ UNIDIRECTIONAL_FOLLOWS = {
 }
 
 
-def test_bidirectional_follows_replace_unidirectional_arcs_when_feasible():
+def test_bidirectional_follows_keep_unidirectional_arcs_when_feasible():
     p = planner(target_soc_percent=None)
     policy = p.policy([_bidirectional_slot()], initial_soc_percent=70.0)
 
@@ -1335,7 +1303,7 @@ def test_bidirectional_follows_replace_unidirectional_arcs_when_feasible():
 
     assert "follow_bidirectional_conservative" in kinds
     assert "follow_bidirectional_aggressive" in kinds
-    assert not kinds & UNIDIRECTIONAL_FOLLOWS
+    assert UNIDIRECTIONAL_FOLLOWS <= kinds
 
 
 def test_unidirectional_follows_return_when_no_bidirectional_arc_fits():
@@ -1349,38 +1317,40 @@ def test_unidirectional_follows_return_when_no_bidirectional_arc_fits():
     assert "follow_house_aggressive" in kinds
 
 
-def test_policy_does_not_choose_suppressed_unidirectional_follows():
+def test_unidirectional_house_follow_can_win_over_bidirectional():
     # High degradation makes the narrow house-follow arc cheaper than the
-    # bidirectional arc, so it would win if the suppression were not applied
-    # in the backward pass.
+    # bidirectional arc; it must remain eligible to win rather than being
+    # suppressed merely because the bidirectional arc is feasible.
     p = planner(target_soc_percent=None, degradation_p_per_kwh=10.0)
     policy = p.policy([_bidirectional_slot()], initial_soc_percent=70.0)
 
-    checked = 0
-    for state, cell in enumerate(policy.cells[0]):
-        kinds = {option.kind for option in p.options(policy, 0, state)}
-        suppressed = set()
-        if any(kind.startswith("follow_bidirectional") for kind in kinds):
-            suppressed.add("follow_solar")
-        if "follow_bidirectional_conservative" in kinds:
-            suppressed.add("follow_house_conservative")
-        if "follow_bidirectional_aggressive" in kinds:
-            suppressed.add("follow_house_aggressive")
-        if not suppressed:
-            continue
-        checked += 1
-        assert cell.action is None or cell.action.kind not in suppressed
-
-    assert checked > 0
-
-
-def test_plan_does_not_choose_suppressed_unidirectional_follows():
-    p = planner(target_soc_percent=None, degradation_p_per_kwh=10.0)
-
+    chosen = {
+        cell.action.kind
+        for cell in policy.cells[0]
+        if cell.action is not None
+    }
     result = p.plan([_bidirectional_slot()], initial_soc_percent=70.0)
 
+    assert "follow_house_conservative" in chosen
     assert result.actions
-    assert result.actions[0].kind not in UNIDIRECTIONAL_FOLLOWS
+    assert result.actions[0].kind == "follow_house_conservative"
+
+
+def test_follow_templates_keep_weighted_load_outcomes():
+    p = planner(target_soc_percent=None)
+    templates = p._action_templates(_bidirectional_slot())
+    bidir = next(
+        template
+        for template in templates
+        if template.kind == "follow_bidirectional_conservative"
+    )
+
+    assert bidir.outcomes
+    assert sum(weight for weight, _delta in bidir.outcomes) == (
+        pytest.approx(1.0)
+    )
+    assert any(delta > 0 for _weight, delta in bidir.outcomes)
+    assert any(delta < 0 for _weight, delta in bidir.outcomes)
 
 
 class TestSoftSocBand:

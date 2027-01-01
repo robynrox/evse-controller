@@ -28,7 +28,9 @@ from zoneinfo import ZoneInfo
 from evse_controller.planner.dp import DpPlanner, PlannerSlot
 
 
-CACHE_VERSION = 1
+# Version 2 gives the tail planner the full integer discharge-current set;
+# older bulk-discharge-only curves must not be reused.
+CACHE_VERSION = 2
 PREDICTOR_NAME = "blend_prev_median7_0.50"
 DEFAULT_TAIL_DAYS = 6
 DEFAULT_BACKFILL_DAYS = 30
