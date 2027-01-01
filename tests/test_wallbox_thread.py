@@ -1065,6 +1065,25 @@ class TestWallboxThread(TestCase):
             self.mock_client.simulate_communication_failure(False)
 
 
+    def test_unknown_battery_soc_is_not_treated_as_empty_or_full(self):
+        with self.thread._state_lock:
+            self.thread._state.battery_level = -1
+        self.assertFalse(self.thread.is_empty())
+        self.assertFalse(self.thread.is_full())
+
+        floor = self.thread._hardware_limits.min_discharge_soc_percent
+        with self.thread._state_lock:
+            self.thread._state.battery_level = floor
+        self.assertTrue(self.thread.is_empty())
+        self.assertFalse(self.thread.is_full())
+
+        ceiling = self.thread._hardware_limits.max_charge_soc_percent
+        with self.thread._state_lock:
+            self.thread._state.battery_level = ceiling
+        self.assertFalse(self.thread.is_empty())
+        self.assertTrue(self.thread.is_full())
+
+
 class TestWallboxRestartStatus(TestCase):
     """A reboot is reported with elapsed time until Modbus recovers."""
 

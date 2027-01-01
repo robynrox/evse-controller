@@ -1617,15 +1617,25 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
     def is_full(self) -> bool:
         """Check if the battery is at the hardware charge ceiling."""
         with self._state_lock:
+            battery = self._state.battery_level
             return (
-                self._state.battery_level
+                battery >= self._hardware_limits.valid_soc_floor_percent
+                and battery
                 >= self._hardware_limits.max_charge_soc_percent
             )
 
     def is_empty(self) -> bool:
-        """Check if the battery is at the hardware discharge floor."""
+        """Check if the battery is at the hardware discharge floor.
+
+        An invalid/unknown BMS reading (for example -1 while the Quasar is
+        idle before a current has been applied) must not be treated as an
+        empty pack: that would suppress the very discharge command needed to
+        wake the BMS and obtain a valid reading.
+        """
         with self._state_lock:
+            battery = self._state.battery_level
             return (
-                self._state.battery_level
+                battery >= self._hardware_limits.valid_soc_floor_percent
+                and battery
                 <= self._hardware_limits.min_discharge_soc_percent
             )
