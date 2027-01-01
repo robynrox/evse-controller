@@ -85,17 +85,11 @@ def _fmt_action_current(
         "general_bidirectional",
     ):
         if minimum is not None and maximum is not None:
-            if kind == "general_bidirectional":
+            if minimum != maximum:
                 if minimum < 0 < maximum:
-                    return f"{minimum:+.0f}…{maximum:+.0f} A"
-                if minimum != maximum:
-                    return f"{minimum:.0f}–{maximum:.0f} A"
-                return f"{minimum:.0f} A"
-            low = min(abs(float(minimum)), abs(float(maximum)))
-            high = max(abs(float(minimum)), abs(float(maximum)))
-            if abs(high - low) < 1e-9:
-                return f"{low:.0f} A"
-            return f"{low:.0f}–{high:.0f} A"
+                    return f"{minimum:.0f} to {maximum:+.0f} A"
+                return f"{minimum:.0f} to {maximum:.0f} A"
+            return f"{minimum:.0f} A"
         if value is not None:
             return f"{abs(float(value)):.0f} A"
         return "—"
