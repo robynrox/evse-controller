@@ -56,6 +56,18 @@ def _gate_text(
     return _gate_value_text(_number(slot_input.get(key)), slot_input)
 
 
+def _action_gate_text(
+    action: Mapping[str, Any],
+    slot_input: Optional[Mapping[str, Any]],
+    key: str,
+) -> str:
+    """Gate text for *action*, preferring a per-action threshold gate."""
+    gate = _number(action.get("gate_w"))
+    if gate is None and slot_input:
+        gate = _number(slot_input.get(key))
+    return _gate_value_text(gate, slot_input)
+
+
 def _hybrid_gate(
     slot_input: Optional[Mapping[str, Any]],
     floor: Optional[float],
@@ -123,7 +135,9 @@ def action_label(
 
     if kind == "follow_house_conservative":
         amps = _follow_min_current(action)
-        gate = _gate_text(slot_input, "follow_conservative_gate_w")
+        gate = _action_gate_text(
+            action, slot_input, "follow_conservative_gate_w"
+        )
         return (
             f"Cover house cons >={amps:.0f}A{gate}"
             if amps is not None
@@ -132,7 +146,9 @@ def action_label(
 
     if kind == "follow_house_aggressive":
         amps = _follow_min_current(action)
-        gate = _gate_text(slot_input, "follow_aggressive_gate_w")
+        gate = _action_gate_text(
+            action, slot_input, "follow_aggressive_gate_w"
+        )
         return (
             f"Cover house aggr >={amps:.0f}A{gate}"
             if amps is not None
@@ -152,15 +168,15 @@ def action_label(
             if floor is not None:
                 return f"Discharge follow {floor:.0f}A+"
             return "Discharge follow"
-        gate = _gate_value_text(
-            _hybrid_gate(
+        gate_value = _number(action.get("gate_w"))
+        if gate_value is None:
+            gate_value = _hybrid_gate(
                 slot_input,
                 floor,
                 aggressive=aggressive,
                 balanced=balanced,
-            ),
-            slot_input,
-        )
+            )
+        gate = _gate_value_text(gate_value, slot_input)
         if floor is not None:
             return f"Discharge follow {variant} {floor:.0f}A+{gate}"
         return f"Discharge follow {variant}"
@@ -177,7 +193,8 @@ def action_label(
             charge = current
         if discharge is None and current is not None and current < 0:
             discharge = current
-        gate = _gate_text(
+        gate = _action_gate_text(
+            action,
             slot_input,
             (
                 "follow_aggressive_gate_w"

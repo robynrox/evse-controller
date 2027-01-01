@@ -131,6 +131,7 @@ def action_to_dict(action: PlannerAction) -> dict:
         "horizon_index": action.horizon_index,
         "stop_soc_percent": action.stop_soc_percent,
         "charge_fraction": round(action.charge_fraction, 4),
+        "gate_w": action.gate_w,
     }
 
 

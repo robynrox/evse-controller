@@ -277,6 +277,74 @@ def test_follow_house_arcs_use_gates_and_load_samples():
     assert conservative.follow and aggressive.follow
 
 
+def test_house_follow_threshold_variants_gate_the_load_current():
+    p = planner(
+        target_soc_percent=None,
+        house_follow_thresholds=True,
+    )
+    sample_slot = replace(
+        slot(0, import_p=30.0, export_p=0.0, load_kw=0.8, max_discharge=10.0),
+        load_samples=((0.5, 0.4), (0.8, 0.3), (1.1, 0.3)),
+        follow_conservative_gate_w=0.0,
+        follow_aggressive_gate_w=0.0,
+        follow_conservative_floor_percent=25.0,
+        follow_aggressive_floor_percent=25.0,
+    )
+    templates = p._cached_action_templates(sample_slot)
+    conservative = {
+        round(float(t.gate_w), 3): t
+        for t in templates
+        if t.kind == "follow_house_conservative"
+    }
+
+    assert {720.0, 960.0} <= set(conservative)
+    # Gate 720 W admits the 0.8 kW sample (3 A); gate 960 W skips it.
+    assert conservative[720.0].current_min_a == pytest.approx(3.0)
+    assert conservative[960.0].current_min_a == pytest.approx(4.0)
+    assert conservative[960.0].current_max_a == pytest.approx(4.0)
+
+
+def test_threshold_gated_house_follow_skips_low_load_outcomes():
+    p = planner(
+        target_soc_percent=None,
+        house_follow_thresholds=True,
+        terminal_energy_value_p_per_kwh=20.0,
+        fixed_discharge_max_only=True,
+    )
+    sample_slot = replace(
+        slot(0, import_p=30.0, export_p=0.0, load_kw=0.3, max_discharge=4.0),
+        load_samples=((0.3, 0.9), (1.2, 0.1)),
+        follow_conservative_gate_w=0.0,
+        follow_aggressive_gate_w=0.0,
+        follow_conservative_floor_percent=25.0,
+        follow_aggressive_floor_percent=25.0,
+    )
+    policy = p.policy([sample_slot], 60.0)
+    result = p.plan([sample_slot], 60.0)
+
+    chosen = policy.cells[0][120].action
+    assert chosen.kind == "follow_house_conservative"
+    assert chosen.current_min_a == pytest.approx(4.0)
+    assert chosen.gate_w == pytest.approx(720.0)
+    options = p.options(policy, 0, 120)
+    assert options[0].kind == chosen.kind
+    assert options[0].gate_w == pytest.approx(chosen.gate_w)
+    assert options[0].policy_cost_p == pytest.approx(
+        chosen.policy_cost_p
+    )
+    # The ungated 3 A arc loses on the low-load outcome; the threshold arc
+    # starts only when the load reaches the modelled current.
+    ungated = next(
+        option
+        for option in options
+        if option.kind == "follow_house_conservative"
+        and option.gate_w == 0.0
+    )
+    assert ungated.policy_cost_p > chosen.policy_cost_p
+    assert result.actions[0].kind == chosen.kind
+    assert result.actions[0].gate_w == pytest.approx(chosen.gate_w)
+
+
 def test_planner_voltage_scales_the_follow_current():
     sample_slot = replace(
         slot(0, import_p=20.0, export_p=5.0, load_kw=0.95),

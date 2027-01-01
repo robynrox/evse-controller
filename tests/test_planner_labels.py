@@ -60,6 +60,21 @@ def test_house_follow_includes_its_activation_gate():
     assert aggressive == "Cover house aggr >=4A from 830W (~3.5A)"
 
 
+def test_action_gate_overrides_the_slot_gate():
+    label = action_label(
+        {
+            "kind": "follow_house_conservative",
+            "current_min_a": 4.0,
+            "current_max_a": 5.0,
+            "current_a": 4.2,
+            "gate_w": 960.0,
+        },
+        {"follow_conservative_gate_w": 0.0},
+    )
+
+    assert label == "Cover house cons >=4A from 960W (~4A)"
+
+
 def test_gate_text_uses_the_recorded_voltage():
     label = action_label(
         {

@@ -138,6 +138,9 @@ class PlannerAction:
     stop_soc_percent: Optional[float] = None
     #: Fraction of the half-hour slot spent charging (1.0 for a full slot).
     charge_fraction: float = 1.0
+    #: Activation gate carried by the chosen follow arc, when it differs
+    #: from the slot default (for example a higher-current threshold arc).
+    gate_w: Optional[float] = None
 
     @property
     def commanded_current_a(self) -> Optional[int]:
@@ -290,6 +293,7 @@ class DpPlanner:
         hybrid_penalty_p: float = 0.0,
         hybrid_unconditional: bool = False,
         fixed_discharge_max_only: bool = False,
+        house_follow_thresholds: bool = False,
         charge_to_integer_targets: bool = True,
         soft_soc_floor_percent: Optional[float] = None,
         soft_soc_ceiling_percent: Optional[float] = None,
@@ -390,6 +394,11 @@ class DpPlanner:
         # for controlled export candidates but create near-tied duplicates of
         # floor-follow actions and cannot represent sub-slot load spikes.
         self.fixed_discharge_max_only = bool(fixed_discharge_max_only)
+        # Add threshold-gated house-follow arcs alongside the base arc.  These
+        # let the DP skip low-load outcomes that force the minimum current and
+        # start covering the house only when the load requires a higher,
+        # more efficient current.
+        self.house_follow_thresholds = bool(house_follow_thresholds)
         # Pure grid charging uses full current and can stop at an integer SoC.
         # Intermediate fixed charge currents are replaced by those stop
         # targets; solar and bidirectional follow arcs remain separate.
@@ -1157,6 +1166,7 @@ class DpPlanner:
                         horizon_index=slot.horizon_index,
                         stop_soc_percent=template.stop_soc_percent,
                         charge_fraction=template.charge_fraction,
+                        gate_w=template.gate_w,
                     )
                 )
                 state = next_state
@@ -1219,12 +1229,13 @@ class DpPlanner:
             )
             if next_state is None:
                 continue
-            future_energy = policy.energy_values[slot_index + 1][
-                next_state
-            ]
-            future_policy = policy.policy_values[slot_index + 1][
-                next_state
-            ]
+            future_policy, future_energy = self._future_values(
+                state_index,
+                template,
+                next_state,
+                policy.policy_values[slot_index + 1],
+                policy.energy_values[slot_index + 1],
+            )
             comfort = self._soft_soc_penalty(
                 next_state, policy.slots[slot_index]
             )
@@ -1579,7 +1590,102 @@ class DpPlanner:
         solar = self._follow_solar_template(slot)
         if solar is not None:
             templates.append(solar)
+        if self.house_follow_thresholds:
+            templates.extend(
+                self._house_follow_threshold_templates(slot)
+            )
         return templates
+
+    def _house_follow_threshold_templates(
+        self, slot: PlannerSlot
+    ) -> list[_ActionTemplate]:
+        """Threshold-gated house-follow arcs for each reachable integer current.
+
+        The base follow arc starts at the minimum current as soon as the gate
+        is crossed, which forces that minimum output even when the actual
+        house import is smaller.  These variants set the gate at each whole
+        amp threshold instead, so the DP can choose to idle below (say) 4 A
+        and cover only the higher-load outcomes.  Each variant still follows
+        the load above its gate, so one arc covers every higher current up to
+        the slot maximum.
+        """
+        if slot.forced:
+            return []
+        samples = slot.load_samples or ((slot.load_kw, 1.0),)
+        max_load_w = max(
+            (
+                max(0.0, float(load_kw)) * 1000.0
+                for load_kw, weight in samples
+                if weight > 0
+            ),
+            default=0.0,
+        )
+        if max_load_w <= 0:
+            return []
+        minimum = int(math.ceil(self.min_current_a - 1e-9))
+        maximum = min(
+            int(math.floor(float(slot.max_discharge_current_a) + 1e-9)),
+            int(math.floor(max_load_w / self.voltage_v + 1e-9)),
+        )
+        if maximum < minimum:
+            return []
+        variants: list[_ActionTemplate] = []
+        for kind, aggressive, base_gate, floor_percent in (
+            (
+                "follow_house_conservative",
+                False,
+                slot.follow_conservative_gate_w,
+                slot.follow_conservative_floor_percent,
+            ),
+            (
+                "follow_house_aggressive",
+                True,
+                slot.follow_aggressive_gate_w,
+                slot.follow_aggressive_floor_percent,
+            ),
+        ):
+            if base_gate is None or float(base_gate) >= 1e8:
+                continue
+            for current in range(minimum, maximum + 1):
+                gate_w = float(current) * self.voltage_v
+                if gate_w <= float(base_gate) + 1e-6:
+                    continue
+                template = self._follow_house_template(
+                    slot,
+                    gate_w=gate_w,
+                    aggressive=aggressive,
+                    floor_percent=floor_percent,
+                    kind=kind,
+                )
+                if template is not None:
+                    variants.append(template)
+        for kind, aggressive, base_gate in (
+            (
+                "follow_bidirectional_conservative",
+                False,
+                slot.follow_conservative_gate_w,
+            ),
+            (
+                "follow_bidirectional_aggressive",
+                True,
+                slot.follow_aggressive_gate_w,
+            ),
+        ):
+            if base_gate is None or float(base_gate) >= 1e8:
+                continue
+            for current in range(minimum, maximum + 1):
+                gate_w = float(current) * self.voltage_v
+                if gate_w <= float(base_gate) + 1e-6:
+                    continue
+                template = self._follow_bidirectional_template(
+                    slot,
+                    aggressive=aggressive,
+                    kind=kind,
+                    gate_w=gate_w,
+                )
+                if template is not None:
+                    variants.append(template)
+        return variants
 
     def _plan_templates(self, slot: PlannerSlot) -> list[_ActionTemplate]:
         """Templates used by the DP passes, with dominated fixed currents gone."""
@@ -2090,6 +2196,7 @@ class DpPlanner:
         *,
         aggressive: bool,
         kind: str,
+        gate_w: Optional[float] = None,
     ) -> Optional[_ActionTemplate]:
         """One arc that follows both solar surplus and house demand.
 
@@ -2103,11 +2210,12 @@ class DpPlanner:
         minimum = int(math.ceil(self.min_current_a - 1e-9))
         max_charge = int(math.floor(slot.max_charge_current_a + 1e-9))
         max_discharge = int(math.floor(slot.max_discharge_current_a + 1e-9))
-        gate_w = (
-            slot.follow_aggressive_gate_w
-            if aggressive
-            else slot.follow_conservative_gate_w
-        )
+        if gate_w is None:
+            gate_w = (
+                slot.follow_aggressive_gate_w
+                if aggressive
+                else slot.follow_conservative_gate_w
+            )
         floor_percent = (
             slot.follow_aggressive_floor_percent
             if aggressive
@@ -2533,6 +2641,7 @@ class DpPlanner:
                     horizon_index=slot.horizon_index,
                     stop_soc_percent=best_template.stop_soc_percent,
                     charge_fraction=best_template.charge_fraction,
+                    gate_w=best_template.gate_w,
                 )
             )
             total_cost += best_template.cost_p
@@ -2576,6 +2685,7 @@ class DpPlanner:
                     horizon_index=slots[index].horizon_index,
                     stop_soc_percent=template.stop_soc_percent,
                     charge_fraction=template.charge_fraction,
+                    gate_w=template.gate_w,
                 )
             )
             state = previous

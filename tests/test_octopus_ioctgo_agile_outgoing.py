@@ -1383,6 +1383,14 @@ class TestDischargeActivation:
 
         assert at_minus_five > at_zero
 
+    def test_dp_follow_gate_prefers_the_action_threshold(self, agile_tariff):
+        assert agile_tariff._dp_follow_gate(
+            {
+                "kind": "follow_house_conservative",
+                "gate_w": 960.0,
+            }
+        ) == pytest.approx(960.0)
+
     def test_activation_scan_steps_up_to_4a_and_5a(self, agile_tariff):
         """Higher-current efficiency can make 4 A or 5 A pay when 3 A cannot.
 

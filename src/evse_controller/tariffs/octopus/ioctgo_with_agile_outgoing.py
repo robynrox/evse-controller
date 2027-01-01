@@ -1480,6 +1480,12 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
     def _dp_follow_gate(
         self, action: Mapping[str, Any]
     ) -> Optional[float]:
+        action_gate = action.get("gate_w")
+        if action_gate is not None:
+            try:
+                return float(action_gate)
+            except (TypeError, ValueError):
+                pass
         run = self._selected_dp_run()
         if run is None:
             return None
@@ -3506,6 +3512,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         max_charge_below_percent: Optional[float] = None,
         charge_cap_percent: Optional[float] = None,
         fixed_discharge_max_only: Optional[bool] = None,
+        house_follow_thresholds: Optional[bool] = None,
         soc_step_percent: Optional[float] = None,
         terminal_energy_value_p_per_kwh: Optional[float] = None,
         apply_tail_curve: bool = True,
@@ -3611,6 +3618,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 self._hybrid_discharge_mode == "aggressive"
                 if fixed_discharge_max_only is None
                 else bool(fixed_discharge_max_only)
+            ),
+            house_follow_thresholds=(
+                True
+                if house_follow_thresholds is None
+                else bool(house_follow_thresholds)
             ),
             soft_soc_floor_percent=soft_floor,
             soft_soc_ceiling_percent=soft_ceiling,
@@ -4537,6 +4549,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             "fixed_discharge_max_only": (
                 self._hybrid_discharge_mode == "aggressive"
             ),
+            "house_follow_thresholds": True,
             "charge_to_integer_targets": True,
             "soft_soc_enabled": bool(config.SOFT_SOC_ENABLED),
             # Record the configured band even when the penalty is disabled,
@@ -4629,6 +4642,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     "stop_soc_percent": action.stop_soc_percent,
                     "charge_fraction": round(
                         action.charge_fraction, 4
+                    ),
+                    "gate_w": (
+                        None
+                        if action.gate_w is None
+                        else round(float(action.gate_w), 3)
                     ),
                 }
                 for action in result.actions

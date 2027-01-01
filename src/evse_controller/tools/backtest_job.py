@@ -151,6 +151,9 @@ def _build_planner(params: dict) -> DpPlanner:
         fixed_discharge_max_only=bool(
             params.get("fixed_discharge_max_only", False)
         ),
+        house_follow_thresholds=bool(
+            params.get("house_follow_thresholds", False)
+        ),
         charge_to_integer_targets=bool(
             params.get("charge_to_integer_targets", True)
         ),
