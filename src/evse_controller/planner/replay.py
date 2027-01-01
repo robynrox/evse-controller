@@ -134,6 +134,8 @@ def action_to_dict(action: PlannerAction) -> dict:
         "gate_w": action.gate_w,
         "charge_gate_w": action.charge_gate_w,
         "discharge_gate_w": action.discharge_gate_w,
+        "charge_floor_current_a": action.charge_floor_current_a,
+        "discharge_floor_current_a": action.discharge_floor_current_a,
     }
 
 

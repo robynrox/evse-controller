@@ -1467,6 +1467,12 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                         "discharge_gate_w": getattr(
                             option, "discharge_gate_w", None
                         ),
+                        "charge_floor_current_a": getattr(
+                            option, "charge_floor_current_a", None
+                        ),
+                        "discharge_floor_current_a": getattr(
+                            option, "discharge_floor_current_a", None
+                        ),
                         "stop_soc_percent": getattr(
                             option, "stop_soc_percent", None
                         ),
@@ -1843,9 +1849,16 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 charge_gate = action.get("charge_gate_w")
                 if charge_gate is None:
                     return False
+                charge_floor = action.get(
+                    "charge_floor_current_a"
+                )
+                charge_min = max(
+                    minimum,
+                    int(round(float(charge_floor or minimum))),
+                )
                 evseController.setChargeCurrentBias(0.0)
                 evseController.setChargeCurrentRange(
-                    minimum, self.MAX_CHARGE_CURRENT
+                    charge_min, self.MAX_CHARGE_CURRENT
                 )
                 evseController.setChargeActivationPower(
                     float(charge_gate)
@@ -1854,9 +1867,16 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 discharge_gate = action.get("discharge_gate_w")
                 if discharge_gate is None:
                     return False
+                discharge_floor = action.get(
+                    "discharge_floor_current_a"
+                )
+                discharge_min = max(
+                    minimum,
+                    int(round(float(discharge_floor or minimum))),
+                )
                 evseController.setDischargeCurrentBias(0.0)
                 evseController.setDischargeCurrentRange(
-                    minimum, self.MAX_DISCHARGE_CURRENT
+                    discharge_min, self.MAX_DISCHARGE_CURRENT
                 )
                 evseController.setDischargeActivationPower(
                     float(discharge_gate)
@@ -4744,6 +4764,20 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                         None
                         if action.discharge_gate_w is None
                         else round(float(action.discharge_gate_w), 3)
+                    ),
+                    "charge_floor_current_a": (
+                        None
+                        if action.charge_floor_current_a is None
+                        else round(
+                            float(action.charge_floor_current_a), 3
+                        )
+                    ),
+                    "discharge_floor_current_a": (
+                        None
+                        if action.discharge_floor_current_a is None
+                        else round(
+                            float(action.discharge_floor_current_a), 3
+                        )
                     ),
                 }
                 for action in result.actions

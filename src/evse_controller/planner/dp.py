@@ -144,6 +144,8 @@ class PlannerAction:
     #: Separate general-arc thresholds, for the charge and discharge sides.
     charge_gate_w: Optional[float] = None
     discharge_gate_w: Optional[float] = None
+    charge_floor_current_a: Optional[float] = None
+    discharge_floor_current_a: Optional[float] = None
 
     @property
     def commanded_current_a(self) -> Optional[int]:
@@ -198,6 +200,8 @@ class PolicyOption:
     charge_fraction: float = 1.0
     charge_gate_w: Optional[float] = None
     discharge_gate_w: Optional[float] = None
+    charge_floor_current_a: Optional[float] = None
+    discharge_floor_current_a: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -269,6 +273,8 @@ class _ActionTemplate:
     #: Separate side thresholds for the combined general arc.
     charge_gate_w: Optional[float] = None
     discharge_gate_w: Optional[float] = None
+    charge_floor_current_a: Optional[float] = None
+    discharge_floor_current_a: Optional[float] = None
     #: When true, the slot's immediate comfort penalty is averaged over the
     #: weighted outcomes rather than applied only to the rounded mean state.
     comfort_from_outcomes: bool = False
@@ -1169,6 +1175,8 @@ class DpPlanner:
                     charge_fraction=template.charge_fraction,
                     charge_gate_w=template.charge_gate_w,
                     discharge_gate_w=template.discharge_gate_w,
+                    charge_floor_current_a=template.charge_floor_current_a,
+                    discharge_floor_current_a=template.discharge_floor_current_a,
                 )
 
                 second_best = second_layer[state]
@@ -1237,6 +1245,8 @@ class DpPlanner:
                         gate_w=template.gate_w,
                         charge_gate_w=template.charge_gate_w,
                         discharge_gate_w=template.discharge_gate_w,
+                        charge_floor_current_a=template.charge_floor_current_a,
+                        discharge_floor_current_a=template.discharge_floor_current_a,
                     )
                 )
                 state = next_state
@@ -1343,6 +1353,8 @@ class DpPlanner:
                     charge_fraction=template.charge_fraction,
                     charge_gate_w=template.charge_gate_w,
                     discharge_gate_w=template.discharge_gate_w,
+                    charge_floor_current_a=template.charge_floor_current_a,
+                    discharge_floor_current_a=template.discharge_floor_current_a,
                 )
             )
         options.sort(key=lambda option: option.policy_cost_p)
@@ -1844,10 +1856,11 @@ class DpPlanner:
     def _general_slot_data(self, slot: PlannerSlot):
         """Precompute current-bin contributions for the general arc.
 
-        Each side is grouped by the integer current required by the load or
-        surplus.  The bin's grid-cost delta, signed stored energy and current
-        are fixed for the slot; only the future policy value depends on the
-        DP state.
+        For each side, bins are grouped by the integer current required by
+        the load/surplus.  The data also precomputes, for every possible floor
+        current, the grid-cost delta of forcing that floor on each lower bin.
+        That lets the Bellman pass evaluate gate/floor combinations without
+        rebuilding sample costs.
         """
         key = id(slot)
         entry = self._general_slot_cache.get(key)
@@ -1858,7 +1871,7 @@ class DpPlanner:
         idle_cost = self._grid_cost(slot, 0.0, 0.0)
         minimum = int(math.ceil(self.min_current_a - 1e-9))
 
-        def build_side(charge: bool) -> dict[int, _GeneralBin]:
+        def build_side(charge: bool) -> dict:
             maximum = int(
                 math.floor(
                     float(
@@ -1870,8 +1883,30 @@ class DpPlanner:
                 )
             )
             if maximum < minimum:
-                return {}
-            accumulated: dict[int, list] = {}
+                return {
+                    "bins": {},
+                    "floors": {},
+                    "minimum": minimum,
+                    "maximum": maximum,
+                }
+
+            def current_terms(current: int):
+                ac_kw, efficiency = self._current_curve(
+                    float(current), charge=charge
+                )
+                signed_ac = ac_kw if charge else -ac_kw
+                stored = (
+                    ac_kw * SLOT_HOURS * efficiency
+                    if charge
+                    else ac_kw * SLOT_HOURS / max(efficiency, 1e-9)
+                )
+                delta = stored if charge else -stored
+                signed_current = (
+                    float(current) if charge else -float(current)
+                )
+                return signed_ac, delta, signed_current
+
+            grouped: dict[int, list[tuple[float, float]]] = {}
             for load_kw, weight in samples:
                 weight = float(weight)
                 if weight <= 0.0:
@@ -1888,44 +1923,67 @@ class DpPlanner:
                 raw = int(
                     math.floor(max(0.0, source_w) / self.voltage_v)
                 )
-                key_index = min(raw, maximum)
-                current = max(minimum, min(maximum, key_index))
-                ac_kw, efficiency = self._current_curve(
-                    float(current), charge=charge
+                bin_key = min(raw, maximum)
+                grouped.setdefault(bin_key, []).append(
+                    (load_kw, weight)
                 )
-                signed_ac = ac_kw if charge else -ac_kw
-                grid_delta = (
-                    self._grid_energy_cost_at(slot, load_kw, signed_ac)
-                    - self._grid_energy_cost_at(slot, load_kw, 0.0)
+
+            bins: dict[int, _GeneralBin] = {}
+            for bin_key, group in grouped.items():
+                current = max(minimum, min(maximum, bin_key))
+                signed_ac, delta, signed_current = current_terms(current)
+                weight_sum = sum(weight for _load, weight in group)
+                grid_delta = sum(
+                    weight
+                    * (
+                        self._grid_energy_cost_at(
+                            slot, load_kw, signed_ac
+                        )
+                        - self._grid_energy_cost_at(
+                            slot, load_kw, 0.0
+                        )
+                    )
+                    for load_kw, weight in group
                 )
-                stored = (
-                    ac_kw * SLOT_HOURS * efficiency
-                    if charge
-                    else ac_kw * SLOT_HOURS / max(efficiency, 1e-9)
+                bins[bin_key] = _GeneralBin(
+                    key=bin_key,
+                    weight=weight_sum,
+                    grid_delta_p=grid_delta,
+                    delta_kwh=delta,
+                    signed_current_a=signed_current,
+                    signed_ac_kw=signed_ac,
                 )
-                delta = stored if charge else -stored
-                row = accumulated.get(key_index)
-                if row is None:
-                    accumulated[key_index] = [
-                        weight,
-                        weight * grid_delta,
-                        delta,
-                        float(current) if charge else -float(current),
-                        signed_ac,
-                    ]
-                else:
-                    row[0] += weight
-                    row[1] += weight * grid_delta
+
+            floors: dict[int, dict] = {}
+            for floor in range(minimum, maximum + 1):
+                signed_ac, delta, signed_current = current_terms(floor)
+                forced_grid: dict[int, float] = {}
+                for bin_key, group in grouped.items():
+                    if bin_key >= floor:
+                        continue
+                    forced_grid[bin_key] = sum(
+                        weight
+                        * (
+                            self._grid_energy_cost_at(
+                                slot, load_kw, signed_ac
+                            )
+                            - self._grid_energy_cost_at(
+                                slot, load_kw, 0.0
+                            )
+                        )
+                        for load_kw, weight in group
+                    )
+                floors[floor] = {
+                    "delta_kwh": delta,
+                    "signed_current_a": signed_current,
+                    "signed_ac_kw": signed_ac,
+                    "forced_grid": forced_grid,
+                }
             return {
-                index: _GeneralBin(
-                    key=index,
-                    weight=row[0],
-                    grid_delta_p=row[1],
-                    delta_kwh=row[2],
-                    signed_current_a=row[3],
-                    signed_ac_kw=row[4],
-                )
-                for index, row in accumulated.items()
+                "bins": bins,
+                "floors": floors,
+                "minimum": minimum,
+                "maximum": maximum,
             }
 
         data = (
@@ -1944,13 +2002,14 @@ class DpPlanner:
         policy_next: Sequence[float],
         energy_next: Sequence[float],
     ) -> Optional[_ActionTemplate]:
-        """Best threshold-gated charge/discharge arc at one state.
+        """Best threshold/floor-gated charge/discharge arc at one state.
 
-        For each side the threshold can only select a suffix of load-current
-        bins, so the exact expected Bellman contribution of every threshold is
-        obtained by walking the bins once and accumulating suffix sums.  This
-        handles kinks because each bin's future value is evaluated at its own
-        resulting fractional state.
+        For each side the solver evaluates both the activation threshold and
+        the integer current floor.  A floor higher than the load-required
+        current forces a partial export (or import) and is useful when the
+        future value gradient makes a higher-efficiency intermediate current
+        optimal.  Each floor/threshold combination is scored exactly from its
+        resulting fractional states.
         """
         if slot.forced:
             return None
@@ -1960,9 +2019,12 @@ class DpPlanner:
             and soc < self.max_charge_below_percent - 1e-9
         ):
             return None
-        charge_bins, discharge_bins, idle_cost, total_weight = (
-            self._general_slot_data(slot)
-        )
+        (
+            charge_data,
+            discharge_data,
+            idle_cost,
+            total_weight,
+        ) = self._general_slot_data(slot)
         if total_weight <= 0.0:
             return None
         charge_allowed = soc < self.charge_cap_percent - 1e-9
@@ -1973,19 +2035,25 @@ class DpPlanner:
         value_state = float(policy_next[state])
         soft_state = self._soft_soc_penalty(state, slot)
 
-        def choose(
-            bins: dict[int, _GeneralBin], allowed: bool
-        ):
-            if not allowed or not bins:
+        def choose(side_data: dict, allowed: bool):
+            bins = side_data["bins"]
+            floors = side_data["floors"]
+            if not allowed or not bins or not floors:
                 return None
-            running = 0.0
-            best_delta = 0.0
-            best_key: Optional[int] = None
-            for key in sorted(bins, reverse=True):
-                item = bins[key]
-                position = self._position_after_delta(
-                    state, item.delta_kwh, exogenous_steps
-                )
+            minimum = int(side_data["minimum"])
+            maximum = int(side_data["maximum"])
+
+            def contribution(
+                grid_delta: float,
+                delta_kwh: float,
+                weight: float,
+                *,
+                position: Optional[float] = None,
+            ) -> float:
+                if position is None:
+                    position = self._position_after_delta(
+                        state, delta_kwh, exogenous_steps
+                    )
                 future_value = self._value_at_position(
                     policy_next, position
                 )
@@ -1993,60 +2061,152 @@ class DpPlanner:
                     position, slot
                 )
                 degradation = (
-                    item.weight
-                    * abs(item.delta_kwh)
+                    weight
+                    * abs(delta_kwh)
                     * self.degradation_p_per_kwh
                 )
-                contribution = (
-                    item.grid_delta_p
+                return (
+                    grid_delta
                     + degradation
-                    + item.weight * (future_value - value_state)
-                    + item.weight * (future_soft - soft_state)
+                    + weight * (future_value - value_state)
+                    + weight * (future_soft - soft_state)
                 )
-                running += contribution
+
+            base_contribution: dict[int, float] = {}
+            for bin_key, item in bins.items():
+                base_contribution[bin_key] = contribution(
+                    item.grid_delta_p,
+                    item.delta_kwh,
+                    item.weight,
+                )
+            base_suffix = [0.0] * (maximum + 2)
+            running = 0.0
+            for threshold in range(maximum, -1, -1):
+                running += base_contribution.get(threshold, 0.0)
+                base_suffix[threshold] = running
+
+            best_delta = 0.0
+            best_floor: Optional[int] = None
+            best_gate: Optional[int] = None
+            present_low = sorted(bins)
+            for floor in range(minimum, maximum + 1):
+                floor_info = floors.get(floor)
+                if floor_info is None:
+                    continue
+                delta_floor = floor_info["delta_kwh"]
+                floor_position = self._position_after_delta(
+                    state, delta_floor, exogenous_steps
+                )
+                floor_future = self._value_at_position(
+                    policy_next, floor_position
+                )
+                floor_soft = self._soft_soc_penalty_at_position(
+                    floor_position, slot
+                )
+                floor_constant = (
+                    abs(delta_floor)
+                    * self.degradation_p_per_kwh
+                    + (floor_future - value_state)
+                    + (floor_soft - soft_state)
+                )
+                running = (
+                    base_suffix[floor] if floor <= maximum else 0.0
+                )
                 if running < best_delta - 1e-12:
                     best_delta = running
-                    best_key = key
-            if best_key is None:
+                    best_floor = floor
+                    best_gate = floor
+                for bin_key in reversed(present_low):
+                    if bin_key >= floor:
+                        continue
+                    item = bins[bin_key]
+                    forced_grid = floor_info["forced_grid"].get(
+                        bin_key, 0.0
+                    )
+                    running += forced_grid + (
+                        item.weight * floor_constant
+                    )
+                    if running < best_delta - 1e-12:
+                        best_delta = running
+                        best_floor = floor
+                        best_gate = bin_key
+            if best_floor is None or best_gate is None:
                 return None
-            active = [
-                bins[key]
-                for key in sorted(bins)
-                if key >= best_key
+            floor_info = floors[best_floor]
+            active: list[dict] = []
+            for bin_key in sorted(bins):
+                if bin_key >= best_floor:
+                    item = bins[bin_key]
+                    active.append(
+                        {
+                            "weight": item.weight,
+                            "delta_kwh": item.delta_kwh,
+                            "grid_delta_p": item.grid_delta_p,
+                            "signed_current_a": item.signed_current_a,
+                            "signed_ac_kw": item.signed_ac_kw,
+                        }
+                    )
+            low_keys = [
+                bin_key
+                for bin_key in bins
+                if best_gate <= bin_key < best_floor
             ]
-            return best_key, active, best_delta
+            if low_keys:
+                low_weight = sum(
+                    bins[bin_key].weight for bin_key in low_keys
+                )
+                low_grid = sum(
+                    floor_info["forced_grid"].get(bin_key, 0.0)
+                    for bin_key in low_keys
+                )
+                active.append(
+                    {
+                        "weight": low_weight,
+                        "delta_kwh": floor_info["delta_kwh"],
+                        "grid_delta_p": low_grid,
+                        "signed_current_a": floor_info[
+                            "signed_current_a"
+                        ],
+                        "signed_ac_kw": floor_info["signed_ac_kw"],
+                    }
+                )
+            return {
+                "gate_key": best_gate,
+                "floor_current_a": float(best_floor),
+                "active": active,
+            }
 
-        charge_pick = choose(charge_bins, charge_allowed)
-        discharge_pick = choose(discharge_bins, discharge_allowed)
+        charge_pick = choose(charge_data, charge_allowed)
+        discharge_pick = choose(discharge_data, discharge_allowed)
         if charge_pick is None and discharge_pick is None:
             return None
-        active: list[_GeneralBin] = []
+        active: list[dict] = []
         if charge_pick is not None:
-            active.extend(charge_pick[1])
+            active.extend(charge_pick["active"])
         if discharge_pick is not None:
-            active.extend(discharge_pick[1])
+            active.extend(discharge_pick["active"])
         if not active:
             return None
-        active_weight = sum(item.weight for item in active)
+        active_weight = sum(item["weight"] for item in active)
         net_stored = sum(
-            item.weight * item.delta_kwh for item in active
+            item["weight"] * item["delta_kwh"] for item in active
         )
         delta_soc = net_stored / self.capacity_kwh * 100.0
         steps = int(round(delta_soc / self.soc_step_percent))
         degradation = (
             sum(
-                item.weight * abs(item.delta_kwh)
+                item["weight"] * abs(item["delta_kwh"])
                 for item in active
             )
             * self.degradation_p_per_kwh
         )
         cost_p = (
             idle_cost
-            + sum(item.grid_delta_p for item in active)
+            + sum(item["grid_delta_p"] for item in active)
             + degradation
         )
         outcomes = [
-            (item.weight, item.delta_kwh) for item in active
+            (item["weight"], item["delta_kwh"]) for item in active
         ]
         remaining_weight = total_weight - active_weight
         if remaining_weight > 1e-12:
@@ -2060,19 +2220,35 @@ class DpPlanner:
         charge_gate_w = (
             None
             if charge_pick is None
-            else float(charge_pick[0]) * self.voltage_v
+            else float(charge_pick["gate_key"]) * self.voltage_v
         )
         discharge_gate_w = (
             None
             if discharge_pick is None
-            else float(discharge_pick[0]) * self.voltage_v
+            else float(discharge_pick["gate_key"]) * self.voltage_v
+        )
+        charge_floor = (
+            None
+            if charge_pick is None
+            else float(charge_pick["floor_current_a"])
+        )
+        discharge_floor = (
+            None
+            if discharge_pick is None
+            else float(discharge_pick["floor_current_a"])
         )
         average_current = (
-            sum(item.weight * item.signed_current_a for item in active)
+            sum(
+                item["weight"] * item["signed_current_a"]
+                for item in active
+            )
             / active_weight
         )
         average_ac = (
-            sum(item.weight * item.signed_ac_kw for item in active)
+            sum(
+                item["weight"] * item["signed_ac_kw"]
+                for item in active
+            )
             / total_weight
         )
         legacy_gate = (
@@ -2094,16 +2270,18 @@ class DpPlanner:
             cost_p=cost_p,
             session=slot.session,
             current_min_a=min(
-                item.signed_current_a for item in active
+                item["signed_current_a"] for item in active
             ),
             current_max_a=max(
-                item.signed_current_a for item in active
+                item["signed_current_a"] for item in active
             ),
             follow=True,
             gate_w=legacy_gate,
             outcomes=tuple(outcomes),
             charge_gate_w=charge_gate_w,
             discharge_gate_w=discharge_gate_w,
+            charge_floor_current_a=charge_floor,
+            discharge_floor_current_a=discharge_floor,
             comfort_from_outcomes=True,
             exogenous_steps=exogenous_steps,
         )

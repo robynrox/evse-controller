@@ -71,6 +71,13 @@ def test_general_arc_labels_show_the_derived_gates():
         {
             "kind": "general_discharge",
             "discharge_gate_w": 960.0,
+            "discharge_floor_current_a": 4.0,
+        }
+    ) == "Cover house 4A from 960W (~4A)"
+    assert action_label(
+        {
+            "kind": "general_discharge",
+            "discharge_gate_w": 960.0,
         }
     ) == "Cover house from 960W (~4A)"
     assert action_label(

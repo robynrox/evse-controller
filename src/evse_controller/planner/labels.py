@@ -129,30 +129,60 @@ def action_label(
         gate = _number(action.get("charge_gate_w"))
         if gate is None:
             gate = _number(action.get("gate_w"))
+        floor = _number(action.get("charge_floor_current_a"))
+        floor_text = (
+            f" {floor:.0f}A" if floor is not None else ""
+        )
         text = _gate_value_text(gate, slot_input)
-        return f"Harvest surplus{text}" if text else "Harvest surplus"
+        return (
+            f"Harvest surplus{floor_text}{text}"
+            if text
+            else f"Harvest surplus{floor_text}".rstrip()
+        )
 
     if kind == "general_discharge":
         gate = _number(action.get("discharge_gate_w"))
         if gate is None:
             gate = _number(action.get("gate_w"))
+        floor = _number(action.get("discharge_floor_current_a"))
+        floor_text = (
+            f" {floor:.0f}A" if floor is not None else ""
+        )
         text = _gate_value_text(gate, slot_input)
-        return f"Cover house{text}" if text else "Cover house"
+        return (
+            f"Cover house{floor_text}{text}"
+            if text
+            else f"Cover house{floor_text}".rstrip()
+        )
 
     if kind == "general_bidirectional":
         charge_gate = _number(action.get("charge_gate_w"))
         discharge_gate = _number(action.get("discharge_gate_w"))
+        charge_floor = _number(action.get("charge_floor_current_a"))
+        discharge_floor = _number(
+            action.get("discharge_floor_current_a")
+        )
         charge_text = _gate_value_text(charge_gate, slot_input)
         discharge_text = _gate_value_text(
             discharge_gate, slot_input
         )
+        charge_label = (
+            f" solar {charge_floor:.0f}A"
+            if charge_floor is not None
+            else " solar"
+        )
+        discharge_label = (
+            f" house {discharge_floor:.0f}A"
+            if discharge_floor is not None
+            else " house"
+        )
         return (
             "Bidir"
-            + (f" solar{charge_text}" if charge_text else "")
+            + (charge_label + charge_text if charge_text else charge_label)
             + (
-                f" house{discharge_text}"
+                discharge_label + discharge_text
                 if discharge_text
-                else ""
+                else discharge_label
             )
         )
 

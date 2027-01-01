@@ -369,13 +369,14 @@ def test_general_arc_skips_low_surplus_and_picks_profitable_threshold():
     assert action.kind == "general_charge"
     assert action.current_min_a == pytest.approx(6.0)
     assert action.current_max_a == pytest.approx(6.0)
-    assert action.charge_gate_w == pytest.approx(1440.0)
+    assert action.charge_gate_w == pytest.approx(720.0)
+    assert action.charge_floor_current_a == pytest.approx(3.0)
     assert action.discharge_gate_w is None
     result = p.plan([sample_slot], 50.0)
     assert result.actions[0].kind == action.kind
-    assert result.actions[0].charge_gate_w == pytest.approx(1440.0)
+    assert result.actions[0].charge_gate_w == pytest.approx(720.0)
     assert p.options(policy, 0, 100)[0].charge_gate_w == pytest.approx(
-        1440.0
+        720.0
     )
 
 
@@ -403,8 +404,10 @@ def test_general_arc_combines_charge_and_discharge_thresholds():
     action = policy.cells[0][100].action
 
     assert action.kind == "general_bidirectional"
-    assert action.charge_gate_w == pytest.approx(1440.0)
-    assert action.discharge_gate_w == pytest.approx(1200.0)
+    assert action.charge_gate_w == pytest.approx(720.0)
+    assert action.discharge_gate_w == pytest.approx(720.0)
+    assert action.charge_floor_current_a == pytest.approx(3.0)
+    assert action.discharge_floor_current_a == pytest.approx(3.0)
     assert action.current_min_a < 0 < action.current_max_a
     assert action.charge_gate_w is not None
     assert action.discharge_gate_w is not None
@@ -433,8 +436,53 @@ def test_general_arc_discharge_skips_low_load_outcomes():
     action = result.actions[0]
 
     assert action.kind == "general_discharge"
-    assert action.discharge_gate_w == pytest.approx(960.0)
+    assert action.discharge_gate_w == pytest.approx(720.0)
+    assert action.discharge_floor_current_a == pytest.approx(3.0)
     assert action.charge_gate_w is None
+    assert action.current_min_a == pytest.approx(-4.0)
+    assert action.current_max_a == pytest.approx(-4.0)
+
+
+def test_general_arc_floor_can_force_an_intermediate_current():
+    """A floor above the load-required current can beat both min and max."""
+    from datetime import datetime
+
+    from evse_controller.tariffs.octopus.battery_efficiency import (
+        BatteryEfficiencyModel,
+    )
+
+    p = DpPlanner(
+        efficiency_model=BatteryEfficiencyModel(),
+        capacity_kwh=47.265,
+        soc_step_percent=0.1,
+        min_current_a=3.0,
+        charge_cap_percent=97.0,
+        protection_floor_percent=25.0,
+        discharge_floor_percent=25.0,
+        target_soc_percent=None,
+        terminal_energy_value_p_per_kwh=20.0,
+        voltage_v=240.0,
+        general_arcs=True,
+        fixed_discharge_max_only=True,
+    )
+    sample_slot = PlannerSlot(
+        start=datetime(2027, 1, 1, 12),
+        slot=24,
+        import_p=32.26,
+        export_p=10.0,
+        load_kw=0.95,
+        load_samples=((0.95, 1.0),),
+        max_charge_current_a=16.0,
+        max_discharge_current_a=16.0,
+        follow_conservative_gate_w=0.0,
+        follow_aggressive_gate_w=0.0,
+    )
+    policy = p.policy([sample_slot], 55.0)
+    action = policy.cells[0][550].action
+
+    assert action.kind == "general_discharge"
+    assert action.discharge_floor_current_a == pytest.approx(4.0)
+    assert action.discharge_gate_w == pytest.approx(720.0)
     assert action.current_min_a == pytest.approx(-4.0)
     assert action.current_max_a == pytest.approx(-4.0)
 
