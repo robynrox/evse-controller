@@ -249,14 +249,17 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
                         if expected_ocpp
                         else ""
                     )
-                    if overrun >= 1.0:
+                    if overrun >= 1.0 and not expected_ocpp:
                         warning(
                             "Wallbox thread loop overrun by "
-                            f"{overrun:.3f} seconds{suffix}"
+                            f"{overrun:.3f} seconds"
                         )
                     else:
                         debug(
-                            "Wallbox thread minor overrun by "
+                            "Wallbox thread loop overrun by "
+                            f"{overrun:.3f} seconds{suffix}"
+                            if overrun >= 1.0
+                            else "Wallbox thread minor overrun by "
                             f"{overrun:.3f} seconds{suffix}"
                         )
                     loop_start_time = time.time()
@@ -358,12 +361,19 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
             time_since_ocpp_change = current_time - self._last_ocpp_change_time
             return time_since_ocpp_change < self._ocpp_delay_duration
 
+    def _ocpp_transition_expected_locked(self) -> bool:
+        """OCPP-handoff test; caller already holds ``_state_lock``."""
+        return (
+            self._state.evse_state == EvseState.FREERUN
+            or time.time() - self._last_ocpp_change_time
+            < self._ocpp_delay_duration
+        )
+
     def _ocpp_transition_expected(self) -> bool:
         """Whether transient Modbus trouble is expected from an OCPP handoff."""
         try:
             with self._state_lock:
-                in_freerun = self._state.evse_state == EvseState.FREERUN
-            return in_freerun or self.is_in_ocpp_delay()
+                return self._ocpp_transition_expected_locked()
         except Exception:
             return False
 
@@ -1081,17 +1091,17 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
             suffix = (
                 " (expected during OCPP transition)" if expected else ""
             )
-            warning(
-                f"WALLBOX Modbus communication failed{suffix}: {exc}"
-            )
+            message = f"WALLBOX Modbus communication failed{suffix}: {exc}"
+            (info if expected else warning)(message)
         elif count == self._reset_attempt_threshold or count % 100 == 0:
             suffix = (
                 "; expected during OCPP transition" if expected else ""
             )
-            warning(
-                f"WALLBOX Modbus still failing "
+            message = (
+                "WALLBOX Modbus still failing "
                 f"({count} consecutive errors{suffix}): {exc}"
             )
+            (info if expected else warning)(message)
         else:
             suffix = (
                 "; expected during OCPP transition" if expected else ""
@@ -1256,11 +1266,20 @@ class WallboxThread(threading.Thread, EvseThreadInterface):
                     self._state.evse_state = new_state
                     if new_state != previous_state:
                         if new_state in DISCONNECTED_STATES:
-                            warning(
+                            expected_ocpp = (
+                                self._ocpp_transition_expected_locked()
+                            )
+                            suffix = (
+                                " (expected during OCPP transition)"
+                                if expected_ocpp
+                                else ""
+                            )
+                            message = (
                                 f"WALLBOX state {previous_state.name} -> "
                                 f"{new_state.name} (raw {state_reg}, "
-                                f"battery {battery_reg}%)"
+                                f"battery {battery_reg}%){suffix}"
                             )
+                            (info if expected_ocpp else warning)(message)
                         else:
                             info(
                                 f"WALLBOX state {previous_state.name} -> "
