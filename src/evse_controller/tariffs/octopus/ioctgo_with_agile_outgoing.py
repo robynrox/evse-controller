@@ -1636,21 +1636,50 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         except (TypeError, ValueError):
             return None
 
+    def _dp_guard_soc(self, state) -> Optional[float]:
+        """SoC for the hard DP guards.
+
+        A valid BMS report is authoritative, including when it disagrees with
+        the model.  While the BMS register is invalid (commonly -1 at startup
+        until a current is applied), fall back to the continuous SoC estimate
+        the planner is already using so the guard does not deadlock the very
+        action that would make the BMS report valid.  With neither available
+        the guard returns None and directional actions remain blocked.
+        """
+        battery = getattr(state, "battery_level", -1)
+        try:
+            reported = float(battery)
+        except (TypeError, ValueError):
+            reported = -1.0
+        if math.isfinite(reported) and reported >= 0.0:
+            return reported
+        estimator = self._soc_estimator
+        if estimator is None:
+            return None
+        try:
+            estimate = float(estimator.soc_percent)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(estimate) or not 0.0 <= estimate <= 100.0:
+            return None
+        return estimate
+
     def _dp_action_blocked(self, state, action: Mapping[str, Any]) -> bool:
         """Return True when a DP action would cross a hard SoC guard."""
         kind = str(action.get("kind") or "")
-        battery_level = getattr(state, "battery_level", -1)
+        guard_soc = self._dp_guard_soc(state)
         # Check the actual reported SoC, not only the projection-derived
         # ``_discharge_inhibited`` flag.  A retained or estimator-based DP
         # plan can otherwise command discharge while the pack is already at
-        # or below the absolute floor.
+        # or below the absolute floor.  When the BMS is temporarily invalid,
+        # use the planner's model estimate instead of blocking every action.
         charge_blocked = (
-            battery_level < 0
-            or battery_level >= self.charge_cap_percent()
+            guard_soc is None
+            or guard_soc >= self.charge_cap_percent()
         )
         discharge_blocked = (
-            battery_level < 0
-            or battery_level <= self.hard_floor_soc()
+            guard_soc is None
+            or guard_soc <= self.hard_floor_soc()
             or self._discharge_inhibited
         )
         if kind in ("charge", "general_charge", "follow_solar"):

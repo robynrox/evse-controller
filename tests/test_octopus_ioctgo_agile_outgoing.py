@@ -8115,6 +8115,88 @@ class TestShadowPlannerAndEstimator:
         )
 
     @staticmethod
+    def _general_discharge_action_run(tariff) -> dict:
+        today = tariff.get_current_datetime().date().isoformat()
+        return {
+            "day": today,
+            "slot": 24,
+            "actions": [
+                {
+                    "slot": 24,
+                    "kind": "general_discharge",
+                    "current_min_a": 3.0,
+                    "current_max_a": 16.0,
+                    "discharge_floor_current_a": 5.0,
+                    "discharge_gate_w": 1200.0,
+                }
+            ],
+            "inputs": [{"slot": 24}],
+        }
+
+    def test_general_arc_guard_uses_model_soc_when_bms_unknown(
+        self, tmp_path, monkeypatch
+    ):
+        from evse_controller.planner.soc_estimator import SocEstimator
+
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_hist")
+        tariff._soc_estimator = SocEstimator(
+            35.0,
+            capacity_kwh=tariff.SOC_CAPACITY_KWH,
+            at=tariff.get_current_datetime(),
+        )
+        tariff._last_shadow_slot = 24
+        tariff._last_shadow_run = self._general_discharge_action_run(tariff)
+        tariff._discharge_inhibited = False
+        monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
+
+        result = tariff.get_control_state(create_test_state(-1), 12 * 60)
+
+        assert result[0] == ControlState.LOAD_FOLLOW_DISCHARGE
+        assert tariff._last_dp_action["kind"] == "general_discharge"
+        assert tariff._dp_guard_soc(create_test_state(-1)) == pytest.approx(
+            35.0
+        )
+
+    def test_general_arc_guard_blocks_model_soc_below_floor(
+        self, tmp_path, monkeypatch
+    ):
+        from evse_controller.planner.soc_estimator import SocEstimator
+
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_hist")
+        tariff._soc_estimator = SocEstimator(
+            10.0,
+            capacity_kwh=tariff.SOC_CAPACITY_KWH,
+            at=tariff.get_current_datetime(),
+        )
+        tariff._last_shadow_slot = 24
+        tariff._last_shadow_run = self._general_discharge_action_run(tariff)
+        tariff._discharge_inhibited = False
+        monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
+
+        result = tariff.get_control_state(create_test_state(-1), 12 * 60)
+
+        assert result[0] == ControlState.DORMANT
+        assert tariff._last_dp_action is None
+        assert (
+            tariff.learning_preview_label()
+            == "DP action stopped by SoC guard"
+        )
+
+    @staticmethod
     def _cells_by_soc(
         split_soc,
         *,
