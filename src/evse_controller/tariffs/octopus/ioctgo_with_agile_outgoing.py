@@ -776,6 +776,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._dp_requirements_signature = None
         self._dp_slot_stop_reached = False
         self._last_dp_blocked = False
+        self._last_dp_blocked_reason = None
+        self._dp_plan_building = False
         self._last_live_override = None
         self._tail_value_model = None
         self._active_tail_model = None
@@ -931,6 +933,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             self._last_dp_action = None
             self._clear_dp_slot_action()
             self._last_dp_blocked = False
+            self._last_dp_blocked_reason = None
             # A changed arc set changes the selected plan.  Give the control
             # loop time to rebuild it before an idle OCPP handoff can arm.
             self._mode_changed_at = self.get_current_datetime()
@@ -984,6 +987,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             self._clear_dp_slot_action()
         self._last_dp_action = None
         self._last_dp_blocked = False
+        self._last_dp_blocked_reason = None
         self._last_live_override = None
         info(f"IOCTGO_AGILEOUT: Learning mode set to {value}")
         return value
@@ -1006,6 +1010,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._dp_control_context = None
         self._dp_requirements_signature = None
         self._last_dp_blocked = False
+        self._last_dp_blocked_reason = None
         self._soc_estimator = None
         self._last_reported_soc = None
         self._last_estimator_at = None
@@ -1120,6 +1125,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._last_dp_action = None
         self._clear_dp_slot_action()
         self._last_dp_blocked = False
+        self._last_dp_blocked_reason = None
         # Re-anchor the estimator to the measured return SoC; do not plan
         # from a pre-trip estimate.
         self._soc_estimator = None
@@ -1647,15 +1653,18 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             or battery_level <= self.hard_floor_soc()
             or self._discharge_inhibited
         )
-        if kind in ("charge", "follow_solar"):
+        if kind in ("charge", "general_charge", "follow_solar"):
             return charge_blocked
         if kind in (
             "discharge",
+            "general_discharge",
             "follow_house_conservative",
             "follow_house_aggressive",
         ) or kind.startswith("follow_house_floor"):
             return discharge_blocked
-        if kind.startswith("follow_bidirectional"):
+        if kind.startswith("follow_bidirectional") or (
+            kind == "general_bidirectional"
+        ):
             return charge_blocked or discharge_blocked
         return False
 
@@ -1845,8 +1854,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
     ) -> bool:
         """Apply the current DP action's load-following ranges.
 
-        Returns True when a DP action was applied.  False means the caller
-        should fall through to the heuristic configuration.
+        Returns True when a DP action was applied.  False means the DP is
+        paused or the action is unavailable; control mode must not configure
+        heuristic ranges in that case.
         """
         action = self._last_dp_action
         if not action or action.get("slot") != int(dayMinute) // 30:
@@ -2065,15 +2075,23 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 if target is not None:
                     return f"DP: Charge stopped at {target:.0f}%"
                 return "DP: Charge stopped at SoC target"
-            if self._last_dp_blocked:
-                if self._dp_slot_action is not None:
-                    return "DP action stopped by SoC guard"
-                return "Heuristic fallback for this slot"
             run = self._selected_dp_run()
+            if self._dp_plan_building and run is None:
+                return "DP: initial plan building, paused"
+            if (
+                self._last_dp_blocked
+                and self._last_dp_blocked_reason == "guard"
+            ):
+                return "DP action stopped by SoC guard"
+            if (
+                self._last_dp_blocked
+                and self._last_dp_blocked_reason == "error"
+            ):
+                return "DP: control error, paused"
             if run is None:
-                return "No DP plan — heuristic fallback"
+                return "DP: plan unavailable, paused"
             if not self._dp_run_usable(run, slot, now):
-                return "DP plan stale — heuristic fallback"
+                return "DP: plan stale, paused"
             # In a control mode the actuator follows the live policy lookup,
             # which can differ from the recorded run path as the SoC estimate
             # moves.  Show the live action so the dashboard cannot claim an
@@ -2088,7 +2106,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             else:
                 action = self._dp_action_for_slot(run, slot, now.date())
             if action is None:
-                return "No DP action — heuristic fallback"
+                return "DP: no action for this slot, paused"
             prefix = "DP: "
             append_component = False
         else:
@@ -4509,6 +4527,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         # transient model/weather failure must not drop control to the
         # heuristic and cause an OCPP off/on at a slot boundary.
 
+        self._dp_plan_building = True
         try:
             plan_started = time_module.perf_counter()
             slot_start = now.replace(
@@ -4759,6 +4778,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             )
         except Exception as exc:  # a shadow plan must never break control
             warning(f"IOCTGO_AGILEOUT: Shadow DP plan failed: {exc}")
+        finally:
+            self._dp_plan_building = False
 
     def shadow_planner_spec(
         self,
@@ -11727,8 +11748,8 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
 
         The heuristic is always evaluated first so its observer history and
         export plan stay warm.  In a control mode the DP action then replaces
-        the actuator tuple.  If the DP plan is unavailable or fails, the
-        heuristic result is the fallback.
+        the actuator tuple.  If the DP plan is unavailable or fails, control
+        pauses (DORMANT); the heuristic never takes over the actuator.
         """
         previous = self._decision_snapshot
         self._note_dp_control_context(state)
@@ -11766,26 +11787,40 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         if not self._dp_control_enabled:
             return result
         # A missing or failed DP plan must leave no stale action behind for
-        # set_home_demand_levels(); the heuristic result is the fallback.
+        # set_home_demand_levels() and must not hand control to the
+        # heuristic.  Pause until the DP can provide an action.
         self._last_dp_action = None
         self._last_dp_blocked = False
+        self._last_dp_blocked_reason = None
         try:
             current_slot = int(dayMinute) // 30
             self._shadow_plan(state, current_slot, now)
             dp_result = self._dp_control_result(state, dayMinute)
         except Exception as exc:
             warning(
-                "IOCTGO_AGILEOUT: DP control failed; using the heuristic: "
+                "IOCTGO_AGILEOUT: DP control failed; pausing: "
                 f"{exc}"
             )
+            self._last_dp_action = None
             self._last_dp_blocked = True
-            return result
-        if dp_result is None:
-            debug(
-                "IOCTGO_AGILEOUT: DP action unavailable; using the heuristic"
+            self._last_dp_blocked_reason = "error"
+            return (
+                ControlState.DORMANT,
+                None,
+                None,
+                "DP: control error, paused",
             )
+        if dp_result is None:
+            debug("IOCTGO_AGILEOUT: DP action unavailable; pausing")
+            self._last_dp_action = None
             self._last_dp_blocked = True
-            return result
+            self._last_dp_blocked_reason = "unavailable"
+            return (
+                ControlState.DORMANT,
+                None,
+                None,
+                "DP: plan unavailable, paused",
+            )
         action = self._last_dp_action
         if self._dp_slot_stop_reached:
             slot_action = self._dp_slot_action or {}
@@ -11837,10 +11872,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         if action and self._dp_action_blocked(state, action):
             debug(
                 "IOCTGO_AGILEOUT: DP action blocked by the SoC guard; "
-                "stopping rather than switching to the heuristic"
+                "pausing rather than switching to the heuristic"
             )
             self._last_dp_action = None
             self._last_dp_blocked = True
+            self._last_dp_blocked_reason = "guard"
             return (
                 ControlState.DORMANT,
                 None,
@@ -13216,7 +13252,18 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 evseController, state, dayMinute
             ):
                 self._record_live_action(state, dayMinute)
-                return
+            elif self._last_dp_action is not None:
+                # The action was selected but cannot be configured safely
+                # (for example a missing gate).  Close both ranges rather
+                # than leaving the mode's default follow range or falling
+                # back to the heuristic.
+                evseController.setChargeCurrentRange(0, 0)
+                evseController.setDischargeCurrentRange(0, 0)
+            # DP control never falls through to the heuristic ranges.  A
+            # missing or blocked action is handled by get_control_state()
+            # pausing the actuator; leaving the ranges as DORMANT set them is
+            # safer than configuring an unrelated heuristic follow mode.
+            return
 
         battery_level = state.battery_level
         current_slot = dayMinute // 30
@@ -13598,10 +13645,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         * ``control_hist`` / ``control_comp`` use the selected DP run.  A
           slot is idle only when the DP would actually leave the Wallbox
           idle.  The previous plan is retained while a new one is computed,
-          so a slot boundary does not release and re-arm OCPP.  If the DP
-          action is rejected and the heuristic is actually driving the slot,
-          the heuristic's idle plan is used instead.  If neither plan has an
-          idle action for the current slot, the window is ``None``.
+          so a slot boundary does not release and re-arm OCPP.  If the DP is
+          paused or has no idle action for the current slot, the window is
+          ``None``.
         * ``off`` / ``preview`` use the heuristic export plan, which is what
           the live heuristic executes.
 
@@ -13616,17 +13662,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         if self.idle_ocpp_settle_remaining(now) > 0:
             return None
         if self._dp_control_enabled:
-            window = self._dp_idle_window(now)
-            if window is not None:
-                return window
-            # If the DP action was rejected and the controller is actually
-            # running the heuristic for this slot, the heuristic decision is
-            # the effective actuator owner.  Allow an idle run on that plan
-            # too, rather than suppressing OCPP merely because the DP could
-            # not provide an action.
-            if self._last_dp_blocked:
-                return self._export_plan_idle_window(now)
-            return None
+            return self._dp_idle_window(now)
         return self._export_plan_idle_window(now)
 
     def idle_ocpp_plan_ready(
@@ -13646,22 +13682,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                 or bool(self._planned_slot_actions)
             )
         run = self._selected_dp_run()
-        if self._dp_run_usable(run, current_slot, now):
-            return True
-        # A fallback heuristic only counts as a usable plan once it has
-        # actually produced a plan from a known SoC for the current slot.
-        # The blocked flag can be set by the first failed DP attempt after
-        # restart while SoC is still unknown, before any fallback plan exists;
-        # treating that as ready releases a restored idle OCPP handoff and
-        # re-arms it when the DP plan arrives.
-        return (
-            self._last_dp_blocked
-            and plan_known
-            and (
-                self._last_plan_slot == current_slot
-                or bool(self._planned_slot_actions)
-            )
-        )
+        return self._dp_run_usable(run, current_slot, now)
 
     @staticmethod
     def _idle_run_window(

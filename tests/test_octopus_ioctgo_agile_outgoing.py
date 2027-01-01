@@ -7959,8 +7959,12 @@ class TestShadowPlannerAndEstimator:
 
         result = tariff.get_control_state(create_test_state(60), 12 * 60)
 
-        assert not str(result[3]).startswith("DP:")
+        assert result[0] == ControlState.DORMANT
+        assert result[1] is None
+        assert result[2] is None
+        assert result[3] == "DP: plan unavailable, paused"
         assert tariff._last_dp_action is None
+        assert tariff.learning_preview_label() == "DP: plan stale, paused"
 
     def test_dp_discharge_is_blocked_at_the_absolute_floor(
         self, tmp_path, monkeypatch
@@ -8067,6 +8071,48 @@ class TestShadowPlannerAndEstimator:
 
         assert not str(result[3]).startswith("DP:")
         assert tariff._last_dp_action is None
+
+    def test_general_arc_respects_the_actual_soc_guard(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_hist")
+        today = tariff.get_current_datetime().date().isoformat()
+        tariff._last_shadow_slot = 24
+        tariff._last_shadow_run = {
+            "day": today,
+            "slot": 24,
+            "actions": [
+                {
+                    "slot": 24,
+                    "kind": "general_discharge",
+                    "current_min_a": 3.0,
+                    "current_max_a": 16.0,
+                    "discharge_floor_current_a": 5.0,
+                    "discharge_gate_w": 1200.0,
+                }
+            ],
+            "inputs": [{"slot": 24}],
+        }
+        tariff._discharge_inhibited = False
+        monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
+
+        result = tariff.get_control_state(create_test_state(16), 12 * 60)
+
+        assert result[0] == ControlState.DORMANT
+        assert result[1] is None
+        assert result[2] is None
+        assert tariff._last_dp_action is None
+        assert (
+            tariff.learning_preview_label()
+            == "DP action stopped by SoC guard"
+        )
 
     @staticmethod
     def _cells_by_soc(
@@ -8739,7 +8785,7 @@ class TestShadowPlannerAndEstimator:
         assert result[2] == 5
         assert result[3] == "DP: Discharge 5A"
 
-    def test_control_mode_falls_back_without_a_dp_plan(
+    def test_control_mode_pauses_without_a_dp_plan(
         self, tmp_path, monkeypatch
     ):
         monkeypatch.setattr(
@@ -8762,8 +8808,79 @@ class TestShadowPlannerAndEstimator:
 
         result = tariff.get_control_state(create_test_state(60), 12 * 60)
 
-        assert not str(result[3]).startswith("DP:")
+        assert result[0] == ControlState.DORMANT
+        assert result[1] is None
+        assert result[2] is None
+        assert result[3] == "DP: plan unavailable, paused"
         assert tariff._last_dp_action is None
+        assert (
+            tariff.learning_preview_label()
+            == "DP: plan unavailable, paused"
+        )
+
+    def test_control_mode_error_pauses_instead_of_heuristic(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff._history.set_directory(tmp_path / "history")
+        tariff.set_learning_mode("control_hist")
+        monkeypatch.setattr(tariff, "_shadow_plan", lambda *args: None)
+        monkeypatch.setattr(
+            tariff,
+            "_dp_control_result",
+            lambda *args: (_ for _ in ()).throw(
+                RuntimeError("planner failed")
+            ),
+        )
+
+        result = tariff.get_control_state(create_test_state(60), 12 * 60)
+
+        assert result[0] == ControlState.DORMANT
+        assert result[1] is None
+        assert result[2] is None
+        assert result[3] == "DP: control error, paused"
+        assert tariff._last_dp_action is None
+        assert (
+            tariff.learning_preview_label()
+            == "DP: control error, paused"
+        )
+
+    def test_initial_plan_building_label_is_paused(self):
+        tariff = _build_tariff()
+        tariff.set_learning_mode("control_hist")
+        tariff._shadow_enabled = True
+        tariff._last_shadow_run = None
+        tariff._dp_plan_building = True
+
+        assert (
+            tariff.learning_preview_label()
+            == "DP: initial plan building, paused"
+        )
+
+    def test_dp_control_does_not_configure_heuristic_ranges(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(
+            IOctGoWithAgileOutgoingTariff,
+            "ENABLE_SHADOW_PLANNER",
+            True,
+        )
+        tariff = _build_tariff()
+        tariff.set_learning_mode("control_hist")
+        tariff.SMART_OCPP_OPERATION = False
+        tariff._last_dp_action = None
+        controller = Mock()
+
+        tariff.set_home_demand_levels(
+            controller, create_test_state(60), 12 * 60
+        )
+
+        assert controller.mock_calls == []
 
     def test_dp_follow_action_sets_the_load_follow_ranges(
         self, tmp_path, monkeypatch
@@ -10009,7 +10126,7 @@ class TestIdleOcppWindow:
         assert window[0].strftime("%H:%M") == "12:00"
         assert window[1].strftime("%H:%M") == "13:00"
 
-    def test_dp_fallback_uses_the_heuristic_idle_window(
+    def test_dp_blocked_does_not_use_the_heuristic_idle_window(
         self, agile_tariff, monkeypatch
     ):
         monkeypatch.setattr(config, "OCPP_IDLE_ENABLED", True)
@@ -10025,11 +10142,7 @@ class TestIdleOcppWindow:
             hour=12, minute=5, second=0, microsecond=0
         )
 
-        window = agile_tariff.idle_ocpp_window(now)
-
-        assert window is not None
-        assert window[0].strftime("%H:%M") == "12:00"
-        assert window[1].strftime("%H:%M") == "13:00"
+        assert agile_tariff.idle_ocpp_window(now) is None
 
     def test_dp_mode_does_not_hand_off_a_non_idle_action(
         self, agile_tariff, monkeypatch
@@ -10099,8 +10212,8 @@ class TestIdleOcppWindow:
         agile_tariff._last_dp_blocked = False
         assert agile_tariff.idle_ocpp_plan_ready(now) is False
 
-        # A restart's first blocked DP attempt with unknown SoC sets the
-        # blocked flag before any heuristic plan exists; it must stay pending.
+        # A paused DP is not ready even when a heuristic plan exists: the
+        # heuristic no longer drives a control mode.
         agile_tariff._last_dp_blocked = True
         agile_tariff._last_plan_slot = -1
         agile_tariff._last_plan_soc = -1
@@ -10111,9 +10224,10 @@ class TestIdleOcppWindow:
         agile_tariff._last_plan_slot = -1
         agile_tariff._last_plan_soc = 29.0
         agile_tariff._planned_slot_actions = {24: "charge"}
-        assert agile_tariff.idle_ocpp_plan_ready(now) is True
+        assert agile_tariff.idle_ocpp_plan_ready(now) is False
         agile_tariff._last_dp_blocked = False
         agile_tariff._planned_slot_actions = {}
+        assert agile_tariff.idle_ocpp_plan_ready(now) is False
 
         agile_tariff._last_component_shadow_run = self._dp_run(
             agile_tariff, 24, idle_slots={24}
