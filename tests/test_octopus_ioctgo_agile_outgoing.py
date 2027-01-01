@@ -6396,6 +6396,37 @@ class TestShadowPlannerAndEstimator:
             create_test_state(64), 12 * 60 + 30
         ) is not None
 
+    def test_restart_reuses_matching_recent_dp_plan(self, tmp_path):
+        fixed = _fixed_test_now().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        with patch.object(
+            IOctGoWithAgileOutgoingTariff, "_fetch_rates_async"
+        ):
+            first = _build_tariff(now=fixed)
+        today, profile_dir = self._prepare_shadow_tariff(
+            first, tmp_path
+        )
+        first.set_time_functions(datetime_func=lambda: fixed)
+        first.get_control_state(create_test_state(60), 12 * 60)
+        runs = first._history.runs_for_day(today)
+        assert len(runs) >= 1
+        assert runs[-1].get("plan_signature")
+
+        with patch.object(
+            IOctGoWithAgileOutgoingTariff, "_fetch_rates_async"
+        ):
+            second = _build_tariff(now=fixed)
+        second._shadow_enabled = True
+        second._history.set_directory(tmp_path / "history")
+        second._load_profile.set_directory(profile_dir)
+        second.set_time_functions(datetime_func=lambda: fixed)
+        second.get_control_state(create_test_state(60), 12 * 60)
+
+        assert len(second._history.runs_for_day(today)) == len(runs)
+        assert second._last_shadow_run is not None
+        assert second._last_shadow_run.get("ts") == runs[-1].get("ts")
+
     def test_shadow_plan_reruns_when_plan_no_longer_covers_slot(
         self, tmp_path
     ):

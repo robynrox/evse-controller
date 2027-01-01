@@ -755,6 +755,7 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
         self._last_shadow_slot = -1
         self._last_shadow_soc = None
         self._last_shadow_run = None
+        self._restored_plan_attempted_day = None
         self._shadow_force_replan = False
         self._last_component_shadow_run = None
         self._live_policy_cells = None
@@ -4299,6 +4300,99 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             )
         return tuple(sorted(rows, key=lambda row: (str(row[2]), row[0])))
 
+    @staticmethod
+    def _plan_signature_text(plan_signature) -> str:
+        return json.dumps(
+            plan_signature,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+
+    def _restore_recent_plan(
+        self,
+        now,
+        current_slot: int,
+        plan_signature,
+    ) -> bool:
+        """Load today's last matching DP run after a restart.
+
+        A restart must not re-solve a plan that is still valid: the solver
+        generation and the plan inputs must both match.  The recorded policy
+        path keeps the DP active immediately while the in-memory policy
+        surface is rebuilt later if the plan actually needs replacing.
+        """
+        if self._restored_plan_attempted_day == now.date():
+            return False
+        self._restored_plan_attempted_day = now.date()
+        day_text = now.date().isoformat()
+        signature_text = self._plan_signature_text(plan_signature)
+        try:
+            runs = self._history.runs_for_day(now.date())
+        except Exception as exc:
+            debug(f"IOCTGO_AGILEOUT: Could not inspect recent DP runs: {exc}")
+            return False
+        matching = []
+        for run in runs:
+            if not isinstance(run, dict):
+                continue
+            if run.get("day") != day_text:
+                continue
+            if run.get("solver_version") != SOLVER_VERSION:
+                continue
+            if run.get("plan_signature") != signature_text:
+                continue
+            if self._dp_action_for_slot(
+                run, current_slot, now.date()
+            ) is None:
+                continue
+            matching.append(run)
+        if not matching:
+            return False
+        baseline_runs = [
+            run
+            for run in matching
+            if str(run.get("load_source") or "") == "recorded"
+        ]
+        component_runs = [
+            run
+            for run in matching
+            if str(run.get("load_source") or "") == "component"
+        ]
+        baseline = (
+            max(baseline_runs, key=lambda run: str(run.get("ts") or ""))
+            if baseline_runs
+            else None
+        )
+        component = (
+            max(component_runs, key=lambda run: str(run.get("ts") or ""))
+            if component_runs
+            else None
+        )
+        if self._learning_mode == "control_comp" and component is None:
+            return False
+        if self._learning_mode != "control_comp" and baseline is None:
+            return False
+        if baseline is not None:
+            self._last_shadow_run = baseline
+        if component is not None:
+            self._last_component_shadow_run = component
+        selected = component if component is not None else baseline
+        if selected is not None:
+            self._last_shadow_slot = current_slot
+            try:
+                self._last_shadow_soc = float(
+                    selected.get("estimate_soc")
+                )
+            except (TypeError, ValueError):
+                self._last_shadow_soc = None
+        self._last_plan_signature = plan_signature
+        debug(
+            "IOCTGO_AGILEOUT: Restored recent DP plan "
+            f"from {selected.get('ts') if selected else 'history'}"
+        )
+        return True
+
     def _shadow_plan(self, state, current_slot: int, now) -> None:
         """Run the DP as an observer and record its plan.  Never actuate it."""
         if not self._shadow_enabled:
@@ -4365,6 +4459,11 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             forecast_signature,
             self._vehicle_model_signature(),
         )
+        self._restore_recent_plan(now, current_slot, plan_signature)
+        if self._last_plan_signature == plan_signature:
+            self._last_target_signature = target_signature
+            self._last_session_signature = session_signature
+            self._last_forecast_signature = forecast_signature
         covers_slot = (
             self._last_shadow_run is not None
             and self._dp_action_for_slot(
@@ -4555,6 +4654,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
             )
             run["trigger"] = trigger
             run["load_source"] = "recorded"
+            run["plan_signature"] = self._plan_signature_text(
+                plan_signature
+            )
             if readiness_info:
                 run["readiness"] = readiness_info
                 self._apply_readiness_target_to_run(run, readiness_info)
@@ -4606,6 +4708,9 @@ class IOctGoWithAgileOutgoingTariff(Tariff):
                     )
                     component_run["trigger"] = trigger
                     component_run["load_source"] = "component"
+                    component_run["plan_signature"] = (
+                        self._plan_signature_text(plan_signature)
+                    )
                     if component_readiness:
                         component_run["readiness"] = component_readiness
                         self._apply_readiness_target_to_run(
