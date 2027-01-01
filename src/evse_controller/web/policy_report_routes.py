@@ -84,10 +84,20 @@ def _fmt_action_current(
         "general_discharge",
         "general_bidirectional",
     ):
-        if minimum is not None and maximum is not None and minimum != maximum:
-            if minimum < 0 < maximum:
-                return f"{minimum:+.0f}…{maximum:+.0f} A"
-            return f"{minimum:.0f}–{maximum:.0f} A"
+        if minimum is not None and maximum is not None:
+            if kind == "general_bidirectional":
+                if minimum < 0 < maximum:
+                    return f"{minimum:+.0f}…{maximum:+.0f} A"
+                if minimum != maximum:
+                    return f"{minimum:.0f}–{maximum:.0f} A"
+                return f"{minimum:.0f} A"
+            low = min(abs(float(minimum)), abs(float(maximum)))
+            high = max(abs(float(minimum)), abs(float(maximum)))
+            if abs(high - low) < 1e-9:
+                return f"{low:.0f} A"
+            return f"{low:.0f}–{high:.0f} A"
+        if value is not None:
+            return f"{abs(float(value)):.0f} A"
         return "—"
     if kind in (
         "follow_house_conservative",
@@ -860,6 +870,7 @@ _BIDIR_FILLS = {
         "url(#policy-bidir-conservative)"
     ),
     "follow_bidirectional_aggressive": "url(#policy-bidir-aggressive)",
+    "general_bidirectional": "url(#policy-bidir-conservative)",
 }
 
 
@@ -902,13 +913,16 @@ def _mode_color(
     elif _is_discharge_follow(kind):
         low = (254, 224, 220)
         high = (183, 28, 28)
-    elif kind == "follow_house_conservative":
+    elif kind in (
+        "follow_house_conservative",
+        "general_discharge",
+    ):
         low = (232, 245, 233)
         high = (76, 175, 80)
     elif kind == "follow_house_aggressive":
         low = (200, 230, 201)
         high = (27, 94, 32)
-    elif kind == "follow_solar":
+    elif kind in ("follow_solar", "general_charge"):
         low = (255, 253, 231)
         high = (251, 192, 45)
     else:
@@ -961,11 +975,14 @@ def _current_color(
         low, high = (213, 231, 248), (8, 69, 130)
     elif _is_discharge_follow(kind):
         low, high = (254, 224, 220), (183, 28, 28)
-    elif kind == "follow_house_conservative":
+    elif kind in (
+        "follow_house_conservative",
+        "general_discharge",
+    ):
         low, high = (232, 245, 233), (76, 175, 80)
     elif kind == "follow_house_aggressive":
         low, high = (200, 230, 201), (27, 94, 32)
-    elif kind == "follow_solar":
+    elif kind in ("follow_solar", "general_charge"):
         low, high = (255, 253, 231), (251, 192, 45)
     else:
         low, high = (253, 232, 220), (178, 48, 12)

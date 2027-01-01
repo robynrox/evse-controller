@@ -12,6 +12,7 @@ from evse_controller.tariffs.octopus.battery_efficiency import (
 )
 from evse_controller.web.policy_report_routes import (
     _build_context,
+    _current_color,
     _fmt_action_current,
     _fmt_gate,
     _fmt_price,
@@ -218,6 +219,24 @@ def test_follow_arcs_show_the_starting_current_only():
         _fmt_action_current("charge", 16.0, 16.0, 16.0, 90.0)
         == "16 A → 90%"
     )
+    assert (
+        _fmt_action_current(
+            "general_charge", 6.0, 6.0, 6.0
+        )
+        == "6 A"
+    )
+    assert (
+        _fmt_action_current(
+            "general_discharge", -5.7, -8.0, -5.0
+        )
+        == "5–8 A"
+    )
+    assert (
+        _fmt_action_current(
+            "general_bidirectional", -0.3, -8.0, 5.0
+        )
+        == "-8…+5 A"
+    )
 
 
 def test_charge_shading_uses_energy_fraction_not_current():
@@ -285,6 +304,22 @@ def test_follow_palette_distinguishes_solar_house_and_bidirectional():
     ) > 0
     assert bidir_cons == "url(#policy-bidir-conservative)"
     assert bidir_aggr == "url(#policy-bidir-aggressive)"
+    assert _mode_color(
+        "general_discharge", 8.0, 16.0
+    ) == _mode_color("follow_house_conservative", 8.0, 16.0)
+    assert _mode_color(
+        "general_charge", 8.0, 16.0
+    ) == _mode_color("follow_solar", 8.0, 16.0)
+    assert (
+        _mode_color("general_bidirectional", 0.0, 16.0)
+        == "url(#policy-bidir-conservative)"
+    )
+    assert _current_color(
+        "general_discharge", 8.0, 16.0
+    ) == _current_color("follow_house_conservative", 8.0, 16.0)
+    assert _current_color(
+        "general_charge", 8.0, 16.0
+    ) == _current_color("follow_solar", 8.0, 16.0)
 
 
 def test_page_renders_charge_stop_targets_and_supports_them(tmp_path):

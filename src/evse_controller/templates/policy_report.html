@@ -205,13 +205,16 @@
     .action-discharge { color: #d84315; font-weight: 700; }
     .action-idle { color: #666; }
     .action-follow_house_conservative,
-    .action-follow_house_aggressive { color: #2e7d32; font-weight: 700; }
+    .action-follow_house_aggressive,
+    .action-general_discharge { color: #2e7d32; font-weight: 700; }
     .action-follow_house_floor_conservative,
     .action-follow_house_floor_aggressive,
     .action-follow_house_floor_balanced { color: #b71c1c; font-weight: 700; }
-    .action-follow_solar { color: #9a6700; font-weight: 700; }
+    .action-follow_solar,
+    .action-general_charge { color: #9a6700; font-weight: 700; }
     .action-follow_bidirectional_conservative,
-    .action-follow_bidirectional_aggressive { color: #33691e; font-weight: 700; }
+    .action-follow_bidirectional_aggressive,
+    .action-general_bidirectional { color: #33691e; font-weight: 700; }
     .why {
         background: #fff;
         border: 1px solid #d9dde2;
@@ -555,9 +558,11 @@
             solar yellow with the appropriate house-follow green. Pure
             charging uses full current and may stop at an integer SoC target;
             the blue shade shows the amount of energy added, not the current.
-            Where a bidirectional follow arc fits from this starting SoC it
-            replaces the separate house-follow and solar-follow arcs; those
-            return as fallbacks when it cannot fit. When a tail continuation
+            General house, harvest and bidirectional follow arcs use the same
+            green, yellow and yellow-green palettes as their legacy
+            counterparts. Where a bidirectional follow arc fits from this
+            starting SoC it replaces the separate house-follow and solar-follow
+            arcs; those return as fallbacks when it cannot fit. When a tail continuation
             model was used, the horizon-end value is the representative-tail
             V(SOC) curve shown below rather than a scalar terminal energy
             price.
