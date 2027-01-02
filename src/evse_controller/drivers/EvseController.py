@@ -25,6 +25,7 @@ from evse_controller.drivers.Shelly import PowerMonitorShelly
 from evse_controller.utils.config import config
 from evse_controller.history_store import HistoryStore
 from evse_controller.battery_telemetry import BatteryTelemetryRecorder
+from evse_controller.power_log import power_log
 from evse_controller.drivers.evse.wallbox.wallbox_api_with_ocpp import WallboxAPIWithOCPP
 from evse_controller.event_bus import EventBus, EventType
             
@@ -157,6 +158,8 @@ class EvseController(PowerMonitorObserver):
         # never changes a control decision; failures are contained inside the
         # recorder and leave the charger running normally.
         self.battery_telemetry = BatteryTelemetryRecorder()
+        # Daily flat-file power log, written alongside InfluxDB when enabled.
+        self.power_log = power_log
 
         # Publish the device's capability envelope before the power-monitor
         # threads (and therefore the control path) start using it.  The tariff
@@ -1196,6 +1199,62 @@ class EvseController(PowerMonitorObserver):
         """
         return channel_name.lower().replace(' ', '_')
 
+    def _power_log_fields(
+        self,
+        power,
+        desired_evse_current,
+        primary_power,
+        secondary_power,
+        evse_state,
+    ) -> dict:
+        """All fields currently stored in the InfluxDB ``measurement`` point.
+
+        Shared by the daily flat-file log and InfluxDB so the two sinks cannot
+        drift while they run in parallel.
+        """
+        ac_power = evse_state.ac_power
+        ac_voltage = evse_state.ac_voltage
+        ac_current = evse_state.ac_current
+        dc_voltage = evse_state.dc_voltage
+        dc_current = evse_state.dc_current
+        dc_power = dc_voltage * dc_current
+        efficiency = evse_state.efficiency
+        fields = {
+            "voltage": float(power.voltage),
+            "evseTargetCurrent": self.evseCurrent,
+            # The InfluxDB schema stores this field as float.  Commanded
+            # currents are integer-valued but must keep the established type
+            # or InfluxDB rejects the whole point with a 422 conflict.
+            "evseDesiredCurrent": float(desired_evse_current),
+            "batteryChargeLevel": evse_state.battery_level,
+            "ac_power": float(ac_power),
+            "ac_voltage": float(ac_voltage),
+            "ac_current": float(ac_current),
+            "dc_voltage": float(dc_voltage),
+            "dc_current": float(dc_current),
+            "dc_power": float(dc_power),
+            "efficiency": float(efficiency),
+        }
+        for device, monitor_power in (
+            ("primary", primary_power),
+            ("secondary", secondary_power),
+        ):
+            if not monitor_power or not self._device_configured(device):
+                continue
+            for channel in (1, 2):
+                if not config.is_channel_in_use(device, channel):
+                    continue
+                name = self._format_influxdb_field_name(
+                    config.get_channel_name(device, channel)
+                )
+                fields[name] = float(
+                    getattr(monitor_power, f"ch{channel}Watts")
+                )
+                fields[f"{name}_pf"] = float(
+                    getattr(monitor_power, f"ch{channel}Pf")
+                )
+        return fields
+
     @staticmethod
     def _device_configured(device: str) -> bool:
         """True when a Shelly device has a configured address."""
@@ -1702,61 +1761,30 @@ class EvseController(PowerMonitorObserver):
             mode = "CHARGE" if ac_power > 0 else "DISCHARGE"
             info(f"EFFICIENCY {mode} AC:{ac_power:.0f}W({ac_voltage:.0f}V,{ac_current:.0f}A) DC:{dc_power:.0f}W({dc_voltage:.1f}V,{dc_current:.1f}A) η:{efficiency:.0f}%")
         
-        if self.write_api:
-            try:
-                point = influxdb_client.Point("measurement")
-
-                # Add common measurements
-                point = point.field("voltage", float(power.voltage))
-                point = point.field("evseTargetCurrent", self.evseCurrent)
-                # The existing InfluxDB schema stores this field as float.
-                # Commanded currents are integer-valued but must keep the
-                # established field type or InfluxDB rejects the whole point
-                # with a 422 field-type conflict.
-                point = point.field(
-                    "evseDesiredCurrent", float(desiredEvseCurrent)
-                )
-                point = point.field(
-                    "batteryChargeLevel",
-                    self.evse.get_state().battery_level,
-                )
-
-                # Add Wallbox efficiency monitoring data
-                point = point.field("ac_power", float(ac_power))
-                point = point.field("ac_voltage", float(ac_voltage))
-                point = point.field("ac_current", float(ac_current))
-                point = point.field("dc_voltage", float(dc_voltage))
-                point = point.field("dc_current", float(dc_current))
-                point = point.field("dc_power", float(dc_power))
-                point = point.field("efficiency", float(efficiency))
-
-                # Add primary device channels if they exist and are enabled
-                if primary_power and self._device_configured("primary"):
-                    if config.is_channel_in_use("primary", 1):
-                        name = self._format_influxdb_field_name(config.get_channel_name("primary", 1))
-                        point = point.field(name, float(primary_power.ch1Watts))
-                        point = point.field(f"{name}_pf", float(primary_power.ch1Pf))
-                    
-                    if config.is_channel_in_use("primary", 2):
-                        name = self._format_influxdb_field_name(config.get_channel_name("primary", 2))
-                        point = point.field(name, float(primary_power.ch2Watts))
-                        point = point.field(f"{name}_pf", float(primary_power.ch2Pf))
-
-                # Add secondary device channels if they exist and are enabled
-                if secondary_power and self._device_configured("secondary"):
-                    if config.is_channel_in_use("secondary", 1):
-                        name = self._format_influxdb_field_name(config.get_channel_name("secondary", 1))
-                        point = point.field(name, float(secondary_power.ch1Watts))
-                        point = point.field(f"{name}_pf", float(secondary_power.ch1Pf))
-                    
-                    if config.is_channel_in_use("secondary", 2):
-                        name = self._format_influxdb_field_name(config.get_channel_name("secondary", 2))
-                        point = point.field(name, float(secondary_power.ch2Watts))
-                        point = point.field(f"{name}_pf", float(secondary_power.ch2Pf))
-
-                self.write_api.write(bucket=config.INFLUXDB_BUCKET, record=point)
-            except Exception as e:
-                error(f"Failed to write to InfluxDB: {e}")
+        store = getattr(self, "power_log", None)
+        if store is not None or self.write_api:
+            fields = self._power_log_fields(
+                power,
+                desiredEvseCurrent,
+                primary_power,
+                secondary_power,
+                evse_state,
+            )
+            if store is not None:
+                try:
+                    store.append(datetime.now().astimezone(), fields)
+                except Exception as exc:
+                    debug(f"POWER LOG: Skipped this sample: {exc}")
+            if self.write_api:
+                try:
+                    point = influxdb_client.Point("measurement")
+                    for name, value in fields.items():
+                        point = point.field(name, value)
+                    self.write_api.write(
+                        bucket=config.INFLUXDB_BUCKET, record=point
+                    )
+                except Exception as e:
+                    error(f"Failed to write to InfluxDB: {e}")
 
         new_state = self.getEvseState()
         if new_state != self.chargerState:

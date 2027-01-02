@@ -74,6 +74,7 @@ from evse_controller.planner.history import (
     planner_history,
     planner_history_archiver,
 )
+from evse_controller.power_log import power_log_archiver
 from evse_controller.vehicle_profiles import vehicle_profiles
 from evse_controller.weather import weather_refresher
 
@@ -2064,6 +2065,10 @@ def main():
                 warning(
                     f"PLANNER HISTORY: Archive check failed: {exc}"
                 )
+            try:
+                power_log_archiver.maybe_start(now_for_sessions)
+            except Exception as exc:
+                warning(f"POWER LOG: Archive check failed: {exc}")
 
             # Timed overrides expire here.  Unplug and SoC-probe transitions
             # are handled by the 1 s watcher above.

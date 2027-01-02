@@ -212,6 +212,12 @@ class Config:
         return get_data_dir() / "state" / "planner_history"
 
     @property
+    def POWER_LOG_DIR(self):
+        """Directory holding the daily flat-file power log."""
+        self._ensure_initialized()
+        return get_data_dir() / "state" / "power_log"
+
+    @property
     def VEHICLE_PROFILES_FILE(self):
         """Vehicle epochs, calibration settings and archived ledger totals."""
         self._ensure_initialized()
