@@ -102,11 +102,12 @@ class PowerLogStore:
         if timestamp is None:
             local = datetime.now().astimezone()
         elif isinstance(timestamp, datetime):
-            local = timestamp.astimezone()
+            local = timestamp if timestamp.tzinfo is not None else timestamp.astimezone()
         elif isinstance(timestamp, (int, float)):
             local = datetime.fromtimestamp(float(timestamp)).astimezone()
         else:
-            local = datetime.fromisoformat(str(timestamp)).astimezone()
+            parsed = datetime.fromisoformat(str(timestamp))
+            local = parsed if parsed.tzinfo is not None else parsed.astimezone()
         return local, local.date()
 
     def append(
