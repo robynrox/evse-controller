@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import statistics
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from typing import Iterable, Optional
@@ -172,10 +173,15 @@ def _general_threshold_text(action) -> str:
     those two control settings, so include them explicitly in the hover
     title, with separate thresholds for a bidirectional arc.
     """
-    kind = str(getattr(action, "kind", "") or "")
+    def field(name: str):
+        if isinstance(action, Mapping):
+            return action.get(name)
+        return getattr(action, name, None)
+
+    kind = str(field("kind") or "")
 
     def number(name: str):
-        return _number(getattr(action, name, None))
+        return _number(field(name))
 
     def floor_text(value) -> str:
         if value is None or value >= 1e8:
@@ -872,6 +878,7 @@ def _path_rows(ctx: RunContext) -> list[dict]:
                     "stop_soc_percent": _number(
                         action.get("stop_soc_percent")
                     ),
+                    "threshold_text": _general_threshold_text(action),
                     "import_p": slot.import_p,
                     "export_p": slot.export_p,
                     "import_price_known": slot.import_price_known,
@@ -906,6 +913,7 @@ def _path_rows(ctx: RunContext) -> list[dict]:
                 "stop_soc_percent": getattr(
                     action, "stop_soc_percent", None
                 ),
+                "threshold_text": _general_threshold_text(action),
                 "import_p": slot.import_p,
                 "export_p": slot.export_p,
                 "import_price_known": slot.import_price_known,
@@ -1981,7 +1989,11 @@ def _render(history: PlannerHistory):
     )
     cell = ctx.policy.cells[slot_index][state_index]
     options = _options_for_cell(ctx, slot_index, state_index)
-    follow_notes = _follow_notes(ctx.slots[slot_index], options)
+    follow_notes = (
+        []
+        if ctx.planner.general_arcs
+        else _follow_notes(ctx.slots[slot_index], options)
+    )
     bands = _bands(ctx, slot_index, states)
     forecast_days = int(run.get("forecast_days") or 0)
     fallback_kw = _number(

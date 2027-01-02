@@ -440,6 +440,38 @@ def test_fmt_gate_distinguishes_absent_and_zero_gates():
     assert _fmt_gate(480) == "480 W"
 
 
+def test_decision_path_shows_general_arc_thresholds(tmp_path):
+    run = _run(with_params=True)
+    run["actions"][0].update(
+        {
+            "kind": "general_discharge",
+            "current_a": -7.0,
+            "current_min_a": -7.0,
+            "current_max_a": -7.0,
+            "discharge_floor_current_a": 7.0,
+            "discharge_gate_w": 480.0,
+            "gate_w": 480.0,
+        }
+    )
+
+    rows = _path_rows(_build_context(run))
+    assert rows[0]["threshold_text"] == (
+        "floor 7 A · activates at house import ≥480 W"
+    )
+
+    store = PlannerHistory(tmp_path / "path-thresholds")
+    store.record_run(DAY, run)
+    app = Flask(__name__, template_folder=str(TEMPLATES))
+    register_policy_report_routes(app, history=store)
+    app.config.update(TESTING=True)
+    body = app.test_client().get(
+        f"/reports/policy?date={DAY.isoformat()}"
+    ).get_data(as_text=True)
+
+    assert "<th>Threshold</th>" in body
+    assert "floor 7 A · activates at house import ≥480 W" in body
+
+
 def test_general_hover_thresholds_show_floor_and_activation_gate():
     from types import SimpleNamespace
 
@@ -499,6 +531,34 @@ def test_policy_map_hover_includes_general_arc_activation_threshold(tmp_path):
     body = response.get_data(as_text=True)
     assert "general house follow" in body
     assert "activates at house import ≥480 W" in body
+
+
+def test_general_arcs_hide_legacy_follow_gates_and_notes(tmp_path):
+    run = _run(with_params=True)
+    run["planner"]["general_arcs"] = True
+    run["planner"]["fixed_discharge_max_only"] = True
+    run["planner"]["target_soc_percent"] = None
+    run["target_soc"] = None
+    for item in run["inputs"]:
+        item["load_samples"] = [[0.5, 1.0]]
+        item["load_kw"] = 0.5
+        item["follow_conservative_gate_w"] = 480.0
+        item["follow_aggressive_gate_w"] = 720.0
+        item["follow_conservative_floor_percent"] = 25.0
+        item["follow_aggressive_floor_percent"] = 25.0
+    store = PlannerHistory(tmp_path / "general-legacy-notes")
+    store.record_run(DAY, run)
+    app = Flask(__name__, template_folder=str(TEMPLATES))
+    register_policy_report_routes(app, history=store)
+    app.config.update(TESTING=True)
+
+    body = app.test_client().get(
+        f"/reports/policy?date={DAY.isoformat()}"
+    ).get_data(as_text=True)
+
+    assert "Follow gates for this slot" not in body
+    assert "Starts at house import" not in body
+    assert "Why some arcs are absent here" not in body
 
 
 def test_hedge_note_reports_the_assumed_direction_probability():

@@ -492,6 +492,7 @@
                         <th>SoC start</th>
                         <th>DP decision</th>
                         <th>Current</th>
+                        <th>Threshold</th>
                         <th>SoC end</th>
                         <th>Import</th>
                         <th>Export</th>
@@ -512,6 +513,7 @@
                         <td>
                             {{ fmt_action_current(row.kind, row.current_a, row.current_min_a, row.current_max_a, row.stop_soc_percent) }}
                         </td>
+                        <td>{{ row.threshold_text or '—' }}</td>
                         <td>{{ fmt_pct(row.soc_after) }}</td>
                         <td>{% if row.import_price_known %}{{ '%.2f'|format(row.import_p) }}p{% else %}?{% endif %}</td>
                         <td>{% if row.export_price_known %}{{ '%.2f'|format(row.export_p) }}p{% else %}?{% endif %}</td>
@@ -649,7 +651,7 @@
             {% endif %}
         {% endif %}
 
-        {% if selected_slot and (selected_slot.follow_conservative_gate_w is not none or selected_slot.follow_aggressive_gate_w is not none) %}
+        {% if selected_slot and not context.planner.general_arcs and (selected_slot.follow_conservative_gate_w is not none or selected_slot.follow_aggressive_gate_w is not none) %}
             <h2>Follow gates for this slot</h2>
             <div class="table-wrap">
                 <table class="detail">
